@@ -343,7 +343,7 @@ The build metrics come from `abfsbox build-finished` at the end of a build and c
 
 * `abfs.build.steps` (`abfs_build_steps_total`): counter, `{step}`, `run_type` (`local`, `local-no-tap`, `fallback-busy`, `fallback-error`, `remote`, `cached`, `delayed-cached`). Steps that completed.
 * `abfs.build.cache.lookup_misses` (`abfs_build_cache_lookup_misses_total`): counter, `{step}`, `reason` (`no_result`, `skipped`, `mismatch`, `apply_failed`). Steps executed because the cache had no usable response.
-* `abfs.build.steps.not_looked_up` (`abfs_build_steps_not_looked_up_total`): counter, `{step}`, `reason` (`cache_off`). Steps executed without a cache lookup.
+* `abfs.build.steps.not_looked_up` (`abfs_build_steps_not_looked_up_total`): counter, `{step}`, `reason` (`cache_off`, `phony_output`). Steps executed without a cache lookup.
 * `abfs.build.cache.rejected_responses` (`abfs_build_cache_rejected_responses_total`): counter, `{response}`, `reason` (`skipped`, `mismatch`, `apply_failed`). Cached responses that the build did not use.
 * `abfs.build.step.time` (`abfs_build_step_time_seconds_total`): counter, `s`, `source` (`cache`, `executed`, `not_looked_up`). Step run time; for `cache` it is the time measured by the builds that produced the cached steps.
 * `abfs.build.cache.saved_cpu_time` (`abfs_build_cache_saved_cpu_time_seconds_total`): counter, `s`. User and system CPU time of the steps taken from the cache.

@@ -32,7 +32,7 @@ var (
 		"delayed-cached",
 	}
 	buildMissReasons        = []string{"no_result", "skipped", "mismatch", "apply_failed"}
-	buildNotLookedUpReasons = []string{"cache_off"}
+	buildNotLookedUpReasons = []string{"cache_off", "phony_output"}
 	buildRejectReasons      = []string{"skipped", "mismatch", "apply_failed"}
 )
 
