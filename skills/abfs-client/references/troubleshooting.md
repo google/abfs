@@ -21,7 +21,7 @@ abfs sysreport        # report to attach to a bug
 
 **Fix:**
 
-- **Containers and Google Cloud Workstations:** the host node fixes the `casfs` module, so change the client. Never build or install a kernel module inside the container. Rebuild the client from a tag or commit that `abfs doctor` accepts on that node (section 5), keep the container image on it, then restart `cacheman`:
+- **Containers and Google Cloud Workstations:** the host node fixes the `casfs` module, so change the client. Never build or install a kernel module inside the container. Rebuild the client from a tag or commit that `abfs doctor` accepts on that node (section 5), keep the container image on it, then restart `cacheman` when no build is running:
   ```bash
   abfs cacheman stop
   bash scripts/ensure_abfs_ready.sh
@@ -85,9 +85,10 @@ A healthy check prints `Service is up.`.
 
 Never delete or edit files inside the cache directory (`blobs/`, `objects/`, `map/`). That corrupts the index and eviction state.
 
-**Free space:**
+**Free space** (when no build is running, because the clean stops `cacheman`):
 
 ```bash
+abfs unmount --all
 abfs cacheman clean -af
 bash scripts/ensure_abfs_ready.sh
 ```
@@ -129,7 +130,7 @@ which abfs
 - The binaries go to `$(go env GOPATH)/bin` (usually `~/go/bin`), or to `$GOBIN` if it is set. Add the `export` line to your shell startup file.
 - `go.mod` names the Go version the build needs. Go downloads that version by itself unless `GOTOOLCHAIN` is pinned; then the build stops with `go.mod requires go >= <version>`.
 - To stay on a known version, check out a release tag or a commit before `make`.
-- After an update, restart `cacheman`: `abfs cacheman stop`, then `bash scripts/ensure_abfs_ready.sh`.
+- After an update, restart `cacheman` when no build is running: `abfs cacheman stop`, then `bash scripts/ensure_abfs_ready.sh`.
 
 **Containers and Google Cloud Workstations:** build only the client into the image. Skip upstream's "Install CASFS" step, because the node provides the module. Choose a client version that `abfs doctor` accepts on the target node.
 

@@ -1,6 +1,6 @@
 ---
 name: abfs-client
-description: Sets up, mounts, builds in, and troubleshoots Google's Another Build File Service (ABFS) and its CASFS (casfs) kernel filesystem on Linux hosts, VMs, CI runners, and containers such as Google Cloud Workstations. Use for abfs CLI work (abfs init, abfs config, abfs doctor, abfs cacheman, abfs mount, abfs remount, abfs unmount, abfs setup, abfs hash, abfs inspect), virtualized Git/repo checkouts, AOSP/Android builds with Soong and ninjago, casfs module or cacheman problems, and experimental Bazel use. Do NOT use for Microsoft Azure Blob Filesystem or Azure Data Lake Storage (abfs:// or abfss://).
+description: Sets up, mounts, builds in, and troubleshoots Google's Another Build File Service (ABFS) and its CASFS (casfs) kernel filesystem on Linux hosts, VMs, CI runners, and containers such as Google Cloud Workstations and GKE CI build pods. Use for abfs CLI work (abfs init, abfs config, abfs doctor, abfs cacheman, abfs mount, abfs remount, abfs unmount, abfs setup, abfs hash, abfs inspect), virtualized Git/repo checkouts, AOSP/Android builds with Soong and ninjago, casfs module or cacheman problems, and experimental Bazel use. Do NOT use for Microsoft Azure Blob Filesystem or Azure Data Lake Storage (abfs:// or abfss://).
 license: Apache-2.0
 compatibility: Requires Linux with the casfs kernel module available (on Google Cloud Workstations the host node provides it), mount privileges (privileged container or CAP_SYS_ADMIN), the abfs CLI compatible with that casfs module, and gRPC connectivity to an ABFS server.
 metadata:
@@ -32,6 +32,8 @@ Client state lives per instance under `~/.abfs/<instance>/` (`config`, `cache/`,
 
 1. **Let `abfs doctor` decide compatibility.** The client and the `casfs` module must implement compatible interface versions, or mounts fail. Where you do not control the kernel module (containers, Cloud Workstations), keep the `abfs` client at a version `abfs doctor` accepts and never update it on your own.
 2. **Never edit the cache directory by hand.** Deleting or changing files there corrupts the index and eviction state. Use `abfs cacheman clean`.
+3. **Never stop `cacheman` under a running build.** While `cacheman` is down, every mount it serves refuses reads and writes, and pending uploads are lost. Stop, restart, or clean it only when no build is running.
+4. **Mount where the builds you share a cache with mount.** The mount path is part of many build cache keys, so a build at another path gets no hits from CI or from peers. If your team or CI uses a fixed path (for example `/src` or `/work/src`), use the same one.
 
 ---
 
@@ -101,7 +103,7 @@ The health check must print `Service is up.`. Read `cacheman`'s own logs with `a
 Set the mount point once, then mount by branch, manifest file, or manifest hash:
 
 ```bash
-MOUNT=~/aosp-main   # mount point: a directory of your choice
+MOUNT=~/aosp-main   # mount point; use your team's shared path if there is one
 mkdir -p "${MOUNT:?}"
 
 abfs mount -b <branch> "${MOUNT:?}"         # manifest branch
@@ -110,6 +112,8 @@ abfs mount -h <sha1> "${MOUNT:?}"           # pinned manifest blob hash
 ```
 
 The steps below reuse `MOUNT`. It is a plain shell variable, not exported, so it stays out of the build's environment. Set it again in every new shell; `${MOUNT:?}` stops a command when it is unset.
+
+Any directory you own works. To share build cache hits, everyone has to mount at the same path (Guardrail 4). A shared path outside your home directory, such as `/src`, needs `sudo mkdir -p` and `sudo chown` once.
 
 - **Workspaces:** each mount belongs to a workspace, named after the mount directory (here `aosp-main`) unless you pass `--ws <name>`. Source, git, and repo state are synced to the ABFS store; `out/` is not. Use `--tmp-ws` for a throwaway mount. A workspace is not permanent storage: push changes you care about to Gerrit.
 - **Mount details:** mount logs `Saved Mount-Details started at <time> with hash <hash>`. Inspect it with `abfs inspect <hash>` (short: `abfs i <hash>`).
@@ -172,9 +176,10 @@ abfs remount "${MOUNT:?}"          # brings the workspace back
 
 `abfs unmount --rm` deletes the workspace and its unsubmitted changes.
 
-Free local cache space only through `cacheman`, never with `rm -rf` inside the cache directory:
+Free local cache space only through `cacheman`, never with `rm -rf` inside the cache directory. Do it when no build is running, after unmounting:
 
 ```bash
+abfs unmount --all
 abfs cacheman clean -af
 bash scripts/ensure_abfs_ready.sh
 ```
@@ -192,6 +197,14 @@ The clean stops `cacheman`. Without systemd it stays stopped, and the second com
 - **No systemd as PID 1.** `abfs init` does not start `cacheman`, and nothing restarts it after the workstation restarts. Run `bash scripts/ensure_abfs_ready.sh` before mounting.
 - **Privileges.** `fs: kmod` mounts need a privileged container or `CAP_SYS_ADMIN`. The client's `make` grants the mount helper `casfs-mounter` the file capabilities it needs (`CAP_SYS_ADMIN`, `CAP_SYS_MODULE`) with `setcap` from `libcap2-bin`.
 - **Disk.** `~/.abfs` is on the bounded home disk. Move `cache-dir` to larger storage with `enable-index` and `evict-threshold` (see [assets/abfs-config-example.md](assets/abfs-config-example.md)).
+
+### CI Build Pods on GKE
+
+In the ABFS-on-GKE deployment (`deploy/gke` in the ABFS repository), each CI node already runs `casfs` and one `cacheman` for all build pods. Steps 1 to 3 do not apply there:
+
+- **Do not initialize or manage `cacheman` in a build pod.** Do not run `abfs init`, `scripts/ensure_abfs_ready.sh`, or any `abfs cacheman` command that starts, stops, or cleans it. Use the tools the node provides.
+- **Follow the build pod contract and build steps** in `deploy/gke/docs/ci-job.md`. For failures, see `deploy/gke/docs/troubleshooting.md`.
+- **Installing or operating the deployment** is outside this skill. Use `deploy/gke/AGENTS.md` and `deploy/gke/docs/`.
 
 ### Standalone Linux VMs
 
