@@ -322,6 +322,10 @@ func (s *pusher) Push(ctx context.Context) (returnErr error) {
 }
 
 func (s *pusher) shouldStoreNewStatus(status *binding.ProjectStatus) bool {
+	// Without the stored status, a new one would overwrite its last success.
+	if s.lastStatus == nil {
+		return false
+	}
 	if s.lastStatus.Pusher != status.Pusher {
 		return true
 	}
