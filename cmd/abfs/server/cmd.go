@@ -131,6 +131,10 @@ func (c *serverCmd) Serve(ctx context.Context, abfsServer remote.RemoteCloser) e
 	if !c.noLogging {
 		composedServer = servers.NewLoggingServer(composedServer, log.Default(), 3, c.logSampleRate)
 	}
+	composedServer, err = servers.NewMetricsServer(composedServer, servers.MeterProviderOpt(c.MeterProvider))
+	if err != nil {
+		return fmt.Errorf("failed to create the metrics server: %w", err)
+	}
 	var extraOpts []grpc.ServerOption
 	if c.ServerHandler != nil {
 		extraOpts = append(extraOpts, grpc.StatsHandler(c.ServerHandler))

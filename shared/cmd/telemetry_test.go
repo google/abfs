@@ -31,6 +31,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 
 	"github.com/google/abfs/shared/instance"
 	"github.com/google/abfs/shared/metrics"
@@ -216,8 +217,27 @@ func TestRun_InjectsTelemetry(t *testing.T) {
 			if tt.traces != "" {
 				require.Equal(c.telemetry.TracerProvider, got.TracerProvider, "the injected tracer provider is the one Setup built")
 			}
+			require.Equal(c.telemetry.MeterProvider, got.MeterProvider, "the injected meter provider is the one Setup built")
 		})
 	}
+}
+
+func TestRun_InjectsMeterProvider(t *testing.T) {
+	require := require.New(t)
+	keepGlobalProviders(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(srv.Close)
+	t.Setenv("OTEL_METRICS_EXPORTER", "otlp")
+	t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", srv.URL)
+	t.Setenv("OTEL_TRACES_EXPORTER", "")
+
+	cfg := &instance.Config{MetricsProvider: otelmetrics.ProviderName, RecordClientMetrics: true}
+	c, cmd := newTestCliExec(CmdSpec{Name: "run", Daemon: true, Role: telemetry.RoleServer}, cfg, func(context.Context) error { return nil })
+	c.Run(pflag.NewFlagSet("test", pflag.ContinueOnError))
+	require.NotNil(cmd.TelemetryProvider, "the telemetry provider is injected")
+	require.IsType(&sdkmetric.MeterProvider{}, cmd.MeterProvider, "the meter provider Setup built")
+	require.Equal(c.telemetry.MeterProvider, cmd.MeterProvider)
 }
 
 // Each signal that fails to set up gets its own warning, and the other one

@@ -337,6 +337,16 @@ Things to know:
   Then run `abfs cacheman restart`.
 * The server records `rpc.server.call.duration` for each gRPC method and status code, with buckets from 50 microseconds to 1 hour. gRPC health checks and reflection are not recorded.
 
+The server also records these metrics. Each line gives the OpenTelemetry name, the Prometheus name, the kind, the unit and the attributes:
+
+* `abfs.server.requests` (`abfs_server_requests_total`): counter, `{request}`, `method` and `result`. Requests by method and result.
+* `abfs.server.active_requests` (`abfs_server_active_requests`): up-down counter, `{request}`, `method`. Requests in progress. A `GetObject` request is in progress until the server has sent the object.
+* `abfs.server.headers.keys` (`abfs_server_headers_keys_total`): counter, `{key}`, `result` (`found` or `not_found`). Keys that successful `Headers` calls looked up.
+* `abfs.server.headers.batch_keys` (`abfs_server_headers_batch_keys`): histogram, `{key}`, no attributes. Keys per `Headers` call, with buckets from 1 to 10000.
+* `abfs.server.object.io` (`abfs_server_object_io_bytes_total`): counter, `By`, `direction` (`in` for `PutObject`, `out` for `GetObject`). Encoded object bytes.
+
+The `result` of a request is `ok`, `not_found` (the object does not exist, or the ref's server is unknown), `missing_links` (the server does not have every object the request links to), `permission_denied`, `canceled` (the client canceled the request, went away, or its deadline passed before the server finished it; a `GetObject` is finished once the server has read the whole object) or `error` (any other error, or a `GetObject` the server stopped before the end of the object). Latency is in `rpc.server.call.duration`.
+
 ### Traces
 
 ABFS traces with OpenTelemetry when `OTEL_TRACES_EXPORTER` names an exporter, as one name or a comma-separated list. Case does not matter. Tracing is off when the variable is empty or `none`, and when `OTEL_SDK_DISABLED=true`. It does not depend on `metrics-provider` or `record-client-metrics`. The exporters are:
