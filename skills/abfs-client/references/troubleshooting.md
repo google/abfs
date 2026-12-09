@@ -46,7 +46,7 @@ abfs sysreport                          # report to attach to a bug
    grep -E '^(CapBnd|NoNewPrivs):' /proc/self/status
    ```
    `CapBnd` must include `CAP_SYS_ADMIN` (decode it with `capsh --decode=<value>`), and `NoNewPrivs` must be `0`. On Cloud Workstations this means a privileged container. That is part of the workstation configuration and cannot be changed from inside the container.
-3. **`casfs` module not loaded on Cloud Workstations.** Cloud Workstations containers do not include `modprobe` or `/lib/modules/<kernel>`. Load `casfs` on the host VM via `WorkstationConfig` (`host.gceInstance.startupScriptUri` running `modprobe casfs`) rather than from inside the container.
+3. **`casfs` module not loaded on Cloud Workstations.** In a privileged container, try `sudo /usr/sbin/modprobe casfs` (`/usr/sbin` is often omitted from `PATH`). If `modprobe` is absent in the container image or fails, load `casfs` on the host VM via `WorkstationConfig` (`host.gceInstance.startupScriptUri` running `modprobe casfs`). Never build or install a kernel module inside the container.
 
 **Unmount fails because the mount is busy:** any process inside the mount blocks it, even a shell. Leave the directory, or let ABFS kill the processes (`MOUNT` is the mount point, as set in SKILL.md Step 4):
 

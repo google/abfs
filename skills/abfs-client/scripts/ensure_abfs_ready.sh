@@ -40,8 +40,8 @@ Gets an initialized ABFS client ready to mount, then runs 'abfs doctor -v'.
 Run 'abfs init' once before using this script (see SKILL.md).
 
 Steps:
-  1. Load the casfs kernel module with 'sudo -n modprobe casfs' if it is not
-     registered and modprobe + /lib/modules/<kernel> are available.
+  1. Load the casfs kernel module with 'sudo -n <modprobe> casfs' (checking
+     PATH, /usr/sbin/modprobe, and /sbin/modprobe) if it is not registered.
   2. Start cacheman if 'abfs cacheman status' reports it is not running:
      'abfs cacheman restart' when a systemd user manager exists, otherwise
      'setsid -f abfs cacheman run' (fallback: nohup) in the background.
@@ -139,14 +139,25 @@ casfs_is_loaded() {
 }
 
 #######################################
-# Check whether modprobe is installed on this host/container.
+# Resolve the modprobe binary path if installed.
+# Outputs:
+#   Writes the path to modprobe to stdout.
 # Returns:
-#   0 if available, 1 otherwise.
+#   0 if found, 1 otherwise.
 #######################################
-has_modprobe() {
-  command -v modprobe >/dev/null 2>&1 \
-    || [[ -x /sbin/modprobe ]] \
-    || [[ -x /usr/sbin/modprobe ]]
+find_modprobe() {
+  local bin
+  if bin="$(command -v modprobe 2>/dev/null)"; then
+    printf '%s\n' "${bin}"
+    return 0
+  fi
+  for bin in /usr/sbin/modprobe /sbin/modprobe; do
+    if [[ -x "${bin}" ]]; then
+      printf '%s\n' "${bin}"
+      return 0
+    fi
+  done
+  return 1
 }
 
 #######################################
@@ -157,32 +168,34 @@ has_modprobe() {
 #######################################
 ensure_casfs_loaded() {
   local kernel_release
+  local modprobe_bin=""
 
   if casfs_is_loaded; then
     return 0
   fi
 
   kernel_release="$(uname -r)"
+  modprobe_bin="$(find_modprobe || true)"
 
   if (( CHECK_ONLY == 0 )) \
     && command -v sudo >/dev/null 2>&1 \
-    && has_modprobe \
-    && [[ -d "/lib/modules/${kernel_release}" ]]; then
-    log_info "casfs is not loaded; trying 'sudo -n modprobe casfs'..."
-    if sudo -n modprobe casfs 2>/dev/null && casfs_is_loaded; then
+    && [[ -n "${modprobe_bin}" ]]; then
+    log_info "casfs is not loaded; trying 'sudo -n ${modprobe_bin} casfs'..."
+    if sudo -n "${modprobe_bin}" casfs 2>/dev/null && casfs_is_loaded; then
       log_info "Loaded the casfs kernel module."
       return 0
     fi
   fi
 
   log_warn "The casfs kernel module is not loaded (kernel ${kernel_release})."
-  if ! has_modprobe || [[ ! -d "/lib/modules/${kernel_release}" ]]; then
-    log_warn "modprobe or /lib/modules/${kernel_release} is absent in this"
-    log_warn "environment. On Cloud Workstations, load casfs on the host VM"
-    log_warn "via WorkstationConfig (host.gceInstance.startupScriptUri)."
+  if [[ -z "${modprobe_bin}" ]]; then
+    log_warn "modprobe is not installed in this container. On Cloud"
+    log_warn "Workstations, load casfs on the host VM via WorkstationConfig"
+    log_warn "(host.gceInstance.startupScriptUri)."
   else
-    log_warn "In a container the host node must provide casfs, and the"
-    log_warn "container needs the privileges to load it."
+    log_warn "Try 'sudo ${modprobe_bin} casfs' in a privileged container, or"
+    log_warn "on Cloud Workstations load casfs on the host VM via"
+    log_warn "WorkstationConfig (host.gceInstance.startupScriptUri)."
   fi
   log_warn "Do not build or install a kernel module inside a container."
 }

@@ -45,12 +45,12 @@ Client state lives per instance under `~/.abfs/<instance>/` (`config`, `cache/`,
 bash scripts/ensure_abfs_ready.sh
 ```
 
-The script loads `casfs` with `modprobe` when `modprobe` and `/lib/modules/<kernel>` are present, starts `cacheman` if it is not running (with or without systemd), and then runs `abfs doctor -v`. Pass `--check-only` to change nothing, or `--instance <name>` for a named instance. On a machine that was never initialized, do Steps 2 and 3 first.
+The script loads `casfs` with `sudo -n /usr/sbin/modprobe casfs` (or `modprobe` on `PATH`) if it is not registered, starts `cacheman` if it is not running (with or without systemd), and then runs `abfs doctor -v`. Pass `--check-only` to change nothing, or `--instance <name>` for a named instance. On a machine that was never initialized, do Steps 2 and 3 first.
 
 To check by hand:
 
 ```bash
-grep -w casfs /proc/filesystems   # on standalone hosts/VMs, load with: sudo modprobe casfs
+grep -w casfs /proc/filesystems || sudo /usr/sbin/modprobe casfs
 abfs doctor -v                    # cacheman, casfs module, compatibility, server
 abfs version --all                # client, cacheman, server, and kernel module
 ```
@@ -210,7 +210,7 @@ The clean stops `cacheman`. Without systemd it stays stopped, and the second com
 
 ### Containers and Google Cloud Workstations
 
-- **The host node owns `casfs`.** Container-Optimized OS nodes provide the module for the node kernel. Never build or install a kernel module inside the container, and never touch host GRUB or Secure Boot. On Cloud Workstations, `modprobe` and `/lib/modules/<kernel>` are absent inside the container, so `casfs` must be loaded on the host VM via `WorkstationConfig` (`host.gceInstance.startupScriptUri`). Only generic privileged containers with host `/lib/modules/<kernel>` bind-mounted and `modprobe` installed can run `sudo modprobe casfs`.
+- **The host node owns `casfs`.** Container-Optimized OS nodes provide the module for the node kernel. Never build or install a kernel module inside the container, and never touch host GRUB or Secure Boot. If `casfs` is not yet loaded in a privileged Cloud Workstations container, try `sudo /usr/sbin/modprobe casfs` (`/usr/sbin` may not be on `PATH`). If `modprobe` is not installed in the container image or fails, load `casfs` on the host VM via `WorkstationConfig` (`host.gceInstance.startupScriptUri`).
 - **The node fixes the `casfs` version.** Build the `abfs` client in the container image from a tag or commit that `abfs doctor` accepts on that node; do not update it blindly.
 - **No systemd as PID 1.** `abfs init` does not start `cacheman`, and nothing restarts it after the workstation restarts. Run `bash scripts/ensure_abfs_ready.sh` before mounting.
 - **Privileges.** `fs: kmod` mounts need a privileged container or `CAP_SYS_ADMIN`. The client's `make` grants the mount helper `casfs-mounter` the file capabilities it needs (`CAP_SYS_ADMIN`, `CAP_SYS_MODULE`) with `setcap` from `libcap2-bin`.
