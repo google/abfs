@@ -38,6 +38,7 @@ import (
 type versionCmd struct {
 	*root.RootCmd
 	*cmd.ConfigProvider
+	*cmd.TelemetryProvider
 	client     bool
 	cacheman   bool
 	server     bool
@@ -170,8 +171,9 @@ func (c *versionCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 				return
 			}
 			client, err := abfsclient.NewABFSClient(&abfsclient.ABFSClientOpts{
-				Servers:  servers,
-				AuthInfo: c.Config.GetAuthInfo(),
+				Servers:      servers,
+				AuthInfo:     c.Config.GetAuthInfo(),
+				StatsHandler: c.ClientHandler,
 			})
 			if err != nil {
 				fail = true

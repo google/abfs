@@ -26,10 +26,12 @@ import (
 	"github.com/google/abfs/shared/cacheman/server"
 	"github.com/google/abfs/shared/cmd"
 	"github.com/google/abfs/shared/cmd/args"
+	"github.com/google/abfs/shared/telemetry"
 )
 
 type runCmd struct {
 	*cachemanCmd
+	*cmd.TelemetryProvider
 	debug   bool
 	port    int
 	printer server.Printer
@@ -45,6 +47,7 @@ func (c *runCmd) Spec() cmd.CmdSpec {
 		Usage:  "",
 		Desc:   `Run the cacheman daemon and optionally with the necessary SSH tunnel.`,
 		Daemon: true,
+		Role:   telemetry.RoleCacheman,
 	}
 }
 
@@ -65,7 +68,7 @@ func (c *runCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 func (c *runCmd) run(ctx context.Context) error {
 	server.SetDebug(c.debug)
 
-	s, err := server.New(c.Instance, c.newARES)
+	s, err := server.New(c.Instance, c.newARES, server.ClientHandlerOpt(c.ClientHandler))
 	if err != nil {
 		return err
 	}
