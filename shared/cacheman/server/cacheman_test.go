@@ -547,6 +547,14 @@ func TestCachemanOfflineStartup(t *testing.T) {
 }
 
 func TestCachemanLiveReconfig(t *testing.T) {
+	for _, record := range []bool{false, true} {
+		t.Run(fmt.Sprintf("record client metrics %v", record), func(t *testing.T) {
+			testCachemanLiveReconfig(t, record)
+		})
+	}
+}
+
+func testCachemanLiveReconfig(t *testing.T, record bool) {
 	tempDir := t.TempDir()
 	cacheDir := filepath.Join(tempDir, "cache")
 	logDir := filepath.Join(tempDir, "log")
@@ -558,11 +566,12 @@ func TestCachemanLiveReconfig(t *testing.T) {
 	trueVal := true
 	badServers := []string{"localhost:59999"}
 	flagsConfig := &instance.ConfigOptional{
-		CacheDir:      &cacheDir,
-		LogDir:        &logDir,
-		LocalOnly:     &falseVal,
-		EnableIndex:   &trueVal,
-		RemoteServers: &badServers,
+		CacheDir:            &cacheDir,
+		LogDir:              &logDir,
+		LocalOnly:           &falseVal,
+		EnableIndex:         &trueVal,
+		RemoteServers:       &badServers,
+		RecordClientMetrics: &record,
 	}
 
 	inst := instance.NewInstance("default", tempDir, tempDir, "abfs", flagsConfig, instance.DefaultFlavor)
@@ -576,11 +585,16 @@ func TestCachemanLiveReconfig(t *testing.T) {
 		require.NoError(t, c.Stop())
 	}()
 
+	// Serve decides whether to record metrics, whatever the value before it starts.
+	c.recordMetrics.Store(!record)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
 		_ = c.Serve(ctx)
 	}()
+	require.Eventually(t, func() bool {
+		return c.recordMetrics.Load() == record
+	}, 10*time.Second, 10*time.Millisecond)
 
 	// Verify initial config has bad servers
 	require.Equal(t, badServers, c.config.RemoteServers)

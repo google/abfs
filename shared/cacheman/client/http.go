@@ -35,6 +35,18 @@ type HttpClient struct {
 	http *http.Client
 }
 
+// StatusError is returned when cacheman answers a request with a status other than 200 OK.
+type StatusError struct {
+	Code int
+	msg  string
+}
+
+var _ error = (*StatusError)(nil)
+
+func (e *StatusError) Error() string {
+	return e.msg
+}
+
 func NewHTTPClient(cacheDir string) *HttpClient {
 	httpClient := &http.Client{
 		Transport: &http.Transport{
@@ -113,9 +125,9 @@ func (c *HttpClient) doRequest(method, path string, req any, result any) error {
 		body, _ := io.ReadAll(resp.Body)
 		var errString string
 		if err := json.Unmarshal(body, &errString); err == nil && errString != "" {
-			return fmt.Errorf("failed %s %s: %d %s %s", method, path, resp.StatusCode, resp.Status, errString)
+			return &StatusError{Code: resp.StatusCode, msg: fmt.Sprintf("failed %s %s: %d %s %s", method, path, resp.StatusCode, resp.Status, errString)}
 		}
-		return fmt.Errorf("failed %s %s: %d %s %s", method, path, resp.StatusCode, resp.Status, string(body))
+		return &StatusError{Code: resp.StatusCode, msg: fmt.Sprintf("failed %s %s: %d %s %s", method, path, resp.StatusCode, resp.Status, string(body))}
 	}
 
 	if result != nil {
@@ -418,4 +430,12 @@ func (c *HttpClient) PushBuildMetrics(req *protocol.PushBuildMetricsReq) error {
 		return fmt.Errorf("expected true for push-build-metrics request")
 	}
 	return nil
+}
+
+func (c *HttpClient) PushBuildProgress(req *protocol.PushBuildProgressReq) (*protocol.PushBuildProgressResp, error) {
+	var resp protocol.PushBuildProgressResp
+	if err := c.postJSON("/push-build-progress", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
 }

@@ -24,6 +24,7 @@ import (
 	"github.com/google/abfs/shared/cmd/args"
 	"github.com/google/abfs/shared/remote/servers"
 	"github.com/google/abfs/shared/remote/servers/filebased"
+	"github.com/google/abfs/shared/telemetry"
 )
 
 type fileBasedCmd struct {
@@ -38,6 +39,8 @@ func (c *fileBasedCmd) Spec() cmd.CmdSpec {
 		Usage:   "[-d <storage-dir>]",
 		Aliases: []string{},
 		Desc:    `Run a file-based ABFS server.`,
+		Daemon:  true,
+		Role:    telemetry.RoleServer,
 	}
 }
 

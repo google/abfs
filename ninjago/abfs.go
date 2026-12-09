@@ -60,6 +60,15 @@ type HashFetchReq struct {
 	callback func(*HashStat, error)
 }
 
+// abfsClient is the part of binding.Client that the backend uses.
+type abfsClient interface {
+	Store() entities.CASStore
+	ApplyPatch(match, patch entities.Patch, deletes entities.DeletePatch, chroot string) error
+	ExecuteSupport() (bool, error)
+	Execute(evalReq entities.Hash, patches []entities.Hash, storeMapResult, prefetchInputs bool) (entities.Hash, error)
+	WaitFor(timeout time.Duration, priority float64, objects []entities.Hash) error
+}
+
 type ABFSBackend struct {
 	startTime       time.Time
 	params          *ninjaruntime.RunParameters
@@ -69,7 +78,7 @@ type ABFSBackend struct {
 	remotePatches   sync.Map
 	useRemote       bool
 	remotableRules  map[string]struct{}
-	abfs            *binding.Client
+	abfs            abfsClient
 	cacheman        *client.Client
 	graph           *graph.Graph
 	log             ninjaruntime.Logger
@@ -85,6 +94,9 @@ type ABFSBackend struct {
 	evals           xxmap.ObjectsMap[graph.Node, *Eval]
 	failedsLock     sync.Mutex
 	faileds         []*FailedStep
+	steps           stepCounter
+	progress        buildProgress
+	reporter        *progressReporter
 	ninjaEntryFile  string
 	ninjaFiles      []string
 	hashFetchC      chan HashFetchReq
@@ -119,6 +131,9 @@ type Eval struct {
 	step          *build.Step
 	req           *binding.EvalRequest
 	triedResps    map[entities.Hash]struct{}
+	skipped       int
+	mismatched    int
+	applyFailed   int
 	triedRemote   bool
 	lastRefresh   time.Time
 	cacheStart    time.Time
@@ -385,6 +400,7 @@ func (c *ABFSBackend) BuildInit(engine *build.Engine) error {
 	}
 
 	c.log.Infof("Starting ABFS build with ninjago to build %s...", strings.Join(c.graph.GoalTargets, ","))
+	c.startProgressReporter()
 	return nil
 }
 
@@ -411,6 +427,7 @@ func (c *ABFSBackend) evalReqResp(reqHash, respHash entities.Hash) (req *binding
 
 // IsClean implements backends.Backend.
 func (c *ABFSBackend) IsClean(step *build.Step) (bool, error) {
+	defer c.progress.end(c.progress.begin(&c.progress.clean))
 	if step.IsPhonyOutput() { // phony-output is always dirty
 		return false, nil
 	}
@@ -509,6 +526,7 @@ func (c *ABFSBackend) ApplyIfCached(step *build.Step) (bool, error) {
 }
 
 func (c *ABFSBackend) applyIfCached(ctx context.Context, eval *Eval, delayed bool) (bool, error) {
+	defer c.progress.end(c.progress.begin(&c.progress.lookup))
 	eval.cacheStart = time.Now()
 	defer func() {
 		eval.cacheEnd = time.Now()
@@ -562,6 +580,7 @@ func (c *ABFSBackend) applyIfCached(ctx context.Context, eval *Eval, delayed boo
 			if len(targetsMap) > 0 {
 				c.log.Tracef("Skipping response %s for %s because WritePatch does not contain %v (chroot is %q)", hash, eval.req.Hash, targetsMap, c.chroot)
 				eval.triedResps[resp.Hash] = struct{}{}
+				c.steps.rejectResponse(eval, binding.CacheReasonSkipped)
 				continue
 			}
 			err = c.cacheMatch(resp, eval)
@@ -571,6 +590,7 @@ func (c *ABFSBackend) applyIfCached(ctx context.Context, eval *Eval, delayed boo
 				if err := c.addToNinjaLog(eval, resp, runType); err != nil {
 					return false, err
 				}
+				c.steps.addStep(runType, "", true, resp)
 				return true, nil
 			}
 			if !binding.IsMatchError(err) {
@@ -582,6 +602,11 @@ func (c *ABFSBackend) applyIfCached(ctx context.Context, eval *Eval, delayed boo
 				}
 			}
 			eval.triedResps[resp.Hash] = struct{}{}
+			if binding.IsMatchError(err) {
+				c.steps.rejectResponse(eval, binding.CacheReasonMismatch)
+			} else {
+				c.steps.rejectResponse(eval, binding.CacheReasonApplyFailed)
+			}
 		}
 	}
 	return false, nil
@@ -806,6 +831,7 @@ func (c *ABFSBackend) eval(ctx context.Context, step *build.Step, runType ninjal
 }
 
 func (c *ABFSBackend) exec(ctx context.Context, eval *Eval, runType ninjalog.RunType) (*binding.EvalResponse, error) {
+	defer c.progress.end(c.progress.begin(&c.progress.builders))
 	switch runType {
 	case ninjalog.RunTypeLocalNoTap:
 		return c.execNoTapLocal(ctx, eval)
@@ -844,6 +870,8 @@ func (c *ABFSBackend) postExec(eval *Eval, resp *binding.EvalResponse, runType n
 		if err := c.addToNinjaLog(eval, resp, runType); err != nil {
 			return err
 		}
+		reason, lookedUp := missReason(c.config.EvalNoCache, eval)
+		c.steps.addStep(runType, reason, lookedUp, resp)
 	}
 
 	return err
@@ -1022,6 +1050,7 @@ func (c *ABFSBackend) addInput(fname string, isOrderOnly bool, inputs *[]entitie
 }
 
 func (c *ABFSBackend) toEvalRequest(step *build.Step) (*binding.EvalRequest, error) {
+	defer c.progress.done(c.progress.begin(&c.progress.prepare))
 	b := step.Node.Build
 
 	if err := c.reqHashForInput(b); err != nil {
@@ -1112,6 +1141,7 @@ func (c *ABFSBackend) MkdirAll(dir string) error {
 
 // CreateDirs implements backends.Backend.
 func (c *ABFSBackend) CreateDirs(step *build.Step) error {
+	defer c.progress.done(c.progress.begin(&c.progress.prepare))
 	if c.dryRun {
 		return nil
 	}
@@ -1133,6 +1163,7 @@ func (c *ABFSBackend) CreateDirs(step *build.Step) error {
 
 // CreateRSP implements backends.Backend.
 func (c *ABFSBackend) CreateRSP(step *build.Step) error {
+	defer c.progress.done(c.progress.begin(&c.progress.prepare))
 	if c.dryRun {
 		return nil
 	}
@@ -1173,21 +1204,19 @@ func (c *ABFSBackend) FinalizeStep(step *build.Step) {
 
 // FinalizeBuild implements backends.Backend.
 func (c *ABFSBackend) FinalizeBuild(err error) error {
+	c.stopProgressReporter()
 	close(c.hashFetchC)
 	c.pendingJobs.Wait()
 
-	states := c.engine.StateCounts()
-
-	failed := states[build.StateFailed]
-	cached := states[build.StateCached]
-	done := states[build.StateDone]
+	failed := c.engine.StateCounts()[build.StateFailed]
+	hits, misses, notLookedUp := c.cacheCounts(c.steps.snapshot())
 	hitRate := 0.0
-	if cached+done != 0 {
-		hitRate = float64(cached) / float64(cached+done) * 100
+	if hits+misses != 0 {
+		hitRate = float64(hits) / float64(hits+misses) * 100
 	}
 	msg := fmt.Sprintf(
-		"Evaluation took %s, fail: %d, cache: hits: %d, misses: %d, ratio: %.3f",
-		time.Since(c.startTime), failed, cached, done, hitRate,
+		"Evaluation took %s, fail: %d, cache: hits: %d, misses: %d, ratio: %.3f, not looked up: %d",
+		time.Since(c.startTime), failed, hits, misses, hitRate, notLookedUp,
 	)
 	c.log.Warnf("%s", msg)
 

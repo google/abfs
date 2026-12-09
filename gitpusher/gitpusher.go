@@ -28,6 +28,9 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/transport/client"
 	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
 	"github.com/ssgelm/cookiejarparser"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc/stats"
 
 	shellgit "github.com/google/abfs/git"
 	"github.com/google/abfs/remoteconfig"
@@ -57,6 +60,8 @@ type GitPusher struct {
 	poolConfig    *GitPusherPoolConfig
 	pusherConfig  *GitPusherConfig
 	httpGitPusher *httpGitPusher
+	clientHandler stats.Handler
+	telemetry     *pusherTelemetry
 }
 
 type NewGitPusherArgs struct {
@@ -66,9 +71,17 @@ type NewGitPusherArgs struct {
 	StoragePath  string
 	Servers      []string
 	AuthInfo     instance.AuthInfo
+
+	ClientHandler stats.Handler
+	// TracerProvider defaults to the global one.
+	TracerProvider trace.TracerProvider
 }
 
 func NewGitPusher(args *NewGitPusherArgs) *GitPusher {
+	tp := args.TracerProvider
+	if tp == nil {
+		tp = otel.GetTracerProvider()
+	}
 	return &GitPusher{
 		instanceName:       args.InstanceName,
 		configHP:           args.ConfigHP,
@@ -77,6 +90,8 @@ func NewGitPusher(args *NewGitPusherArgs) *GitPusher {
 		servers:            args.Servers,
 		authInfo:           args.AuthInfo,
 		shgit:              &shellgit.ShellGit{BinPath: args.GitBin},
+		clientHandler:      args.ClientHandler,
+		telemetry:          newPusherTelemetry(tp),
 	}
 }
 
@@ -84,8 +99,9 @@ func (g *GitPusher) Run(ctx context.Context) error {
 	g.startTime = time.Now()
 
 	client, err := abfsclient.NewABFSClient(&abfsclient.ABFSClientOpts{
-		Servers:  g.servers,
-		AuthInfo: g.authInfo,
+		Servers:      g.servers,
+		AuthInfo:     g.authInfo,
+		StatsHandler: g.statsHandler(),
 	})
 	if err != nil {
 		return err
