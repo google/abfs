@@ -26,6 +26,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/stats"
 
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/instance"
@@ -485,4 +486,49 @@ func TestSHA256(t *testing.T) {
 	require.Equal(testExpectedSHA256, shas[0], "expected sha256 to match")
 	require.Equal(testExpectedSHA256, shas[1], "expected sha256 to match")
 	require.Equal(entities.ZeroSHA256, shas[2], "expected zero SHA256 for missing key")
+}
+
+// methodRecorder records the method of each call it sees.
+type methodRecorder struct {
+	mu      sync.Mutex
+	methods []string
+}
+
+func (r *methodRecorder) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Context {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.methods = append(r.methods, info.FullMethodName)
+	return ctx
+}
+
+func (r *methodRecorder) HandleRPC(context.Context, stats.RPCStats) {}
+
+func (r *methodRecorder) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
+}
+
+func (r *methodRecorder) HandleConn(context.Context, stats.ConnStats) {}
+
+func TestNewABFSClient_StatsHandler(t *testing.T) {
+	require := require.New(t)
+	lis, err := net.Listen("tcp", "localhost:0")
+	require.NoError(err)
+	s, err := server.NewGRPCServer(&server.GRPCServerOpts{Server: inmemory.New()})
+	require.NoError(err)
+	go func() { _ = s.Serve(lis) }()
+	defer s.GracefulStop()
+
+	rec := &methodRecorder{}
+	c, err := NewABFSClient(&ABFSClientOpts{
+		Servers:      []string{lis.Addr().String()},
+		AuthInfo:     instance.CreateAuthInfo(instance.AuthTypeNone, "", "", true),
+		StatsHandler: rec,
+	})
+	require.NoError(err)
+	defer func() { _ = c.Close() }()
+	require.NoError(c.PutRefs(context.Background(), "example.com", "repo", []entities.RefHash{{Ref: "refs/heads/main", Hash: entities.EmptyFileHash}}))
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	require.Contains(rec.methods, "/abfs.ABFS/PutRefs")
 }
