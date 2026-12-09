@@ -28,6 +28,8 @@ Client components:
 
 Client state lives per instance under `~/.abfs/<instance>/` (`config`, `cache/`, `logs/`). The default instance is `default`, so the default paths are `~/.abfs/default/config` and `~/.abfs/default/cache`.
 
+> **Script paths:** All `scripts/...` commands below are relative to the directory containing this `SKILL.md` (`<skill-dir>/scripts/...`). Resolve `<skill-dir>` from where you loaded this skill before running them.
+
 ## Guardrails
 
 1. **Let `abfs doctor` decide compatibility.** The client and the `casfs` module must implement compatible interface versions, or mounts fail. Where you do not control the kernel module (containers, Cloud Workstations), keep the `abfs` client at a version `abfs doctor` accepts and never update it on your own.
@@ -43,14 +45,14 @@ Client state lives per instance under `~/.abfs/<instance>/` (`config`, `cache/`,
 bash scripts/ensure_abfs_ready.sh
 ```
 
-The script loads `casfs` with `modprobe` if it is not registered, starts `cacheman` if it is not running (with or without systemd), and then runs `abfs doctor -v`. Pass `--check-only` to change nothing. On a machine that was never initialized, do Steps 2 and 3 first.
+The script loads `casfs` with `modprobe` when `modprobe` and `/lib/modules/<kernel>` are present, starts `cacheman` if it is not running (with or without systemd), and then runs `abfs doctor -v`. Pass `--check-only` to change nothing, or `--instance <name>` for a named instance. On a machine that was never initialized, do Steps 2 and 3 first.
 
 To check by hand:
 
 ```bash
-grep -w casfs /proc/filesystems || sudo modprobe casfs
-abfs doctor -v        # cacheman, casfs module, compatibility, server
-abfs version --all    # client, cacheman, server, and kernel module
+grep -w casfs /proc/filesystems   # on standalone hosts/VMs, load with: sudo modprobe casfs
+abfs doctor -v                    # cacheman, casfs module, compatibility, server
+abfs version --all                # client, cacheman, server, and kernel module
 ```
 
 If `abfs` is missing or `abfs doctor` fails, see [references/troubleshooting.md](references/troubleshooting.md).
@@ -59,16 +61,31 @@ If `abfs` is missing or `abfs doctor` fails, see [references/troubleshooting.md]
 
 ## Step 2 — Configure the Client
 
-Write the client config (for AOSP the manifest server is `android.googlesource.com` and the manifest project is `platform/manifest`):
+Check what is already configured before asking the user or writing config:
+
+```bash
+abfs config -r 2>/dev/null || true
+df -h ~
+```
+
+If `remote-servers` is already set and matches the user's target server, keep it. Otherwise, **ask the user once** for any missing values rather than guessing:
+- **ABFS server address** (`host:50051`) — required.
+- **Connection and auth flags** — direct VPC (`--tunnel-ports 0`) or SSH tunnel, plus any admin-provided `--auth-type`, `--auth-audience`, `--disable-tls`, or `--root-ca-file`.
+- **Manifest source** — confirm AOSP defaults (`android.googlesource.com` and `platform/manifest`) or ask for their Gerrit host and manifest project.
+- **Cache sizing** — propose `--enable-index` and `--evict-threshold` set to 60–75% of the cache disk from `df -h` (the default is `1 TiB`, which can fill 200–500 GB workstation disks).
+
+Write the client config:
 
 ```bash
 abfs --remote-servers <ABFS_SERVER_HOST:50051> \
      --tunnel-ports 0 \
      --manifest-server <GERRIT_HOST> \
+     --enable-index \
+     --evict-threshold <SIZE> \
      config -w
 ```
 
-Add `--disable-tls` or `--root-ca-file <path>` if your ABFS admin tells you to. Run `abfs config` to print the effective config. For a custom cache directory, eviction, and SSH tunnel fields, see [assets/abfs-config-example.md](assets/abfs-config-example.md). Check flags for your version with `abfs <subcommand> --help`.
+Run `abfs config` to print the effective config. For auth/TLS flags, a custom cache directory, eviction, and SSH tunnel fields, see [assets/abfs-config-example.md](assets/abfs-config-example.md). Check flags for your version with `abfs <subcommand> --help`.
 
 ---
 
@@ -84,17 +101,17 @@ abfs init
 bash scripts/ensure_abfs_ready.sh
 ```
 
-The same by hand:
+The same by hand (use `setsid -f` so agent shell runners do not kill `cacheman` when the command returns):
 
 ```bash
 if ! abfs cacheman status; then
-  nohup abfs cacheman run > ~/.abfs/cacheman.log 2>&1 &
+  setsid -f abfs cacheman run >> ~/.abfs/default/logs/cacheman.log 2>&1 </dev/null
 fi
 abfs cacheman remote-ok
 abfs test-client health-check
 ```
 
-The health check must print `Service is up.`. Read `cacheman`'s own logs with `abfs cacheman tail`. Passing the Step 2 flags straight to `abfs ... init` does Steps 2 and 3 in one command.
+The health check must print `Service is up.`. Read `cacheman`'s own logs without blocking in follow mode: `abfs cacheman tail --all | tail -n 100`. Passing the Step 2 flags straight to `abfs ... init` does Steps 2 and 3 in one command.
 
 ---
 
@@ -115,7 +132,7 @@ The steps below reuse `MOUNT`. It is a plain shell variable, not exported, so it
 
 Any directory you own works. To share build cache hits, everyone has to mount at the same path (Guardrail 4). A shared path outside your home directory, such as `/src`, needs `sudo mkdir -p` and `sudo chown` once.
 
-- **Workspaces:** each mount belongs to a workspace, named after the mount directory (here `aosp-main`) unless you pass `--ws <name>`. Source, git, and repo state are synced to the ABFS store; `out/` is not. Use `--tmp-ws` for a throwaway mount. A workspace is not permanent storage: push changes you care about to Gerrit.
+- **Workspaces:** each mount belongs to a workspace. By default, the workspace name is derived from the relative mount path (not just the directory basename) unless you pass `--ws <name>`; check existing names with `abfs ws list`. Source, git, and repo state are synced to the ABFS store; `out/` is not. Use `--tmp-ws` for a throwaway mount. A workspace is not permanent storage: push changes you care about to Gerrit.
 - **Mount details:** mount logs `Saved Mount-Details started at <time> with hash <hash>`. Inspect it with `abfs inspect <hash>` (short: `abfs i <hash>`).
 - **Several branches at once:** each mount takes seconds, which suits parallel agent tasks such as backports. Give each branch its own directory:
   ```bash
@@ -134,8 +151,8 @@ Any directory you own works. To share build cache hits, everyone has to mount at
    cd "${MOUNT:?}"
    abfs setup "$PWD"
    ```
-   Setup creates `out` and `out/dist` with hash updates disabled, installs `ninjago`, `abfs-wrap`, `abfsbox`, `abfs-cmd-map`, and `tap` into `prebuilts/build-tools/linux-x86/bin/`, and writes `.ninjago.conf`.
-2. **Check Soong prerequisites.** Android 17 and later support ABFS natively. Older trees need Soong patches; see [references/android-soong-prereqs.md](references/android-soong-prereqs.md):
+   Setup creates `out` and `out/dist` with hash updates disabled, installs `ninjago`, `abfs-wrap`, `abfsbox`, `abfs-cmd-map`, `tap`, and `abfs-bazel-daemon` into `prebuilts/build-tools/linux-x86/bin/`, and writes `.ninjago.conf` and `vendor/abfs/vendorsetup.sh`.
+2. **Check Soong prerequisites.** Android 17 and later support ABFS natively. Older trees (Android 14–16) need Soong patches; see [references/android-soong-prereqs.md](references/android-soong-prereqs.md):
    ```bash
    bash scripts/check_soong_prereqs.sh --mount-root "${MOUNT:?}"
    ```
@@ -167,14 +184,15 @@ Any directory you own works. To share build cache hits, everyone has to mount at
 ## Step 7 — Unmount and Cache Hygiene
 
 ```bash
-cd ~                               # any process inside the mount blocks unmount
-abfs unmount "${MOUNT:?}"          # keeps the workspace
+cd ~                                         # any process inside the mount blocks unmount
+abfs unmount "${MOUNT:?}"                    # keeps the workspace
 abfs unmount --all
-abfs unmount --kill "${MOUNT:?}"   # also kills processes keeping it busy
-abfs remount "${MOUNT:?}"          # brings the workspace back
+abfs unmount --kill "${MOUNT:?}"             # also kills processes keeping it busy
+abfs remount "${MOUNT:?}"                    # brings the workspace back
+abfs remount "${MOUNT:?}" --ws <name>        # required if mounted with --ws <name>
 ```
 
-`abfs unmount --rm` deletes the workspace and its unsubmitted changes.
+`abfs unmount --rm` deletes the workspace and its unsubmitted changes, and prompts interactively (`[y/N]`) — ask for explicit user confirmation before running it.
 
 Free local cache space only through `cacheman`, never with `rm -rf` inside the cache directory. Do it when no build is running, after unmounting:
 
@@ -192,7 +210,7 @@ The clean stops `cacheman`. Without systemd it stays stopped, and the second com
 
 ### Containers and Google Cloud Workstations
 
-- **The host node owns `casfs`.** Container-Optimized OS nodes provide the module for the node kernel. Never build or install a kernel module inside the container, and never touch host GRUB or Secure Boot. If the module is present on the node but not loaded and the container is privileged, `sudo modprobe casfs` loads it.
+- **The host node owns `casfs`.** Container-Optimized OS nodes provide the module for the node kernel. Never build or install a kernel module inside the container, and never touch host GRUB or Secure Boot. On Cloud Workstations, `modprobe` and `/lib/modules/<kernel>` are absent inside the container, so `casfs` must be loaded on the host VM via `WorkstationConfig` (`host.gceInstance.startupScriptUri`). Only generic privileged containers with host `/lib/modules/<kernel>` bind-mounted and `modprobe` installed can run `sudo modprobe casfs`.
 - **The node fixes the `casfs` version.** Build the `abfs` client in the container image from a tag or commit that `abfs doctor` accepts on that node; do not update it blindly.
 - **No systemd as PID 1.** `abfs init` does not start `cacheman`, and nothing restarts it after the workstation restarts. Run `bash scripts/ensure_abfs_ready.sh` before mounting.
 - **Privileges.** `fs: kmod` mounts need a privileged container or `CAP_SYS_ADMIN`. The client's `make` grants the mount helper `casfs-mounter` the file capabilities it needs (`CAP_SYS_ADMIN`, `CAP_SYS_MODULE`) with `setcap` from `libcap2-bin`.

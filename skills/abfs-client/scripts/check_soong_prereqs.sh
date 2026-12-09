@@ -51,6 +51,7 @@ readonly -A PATCH_CHANGE=(
 )
 
 MOUNT_ROOT="."
+VERBOSE=0
 
 #######################################
 # Print CLI usage information.
@@ -64,14 +65,14 @@ Usage: check_soong_prereqs.sh [OPTIONS]
 Checks <mount_root>/build/soong with 'git merge-base --is-ancestor' against
 known AOSP baselines (aosp_EOL, android-15.0.0_r36, android-15.0.0_r1,
 android-14.0.0_r27) and prints the newest one that HEAD contains, with the
-ABFS Soong reference patch for it. Use this for branches older than
-Android 17. aosp_EOL is the last commit on the public AOSP main branch.
-
-The check only compares history. It cannot tell whether a patch is already
-applied, and Android 17 and later need no patch whatever it prints.
+ABFS Soong reference patch for it. Also checks for an existing SOONG_NINJA
+hook. Use this for branches older than Android 17. aosp_EOL is the last
+commit on the public AOSP main branch.
 
 Options:
   --mount-root <path>   Android tree root (default: current directory).
+  --verbose             Also print missing local baselines and git fetch
+                        hint even when a baseline already matched.
   -h, --help            Show this help message and exit.
 
 Exit status: 0 when the check ran, 1 when build/soong is not a Git
@@ -94,7 +95,7 @@ err() {
 #######################################
 # Parse command-line arguments.
 # Globals:
-#   MOUNT_ROOT
+#   MOUNT_ROOT, VERBOSE
 # Arguments:
 #   Script CLI arguments.
 #######################################
@@ -108,6 +109,10 @@ parse_args() {
         fi
         MOUNT_ROOT="$2"
         shift 2
+        ;;
+      --verbose)
+        VERBOSE=1
+        shift
         ;;
       -h|--help)
         usage
@@ -123,7 +128,25 @@ parse_args() {
 }
 
 #######################################
+# Check whether build/soong already references SOONG_NINJA.
+# Arguments:
+#   Path to the build/soong repository.
+# Returns:
+#   0 if found, 1 otherwise.
+#######################################
+has_soong_ninja_hook() {
+  local soong_dir="$1"
+  if [[ -d "${soong_dir}/ui/build" ]]; then
+    git -C "${soong_dir}" grep -q 'SOONG_NINJA' -- ui/build 2>/dev/null
+  else
+    git -C "${soong_dir}" grep -q 'SOONG_NINJA' 2>/dev/null
+  fi
+}
+
+#######################################
 # Print which baselines are ancestors of build/soong HEAD.
+# Globals:
+#   VERBOSE
 # Arguments:
 #   Path to the build/soong repository.
 # Outputs:
@@ -145,6 +168,13 @@ check_ancestors() {
 
   head_sha="$(git -C "${soong_dir}" rev-parse --short HEAD)"
   log_info "Checking ${soong_dir} HEAD (${head_sha})..."
+
+  if has_soong_ninja_hook "${soong_dir}"; then
+    log_info "Found SOONG_NINJA hook in build/soong (ABFS Soong support" \
+      "appears present)."
+  else
+    log_info "No SOONG_NINJA hook found in build/soong."
+  fi
 
   for label in "${BASELINES[@]}"; do
     resolved_ref=""
@@ -183,7 +213,8 @@ check_ancestors() {
     log_warn "No listed baseline is an ancestor of HEAD."
   fi
 
-  if (( ${#missing_refs[@]} > 0 )); then
+  if (( ${#missing_refs[@]} > 0 )) \
+    && [[ -z "${newest_match}" || "${VERBOSE}" -eq 1 ]]; then
     log_warn "Baselines not found locally: ${missing_refs[*]}"
     log_warn "Fetch them with:"
     log_warn "  git -C ${soong_dir} fetch ${AOSP_SOONG_URL} main --tags"

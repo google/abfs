@@ -95,7 +95,11 @@ evict-threshold: 50000000000
 | `CacheDir` (`cache-dir`) | `--cache-dir` | Local cache directory managed by `cacheman`. Defaults to `~/.abfs/default/cache`. Move it to a larger disk when the home disk is small; never edit its contents. |
 | `FSType` (`fs`) | `--fs` | Filesystem backend. `kmod` uses the `casfs` kernel module. |
 | `EnableIndex` (`enable-index`) | `--enable-index` | Tracks cached objects in an index. Keep it `true` so eviction works. |
-| `EvictThreshold` (`evict-threshold`) | `--evict-threshold` | Cache size at which eviction starts. The file stores bytes; the flag accepts sizes such as `100GB`, and `abfs config` also prints it as `evict-threshold-human`. Zero means unbounded. It is not a percentage. |
+| `EvictThreshold` (`evict-threshold`) | `--evict-threshold` | Cache size at which eviction starts. **Defaults to `1 TiB`**, which will cause `ENOSPC` on 200–500 GB Cloud Workstation disks unless lowered explicitly (set to 60–75% of disk size with `--enable-index`). The file stores bytes; the flag accepts sizes such as `100GB`, and `abfs config` also prints it as `evict-threshold-human`. Zero means unbounded. It is not a percentage. |
+| `AuthType` (`auth-type`) | `--auth-type` | Authentication mode for the ABFS server (e.g., `gcpuser`, `gcpsa`, or `none`). |
+| `AuthAudience` (`auth-audience`) | `--auth-audience` | Audience for the auth token when required by the server. |
+| `DisableTLS` (`disable-tls`) | `--disable-tls` | Disables TLS for remote server connections (plaintext servers only). |
+| `RootCAFile` (`root-ca-file`) | `--root-ca-file` | Path to a custom root CA certificate file instead of system defaults. |
 | `TunnelPorts` (`tunnel-ports`) | `--tunnel-ports` | Local ports for SSH port-forwarding to the servers. `0` means no forwarding. |
 | `RemoteProject` (`remote-project`) | `--remote-project` | GCP project of the buildman Pub/Sub topics and subscriptions. Leave it unset unless your admin gives you a value. |
 | `RemoteZone` (`remote-zone`) | `--remote-zone` | Deprecated and ignored by current clients. |

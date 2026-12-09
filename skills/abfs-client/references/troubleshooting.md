@@ -3,10 +3,10 @@
 Start with the built-in diagnostics:
 
 ```bash
-abfs doctor -v        # stops at the first failing check and suggests a fix
-abfs version --all    # client, cacheman, server, and kernel module versions
-abfs cacheman tail    # cacheman logs
-abfs sysreport        # report to attach to a bug
+abfs doctor -v                          # stops at the first failing check and suggests a fix
+abfs version --all                      # client, cacheman, server, and kernel module versions
+abfs cacheman tail --all | tail -n 100  # recent cacheman logs (bare 'tail' blocks in follow mode)
+abfs sysreport                          # report to attach to a bug
 ```
 
 `abfs doctor` runs these checks in order: `cacheman-status`, `cacheman-compatibility`, `cacheman-remote`, `casfs-module`, `casfs-compatibility`, `casfs-upstream`, and `server`. Skip one with `--skip <check>`.
@@ -40,12 +40,13 @@ abfs sysreport        # report to attach to a bug
    ```bash
    sudo setcap CAP_SYS_ADMIN,CAP_SYS_MODULE+ep "$(command -v casfs-mounter)"
    ```
-   `getcap` and `setcap` come from the `libcap2-bin` package.
+   `getcap` and `setcap` come from `libcap2-bin`. If missing (common on `code-oss` Cloud Workstations images), install it with `sudo apt-get update && sudo apt-get install -y libcap2-bin`.
 2. **Check container privileges.** File capabilities only take effect when the container allows them:
    ```bash
    grep -E '^(CapBnd|NoNewPrivs):' /proc/self/status
    ```
    `CapBnd` must include `CAP_SYS_ADMIN` (decode it with `capsh --decode=<value>`), and `NoNewPrivs` must be `0`. On Cloud Workstations this means a privileged container. That is part of the workstation configuration and cannot be changed from inside the container.
+3. **`casfs` module not loaded on Cloud Workstations.** Cloud Workstations containers do not include `modprobe` or `/lib/modules/<kernel>`. Load `casfs` on the host VM via `WorkstationConfig` (`host.gceInstance.startupScriptUri` running `modprobe casfs`) rather than from inside the container.
 
 **Unmount fails because the mount is busy:** any process inside the mount blocks it, even a shell. Leave the directory, or let ABFS kill the processes (`MOUNT` is the mount point, as set in SKILL.md Step 4):
 
@@ -56,28 +57,43 @@ abfs unmount --kill "${MOUNT:?}"
 
 ---
 
-## 3. `abfs test-client health-check` Fails or a Mount Hangs
+## 3. `abfs test-client health-check` Fails, Mount Hangs, or `ENETDOWN`
 
 A healthy check prints `Service is up.`.
 
 1. **Is `cacheman` running?**
    ```bash
    abfs cacheman status
-   abfs cacheman tail
+   abfs cacheman tail --all | tail -n 100
    ```
-   Without systemd (containers, Cloud Workstations), nothing starts `cacheman` after a restart. Start it with `bash scripts/ensure_abfs_ready.sh`. Its stdout and stderr are in `~/.abfs/cacheman.log`.
+   Without systemd (containers, Cloud Workstations), nothing starts `cacheman` after a restart. Start it with `bash scripts/ensure_abfs_ready.sh` (which uses `setsid -f` so agent tool runners do not kill it on return). Its stdout and stderr are in `${ABFS_BASE_DIR:-~/.abfs}/<instance>/logs/cacheman.log`.
 
    If commands fail with `dial unix <path>/cache/socket: connect: invalid argument`, the cache directory path is too long for a Unix socket (the limit is about 100 characters). Use a shorter `cache-dir`.
-2. **Does `cacheman` reach the server?**
+2. **Stale or disconnected mounts (`ENETDOWN`):** If `cacheman` was killed or restarted while mounts were active, accesses fail with `ENETDOWN` (`disconnected -100`) even though `abfs doctor -v` may still exit `0` after `cacheman` restarts. Clear the stale mount before remounting:
+   ```bash
+   cd ~
+   abfs unmount --kill "${MOUNT:?}"   # or if stuck: sudo umount -l "${MOUNT:?}"
+   ```
+3. **High-concurrency socket `EAGAIN` during Ninja builds (e.g., `-j64`):** The default Linux listen backlog (`net.core.somaxconn`) can overflow when many build workers connect to `cacheman`'s Unix socket at once. Raise it if the container/host allows sysctl writes:
+   ```bash
+   sudo sysctl -w net.core.somaxconn=8192
+   ```
+4. **Mount limit (`casfs_max_mounts`):** If mounting fails after opening many workspaces, check the module limit and active mounts:
+   ```bash
+   cat /sys/module/casfs/parameters/casfs_max_mounts
+   abfs mount --list
+   ```
+   Unmount unused workspaces with `abfs unmount <path>`.
+5. **Does `cacheman` reach the server?**
    ```bash
    abfs cacheman remote-ok
    abfs config
    nc -zv <ABFS_SERVER_HOST> 50051
    ```
    Check that the VPC, firewall, and load balancer let the client subnet reach `abfs-server:50051`. If `tunnel-ports` is not `0`, check the SSH tunnel as well.
-3. **Does the TLS setting match the server?** A client needs `--disable-tls` for a plaintext server, or `--root-ca-file <path>` for a private CA.
-4. **Is the server process up?** A refused connection means nothing is listening at that address. Ask your ABFS admin to check the server.
-5. **Is the branch still being seeded?** The server-side git-pusher can take a long time to import a new branch. Until it finishes, `abfs mount` reports `project <name>: remote branch <revision> not found in upstream ...` followed by `Failing projects:`. On the server, the pusher logs `still uploading` for projects in progress. Wait and retry. A failed mount stays mounted, so run `abfs unmount -k "${MOUNT:?}"` first. Older material names the pusher `abfs gerrit upload-daemon`; the current command is `abfs git-pusher`.
+6. **Does the TLS setting match the server?** A client needs `--disable-tls` for a plaintext server, or `--root-ca-file <path>` for a private CA.
+7. **Is the server process up?** A refused connection means nothing is listening at that address. Ask your ABFS admin to check the server.
+8. **Is the branch still being seeded?** The server-side git-pusher can take a long time to import a new branch. Until it finishes, `abfs mount` reports `project <name>: remote branch <revision> not found in upstream ...` followed by `Failing projects:`. On the server, the pusher logs `still uploading` for projects in progress. Wait and retry. A failed mount stays mounted, so run `abfs unmount -k "${MOUNT:?}"` first. Older material names the pusher `abfs gerrit upload-daemon`; the current command is `abfs git-pusher`.
 
 ---
 

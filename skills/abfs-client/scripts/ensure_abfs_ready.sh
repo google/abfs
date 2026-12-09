@@ -20,10 +20,12 @@
 
 set -euo pipefail
 
-readonly LOG_FILE="${HOME}/.abfs/cacheman.log"
-
 CHECK_ONLY=0
 TIMEOUT_SECONDS=30
+INSTANCE="${ABFS_INSTANCE:-default}"
+BASE_DIR="${ABFS_BASE_DIR:-${HOME}/.abfs}"
+LOG_FILE=""
+ABFS_FLAGS=()
 
 #######################################
 # Print CLI usage information.
@@ -39,20 +41,23 @@ Run 'abfs init' once before using this script (see SKILL.md).
 
 Steps:
   1. Load the casfs kernel module with 'sudo -n modprobe casfs' if it is not
-     registered.
+     registered and modprobe + /lib/modules/<kernel> are available.
   2. Start cacheman if 'abfs cacheman status' reports it is not running:
      'abfs cacheman restart' when a systemd user manager exists, otherwise
-     'nohup abfs cacheman run' in the background.
+     'setsid -f abfs cacheman run' (fallback: nohup) in the background.
   3. Run 'abfs doctor -v' and exit with its result.
 
 Options:
+  --instance <name>   ABFS instance name (default: $ABFS_INSTANCE or
+                      'default').
   --check-only        Change nothing; only report (same as 'abfs doctor -v').
   --timeout <secs>    Seconds to wait for a cacheman started in the
                       background to answer (default: 30).
   -h, --help          Show this help message and exit.
 
-Without systemd, cacheman's stdout and stderr go to ~/.abfs/cacheman.log.
-Read cacheman's own logs with 'abfs cacheman tail'.
+Without systemd, cacheman's stdout and stderr go to:
+  ${ABFS_BASE_DIR:-~/.abfs}/<instance>/logs/cacheman.log
+Read cacheman's own logs with 'abfs cacheman tail --all | tail -n 100'.
 EOF
 }
 
@@ -71,13 +76,25 @@ err() {
 #######################################
 # Parse command-line arguments.
 # Globals:
-#   CHECK_ONLY, TIMEOUT_SECONDS
+#   CHECK_ONLY, TIMEOUT_SECONDS, INSTANCE, BASE_DIR, LOG_FILE, ABFS_FLAGS
 # Arguments:
 #   Script CLI arguments.
 #######################################
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      --instance)
+        if [[ $# -lt 2 || -z "$2" ]]; then
+          err "--instance requires a non-empty instance name."
+          exit 2
+        fi
+        if [[ ! "$2" =~ ^[A-Za-z0-9._-]+$ ]]; then
+          err "--instance must match ^[A-Za-z0-9._-]+$."
+          exit 2
+        fi
+        INSTANCE="$2"
+        shift 2
+        ;;
       --check-only)
         CHECK_ONLY=1
         shift
@@ -105,6 +122,11 @@ parse_args() {
         ;;
     esac
   done
+
+  LOG_FILE="${BASE_DIR}/${INSTANCE}/logs/cacheman.log"
+  if [[ "${INSTANCE}" != "default" ]]; then
+    ABFS_FLAGS=(--instance "${INSTANCE}")
+  fi
 }
 
 #######################################
@@ -117,17 +139,35 @@ casfs_is_loaded() {
 }
 
 #######################################
+# Check whether modprobe is installed on this host/container.
+# Returns:
+#   0 if available, 1 otherwise.
+#######################################
+has_modprobe() {
+  command -v modprobe >/dev/null 2>&1 \
+    || [[ -x /sbin/modprobe ]] \
+    || [[ -x /usr/sbin/modprobe ]]
+}
+
+#######################################
 # Load the casfs kernel module if it is missing. A failure is only a
 # warning here; 'abfs doctor' decides whether it matters.
 # Globals:
 #   CHECK_ONLY
 #######################################
 ensure_casfs_loaded() {
+  local kernel_release
+
   if casfs_is_loaded; then
     return 0
   fi
 
-  if (( CHECK_ONLY == 0 )) && command -v sudo >/dev/null 2>&1; then
+  kernel_release="$(uname -r)"
+
+  if (( CHECK_ONLY == 0 )) \
+    && command -v sudo >/dev/null 2>&1 \
+    && has_modprobe \
+    && [[ -d "/lib/modules/${kernel_release}" ]]; then
     log_info "casfs is not loaded; trying 'sudo -n modprobe casfs'..."
     if sudo -n modprobe casfs 2>/dev/null && casfs_is_loaded; then
       log_info "Loaded the casfs kernel module."
@@ -135,22 +175,28 @@ ensure_casfs_loaded() {
     fi
   fi
 
-  log_warn "The casfs kernel module is not loaded (kernel $(uname -r))."
-  log_warn "In a container the host node must provide casfs, and the"
-  log_warn "container needs the privileges to load it. Do not build or"
-  log_warn "install a kernel module inside the container."
+  log_warn "The casfs kernel module is not loaded (kernel ${kernel_release})."
+  if ! has_modprobe || [[ ! -d "/lib/modules/${kernel_release}" ]]; then
+    log_warn "modprobe or /lib/modules/${kernel_release} is absent in this"
+    log_warn "environment. On Cloud Workstations, load casfs on the host VM"
+    log_warn "via WorkstationConfig (host.gceInstance.startupScriptUri)."
+  else
+    log_warn "In a container the host node must provide casfs, and the"
+    log_warn "container needs the privileges to load it."
+  fi
+  log_warn "Do not build or install a kernel module inside a container."
 }
 
 #######################################
 # Start cacheman. A failure is only a warning here; 'abfs doctor' reports
 # the reason.
 # Globals:
-#   LOG_FILE, TIMEOUT_SECONDS
+#   LOG_FILE, TIMEOUT_SECONDS, ABFS_FLAGS
 #######################################
 start_cacheman() {
   if systemctl --user >/dev/null 2>&1; then
     log_info "Starting cacheman with 'abfs cacheman restart'..."
-    if ! abfs cacheman restart; then
+    if ! abfs "${ABFS_FLAGS[@]}" cacheman restart; then
       log_warn "'abfs cacheman restart' failed."
     fi
     return 0
@@ -158,10 +204,17 @@ start_cacheman() {
 
   log_info "No systemd user manager; starting 'abfs cacheman run'..."
   mkdir -p "$(dirname "${LOG_FILE}")"
-  nohup abfs cacheman run >> "${LOG_FILE}" 2>&1 </dev/null &
-  if ! abfs cacheman ping -t "${TIMEOUT_SECONDS}s"; then
+  if command -v setsid >/dev/null 2>&1; then
+    setsid -f abfs "${ABFS_FLAGS[@]}" cacheman run \
+      >> "${LOG_FILE}" 2>&1 </dev/null
+  else
+    nohup abfs "${ABFS_FLAGS[@]}" cacheman run \
+      >> "${LOG_FILE}" 2>&1 </dev/null &
+  fi
+  if ! abfs "${ABFS_FLAGS[@]}" cacheman ping -t "${TIMEOUT_SECONDS}s"; then
     log_warn "cacheman did not answer within ${TIMEOUT_SECONDS}s."
-    log_warn "See 'abfs cacheman tail' and ${LOG_FILE}."
+    log_warn "See 'abfs ${ABFS_FLAGS[*]:+${ABFS_FLAGS[*]} }cacheman tail" \
+      "--all | tail -n 100' and ${LOG_FILE}."
   fi
 }
 
@@ -175,7 +228,7 @@ main() {
 
   ensure_casfs_loaded
 
-  if ! abfs cacheman status >/dev/null 2>&1; then
+  if ! abfs "${ABFS_FLAGS[@]}" cacheman status >/dev/null 2>&1; then
     if (( CHECK_ONLY == 1 )); then
       log_warn "cacheman is not running (--check-only: not starting it)."
     else
@@ -183,7 +236,7 @@ main() {
     fi
   fi
 
-  if ! abfs doctor -v; then
+  if ! abfs "${ABFS_FLAGS[@]}" doctor -v; then
     err "'abfs doctor' found a problem. Follow its suggestion above, or"
     err "see references/troubleshooting.md."
     exit 1

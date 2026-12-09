@@ -3,7 +3,7 @@
 ## Which Trees Need Patches
 
 - **Android 17 and later:** `platform/build/soong` supports ABFS natively. Run `abfs setup "$PWD"` and build.
-- **Older branches** (for example Android 14 and Android 15, including OEM and AAOS forks): `platform/build/soong` needs an ABFS reference patch before an ABFS build works.
+- **Older branches (Android 14, 15, and 16, including OEM and AAOS forks):** `platform/build/soong` needs an ABFS reference patch before an ABFS build works. Android 16 branches do not have a dedicated AOSP tag in the table below; check whether `aosp_EOL` is an ancestor or backport the closest reference patch.
 - **Patches:** https://android-review.googlesource.com/q/hashtag:abfs_reference_patches
 
 ## Reference Patches
@@ -28,11 +28,9 @@ Mount the branch, then run the check (`MOUNT` is the mount point, as set in SKIL
 bash scripts/check_soong_prereqs.sh --mount-root "${MOUNT:?}"
 ```
 
-The script runs `git merge-base --is-ancestor <baseline> HEAD` in `<mount-root>/build/soong` for each baseline in the table, newest first. It prints the newest baseline that is an ancestor of `HEAD` and the reference patch for it. It finds a baseline by its tag, or by its commit when the tag is missing.
+The script runs `git merge-base --is-ancestor <baseline> HEAD` in `<mount-root>/build/soong` for each baseline in the table, newest first, and also checks whether `SOONG_NINJA` hooks are already present in `build/soong`. It prints the newest baseline that is an ancestor of `HEAD` and the reference patch for it. It finds a baseline by its tag, or by its commit when the tag is missing.
 
-If no baseline matches, the branch is not built on any of them (for example a tag on a different Android 14 release branch). Expect to backport a patch by hand.
-
-The check only compares history. It cannot tell whether a patch is already applied, and it also prints a baseline for Android 17 and later, where no patch is needed.
+If no baseline matches, the branch is not built on any of them (for example a tag on a different Android 14/16 release branch). Expect to backport a patch by hand. Pass `--verbose` to also print missing local baselines and the `git fetch` command when a baseline already matched.
 
 ## Apply the Patch
 
