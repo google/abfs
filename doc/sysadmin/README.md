@@ -337,6 +337,30 @@ Things to know:
   Then run `abfs cacheman restart`.
 * The server records `rpc.server.call.duration` for each gRPC method and status code, with buckets from 50 microseconds to 1 hour. gRPC health checks and reflection are not recorded.
 
+git-pusher records the metrics below. Each line gives the OpenTelemetry name, the Prometheus name, the kind, the unit and the attributes. Gauges and up-down counters are read when the metrics are collected, and only after the pusher has loaded its first config. "Own projects" are the projects assigned to this pusher.
+
+* `abfs.pusher.pushes` (`abfs_pusher_pushes_total`): counter, `{push}`, `result` (`ok`, `error`, `canceled`). Project pushes.
+* `abfs.pusher.push.duration` (`abfs_pusher_push_duration_seconds`): histogram, `s`, `result`. Time from fetch to the end of upload, with buckets from 1 second to 4 hours.
+* `abfs.pusher.project.count` (`abfs_pusher_project_count`): up-down counter, `{project}`, `state` (the push state) and `seeded` (pushed successfully at least once). Own projects. Every state is reported, as 0 when no project has it.
+* `abfs.pusher.pool.project.count` (`abfs_pusher_pool_project_count`): gauge, `{project}`. Projects in the manifests of the whole pool, the same on every pusher.
+* `abfs.pusher.failing_project.count` (`abfs_pusher_failing_project_count`): up-down counter, `{project}`. Own projects whose last push failed.
+* `abfs.pusher.oldest_success.age` (`abfs_pusher_oldest_success_age_seconds`): gauge, `s`. Time since the least recent last successful push among the seeded own projects. Not reported until a project is seeded.
+* `abfs.pusher.mirror.size` (`abfs_pusher_mirror_size_bytes`): up-down counter, `By`, `seeded`. Size of the pack files in the local mirrors, read from disk every 30 s. Loose objects are not counted.
+* `abfs.pusher.unmirrored_project.count` (`abfs_pusher_unmirrored_project_count`): up-down counter, `{project}`. Own projects whose local mirror is not initialized yet.
+* `abfs.pusher.dagsync.request.count` (`abfs_pusher_dagsync_request_count`): up-down counter, `{request}`, `state` and `type` (dagsync's names). Upload requests of the pushes that are uploading. A pair seen once is reported as 0 while no push uploads.
+* `abfs.pusher.io` (`abfs_pusher_io_bytes_total`): counter, `By`, `direction` (`sent`, `received`). Message bytes to and from the ABFS server.
+* `abfs.pusher.repo.count` (`abfs_pusher_repo_count`): up-down counter, `{repo}`, `listed` (listed successfully at least once). Watched manifest repositories.
+* `abfs.pusher.failing_repo.count` (`abfs_pusher_failing_repo_count`): up-down counter, `{repo}`. Watched manifest repositories whose last listing failed.
+
+A stopped pusher stops reporting, so a sum over the running pushers alone can look complete. Compare it with the pool gauge instead. The seed progress is `sum(abfs_pusher_project_count{seeded="true"}) / max(abfs_pusher_pool_project_count)`, and the seed is ready when all of these hold:
+
+```promql
+max(abfs_pusher_pool_project_count) > 0
+sum(abfs_pusher_project_count{seeded="true"}) == max(abfs_pusher_pool_project_count)
+sum(abfs_pusher_failing_project_count) == 0
+sum(abfs_pusher_repo_count{listed="false"}) == 0
+```
+
 ### Traces
 
 ABFS traces with OpenTelemetry when `OTEL_TRACES_EXPORTER` names an exporter, as one name or a comma-separated list. Case does not matter. Tracing is off when the variable is empty or `none`, and when `OTEL_SDK_DISABLED=true`. It does not depend on `metrics-provider` or `record-client-metrics`. The exporters are:

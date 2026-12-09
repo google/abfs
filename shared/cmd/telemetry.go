@@ -22,6 +22,7 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/stats"
@@ -85,6 +86,10 @@ func telemetryAttributes(labels map[string]string) []attribute.KeyValue {
 // TelemetryProvider gives a command what CliExec set up. A nil handler is not
 // installed.
 type TelemetryProvider struct {
+	// MeterProvider is the one Setup built: an SDK provider for a daemon with
+	// metrics on, one that builds its pipeline at the first Meter call for a
+	// short command, and a no-op one when metrics are off.
+	MeterProvider  metric.MeterProvider
 	TracerProvider trace.TracerProvider
 	ClientHandler  stats.Handler
 	ServerHandler  stats.Handler
@@ -94,10 +99,13 @@ func newTelemetryProvider(c *CliExec) (*TelemetryProvider, error) {
 	if c.telemetryProvider != nil {
 		return c.telemetryProvider, nil
 	}
-	p := &TelemetryProvider{TracerProvider: otel.GetTracerProvider()}
+	p := &TelemetryProvider{MeterProvider: otel.GetMeterProvider(), TracerProvider: otel.GetTracerProvider()}
 	if c.telemetry != nil {
 		p.ClientHandler = c.telemetry.ClientHandler
 		p.ServerHandler = c.telemetry.ServerHandler
+		if c.telemetry.MeterProvider != nil {
+			p.MeterProvider = c.telemetry.MeterProvider
+		}
 		if c.telemetry.TracerProvider != nil {
 			p.TracerProvider = c.telemetry.TracerProvider
 		}

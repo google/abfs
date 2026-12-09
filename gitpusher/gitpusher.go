@@ -29,6 +29,7 @@ import (
 	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
 	"github.com/ssgelm/cookiejarparser"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/stats"
 
@@ -62,6 +63,9 @@ type GitPusher struct {
 	httpGitPusher *httpGitPusher
 	clientHandler stats.Handler
 	telemetry     *pusherTelemetry
+
+	tracerProvider trace.TracerProvider
+	meterProvider  metric.MeterProvider
 }
 
 type NewGitPusherArgs struct {
@@ -73,14 +77,19 @@ type NewGitPusherArgs struct {
 	AuthInfo     instance.AuthInfo
 
 	ClientHandler stats.Handler
-	// TracerProvider defaults to the global one.
+	// TracerProvider and MeterProvider default to the global ones.
 	TracerProvider trace.TracerProvider
+	MeterProvider  metric.MeterProvider
 }
 
 func NewGitPusher(args *NewGitPusherArgs) *GitPusher {
 	tp := args.TracerProvider
 	if tp == nil {
 		tp = otel.GetTracerProvider()
+	}
+	mp := args.MeterProvider
+	if mp == nil {
+		mp = otel.GetMeterProvider()
 	}
 	return &GitPusher{
 		instanceName:       args.InstanceName,
@@ -91,12 +100,23 @@ func NewGitPusher(args *NewGitPusherArgs) *GitPusher {
 		authInfo:           args.AuthInfo,
 		shgit:              &shellgit.ShellGit{BinPath: args.GitBin},
 		clientHandler:      args.ClientHandler,
-		telemetry:          newPusherTelemetry(tp),
+		tracerProvider:     tp,
+		meterProvider:      mp,
 	}
 }
 
 func (g *GitPusher) Run(ctx context.Context) error {
 	g.startTime = time.Now()
+	tel, err := newPusherTelemetry(g.meterProvider, g.tracerProvider)
+	if err != nil {
+		return err
+	}
+	g.telemetry = tel
+	defer func() {
+		if err := tel.Close(); err != nil {
+			log.Printf("Failed to stop git-pusher metrics: %v", err)
+		}
+	}()
 
 	client, err := abfsclient.NewABFSClient(&abfsclient.ABFSClientOpts{
 		Servers:      g.servers,
@@ -154,6 +174,7 @@ func (g *GitPusher) handleConfigChange(newConfig *GitPusherPoolConfig, configHas
 
 	if g.repoSched == nil {
 		g.repoSched = newRepoScheduler(g.newProjectLister, g.projectSched)
+		g.telemetry.watchProjects(g.projectSched)
 	}
 
 	g.handleReposChange(newConfig)
@@ -212,6 +233,7 @@ func (g *GitPusher) handleReposChange(newConfig *GitPusherPoolConfig) {
 		if err := g.repoSched.RemoveRepo(r); err != nil {
 			log.Printf("Failed to remove repo %q: %v", r.Name(), err)
 		}
+		g.telemetry.unwatchRepo(r.Name())
 	}
 	for _, r := range update {
 		if err := g.repoSched.UpdateRepo(r); err != nil {
@@ -220,7 +242,10 @@ func (g *GitPusher) handleReposChange(newConfig *GitPusherPoolConfig) {
 	}
 }
 
+// newProjectPusher runs under the scheduler lock, which the sweep waits for, so
+// the sweep sees the new pusher.
 func (g *GitPusher) newProjectPusher(config *ProjectConfig) Pusher {
+	g.telemetry.refreshMirrorsSoon()
 	return newPusher(config, g, g.instanceName)
 }
 

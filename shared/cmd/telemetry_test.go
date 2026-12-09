@@ -216,6 +216,7 @@ func TestRun_InjectsTelemetry(t *testing.T) {
 			if tt.traces != "" {
 				require.Equal(c.telemetry.TracerProvider, got.TracerProvider, "the injected tracer provider is the one Setup built")
 			}
+			require.Equal(c.telemetry.MeterProvider, got.MeterProvider, "the injected meter provider is the one Setup built")
 		})
 	}
 }

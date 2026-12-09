@@ -105,6 +105,7 @@ func (c *gitPusherCmd) run(ctx context.Context) error {
 		AuthInfo:       config.GetAuthInfo(),
 		ClientHandler:  c.ClientHandler,
 		TracerProvider: c.TracerProvider,
+		MeterProvider:  c.MeterProvider,
 	})
 
 	return pusher.Run(ctx)
