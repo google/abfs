@@ -20,23 +20,31 @@ import (
 	"slices"
 	"strings"
 
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
+	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc/stats"
 
 	"github.com/google/abfs/shared/metrics"
 	"github.com/google/abfs/shared/metrics/otelmetrics"
 	"github.com/google/abfs/shared/telemetry"
 )
 
-// startTelemetry leaves metrics off on a setup error, as an unknown metrics
+// startTelemetry leaves a signal off on a setup error, as an unknown metrics
 // provider does.
-func (c *CliExec) startTelemetry(ctx context.Context) func(context.Context) error {
+func (c *CliExec) startTelemetry(ctx context.Context) *telemetry.Telemetry {
 	tel, err := telemetry.Setup(ctx, c.telemetryConfig())
-	if err != nil {
-		log.Printf("Warning: metrics: %v, continuing without metrics", err)
-		return func(context.Context) error { return nil }
+	errs := []error{err}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		errs = joined.Unwrap()
 	}
-	return tel.Shutdown
+	for _, err := range errs {
+		if err != nil {
+			log.Printf("Warning: %v, continuing without that signal", err)
+		}
+	}
+	return tel
 }
 
 func (c *CliExec) telemetryConfig() telemetry.Config {
@@ -72,4 +80,40 @@ func telemetryAttributes(labels map[string]string) []attribute.KeyValue {
 	}
 	slices.SortFunc(attrs, func(a, b attribute.KeyValue) int { return strings.Compare(string(a.Key), string(b.Key)) })
 	return attrs
+}
+
+// TelemetryProvider gives a command what CliExec set up. A nil handler is not
+// installed.
+type TelemetryProvider struct {
+	TracerProvider trace.TracerProvider
+	ClientHandler  stats.Handler
+	ServerHandler  stats.Handler
+}
+
+func newTelemetryProvider(c *CliExec) (*TelemetryProvider, error) {
+	if c.telemetryProvider != nil {
+		return c.telemetryProvider, nil
+	}
+	p := &TelemetryProvider{TracerProvider: otel.GetTracerProvider()}
+	if c.telemetry != nil {
+		p.ClientHandler = c.telemetry.ClientHandler
+		p.ServerHandler = c.telemetry.ServerHandler
+		if c.telemetry.TracerProvider != nil {
+			p.TracerProvider = c.telemetry.TracerProvider
+		}
+	}
+	c.telemetryProvider = p
+	return p, nil
+}
+
+// Close is a no-op: CliExec shuts telemetry down after the other providers.
+func (p *TelemetryProvider) Close() error {
+	return nil
+}
+
+func (c *CliExec) clientHandler() stats.Handler {
+	if c.telemetry == nil {
+		return nil
+	}
+	return c.telemetry.ClientHandler
 }

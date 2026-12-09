@@ -45,6 +45,7 @@ type pushCmd struct {
 	*root.RootCmd
 	*cmd.ConfigProvider
 	*cmd.StoreProvider
+	*cmd.TelemetryProvider
 	listFile        string
 	repoPath        string
 	skipNegotiation bool
@@ -178,8 +179,9 @@ func (c *pushCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 		}
 		var err error
 		client, err = abfsclient.NewABFSClient(&abfsclient.ABFSClientOpts{
-			Servers:  servers,
-			AuthInfo: c.Config.GetAuthInfo(),
+			Servers:      servers,
+			AuthInfo:     c.Config.GetAuthInfo(),
+			StatsHandler: c.ClientHandler,
 		})
 		if err != nil {
 			log.Fatalf("Error: unable to start abfsclient: %v", err)

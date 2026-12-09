@@ -32,6 +32,7 @@ import (
 type gitPusherCmd struct {
 	*root.RootCmd
 	*cmd.ConfigProvider
+	*cmd.TelemetryProvider
 	configHashPath string
 	gitBin         string
 	storagePath    string
@@ -96,12 +97,14 @@ func (c *gitPusherCmd) run(ctx context.Context) error {
 	}
 
 	pusher := gitpusher.NewGitPusher(&gitpusher.NewGitPusherArgs{
-		InstanceName: c.instance,
-		ConfigHP:     hp,
-		GitBin:       c.gitBin,
-		StoragePath:  c.storagePath,
-		Servers:      config.EffectiveRemoteServers(),
-		AuthInfo:     config.GetAuthInfo(),
+		InstanceName:   c.instance,
+		ConfigHP:       hp,
+		GitBin:         c.gitBin,
+		StoragePath:    c.storagePath,
+		Servers:        config.EffectiveRemoteServers(),
+		AuthInfo:       config.GetAuthInfo(),
+		ClientHandler:  c.ClientHandler,
+		TracerProvider: c.TracerProvider,
 	})
 
 	return pusher.Run(ctx)

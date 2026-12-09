@@ -32,6 +32,7 @@ import (
 
 	"github.com/google/abfs/shared/cmd/clierr"
 	"github.com/google/abfs/shared/metrics"
+	"github.com/google/abfs/shared/telemetry"
 )
 
 type cliCommand struct {
@@ -80,6 +81,8 @@ type CliExec struct {
 	cachemanProvider    *CachemanProvider
 	abfsClientProvider  *ABFSClientProvider
 	mountClientProvider *MountClientProvider
+	telemetry           *telemetry.Telemetry
+	telemetryProvider   *TelemetryProvider
 }
 
 type daemonHolder interface {
@@ -242,6 +245,10 @@ func (c *CliExec) newMountClientProvider() (*MountClientProvider, error) {
 	return newMountClientProvider(c)
 }
 
+func (c *CliExec) newTelemetryProvider() (*TelemetryProvider, error) {
+	return newTelemetryProvider(c)
+}
+
 func (c *CliExec) setProviders(o any) error {
 	configProvider, err := c.newConfigProvider()
 	if err != nil {
@@ -258,6 +265,9 @@ func (c *CliExec) setProviders(o any) error {
 		return err
 	}
 	if err := SetEmbedded(o, c.newMountClientProvider); err != nil {
+		return err
+	}
+	if err := SetEmbedded(o, c.newTelemetryProvider); err != nil {
 		return err
 	}
 
@@ -299,12 +309,8 @@ func (c *CliExec) Run(fl *pflag.FlagSet) {
 		}
 	}()
 	exitErr = c.signalWrap(context.Background(), func(ctx context.Context) error {
-		err := c.loadProviders()
-		if err != nil {
-			return err
-		}
-
-		stopTelemetry := c.startTelemetry(ctx)
+		// The gRPC handlers have to exist before loadProviders dials a server.
+		c.telemetry = c.startTelemetry(ctx)
 		lazyProvider := metrics.NewLazyProvider(func() metrics.Provider {
 			configProvider, _ := c.newConfigProvider()
 			if configProvider.Instance != nil {
@@ -331,10 +337,14 @@ func (c *CliExec) Run(fl *pflag.FlagSet) {
 			if err := lazyProvider.Close(flushCtx); err != nil {
 				log.Printf("Failed to flush metrics on exit: %v\n", err)
 			}
-			if err := stopTelemetry(flushCtx); err != nil {
-				log.Printf("Failed to shut down OpenTelemetry metrics on exit: %v\n", err)
+			if err := c.telemetry.Shutdown(flushCtx); err != nil {
+				log.Printf("Failed to flush telemetry on exit: %v\n", err)
 			}
 		}()
+
+		if err := c.loadProviders(); err != nil {
+			return err
+		}
 
 		for i := len(c.providers) - 1; i >= 0; i-- {
 			provider := c.providers[i]

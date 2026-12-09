@@ -64,6 +64,7 @@ type unmountCmd struct {
 	*cmd.ConfigProvider
 	*cmd.StoreProvider
 	*cmd.CachemanProvider
+	*cmd.TelemetryProvider
 	fsMode          instance.CASFSType
 	mountDetails    *binding.MountDetails
 	unmountDetails  *binding.UnmountDetails
@@ -521,8 +522,9 @@ func (c *unmountCmd) saveUnmountDetails(ctx context.Context) error {
 
 	servers := conf.EffectiveRemoteServers()
 	cli, err := client.NewABFSClient(&client.ABFSClientOpts{
-		Servers:  servers,
-		AuthInfo: conf.GetAuthInfo(),
+		Servers:      servers,
+		AuthInfo:     conf.GetAuthInfo(),
+		StatsHandler: c.ClientHandler,
 	})
 	if err != nil {
 		return fmt.Errorf("error building ABFS client for servers %s: %w", servers, err)

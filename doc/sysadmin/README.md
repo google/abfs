@@ -335,6 +335,30 @@ Things to know:
   ```
 
   Then run `abfs cacheman restart`.
+* The server records `rpc.server.call.duration` for each gRPC method and status code, with buckets from 50 microseconds to 1 hour. gRPC health checks and reflection are not recorded.
+
+### Traces
+
+ABFS traces with OpenTelemetry when `OTEL_TRACES_EXPORTER` names an exporter, as one name or a comma-separated list. Case does not matter. Tracing is off when the variable is empty or `none`, and when `OTEL_SDK_DISABLED=true`. It does not depend on `metrics-provider` or `record-client-metrics`. The exporters are:
+
+* `otlp` sends OTLP to a collector. `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` or `OTEL_EXPORTER_OTLP_PROTOCOL` sets the protocol, `http/protobuf` (the default) or `grpc`. `OTEL_EXPORTER_OTLP_ENDPOINT` and the other `OTEL_EXPORTER_OTLP_*` variables apply.
+* `console` writes spans as JSON to standard output.
+
+An unknown name (`prometheus` included), a name listed twice or an unknown OTLP protocol turns traces off with a warning; metrics stay on.
+
+Sampling follows the caller. When `OTEL_TRACES_SAMPLER` is empty, a process records a call only when the caller sent a sampled trace. Only git-pusher starts traces of its own, one per project push: for the first push of each project after git-pusher starts, and for the later pushes at the ratio in `OTEL_TRACES_SAMPLER_ARG` (`0.01` by default). Every project is pushed again each minute with the default push interval, so a ratio of `1` makes a trace per project per minute. A standard `OTEL_TRACES_SAMPLER` value replaces this default; an unknown value logs a warning and keeps it. So set the variables for git-pusher and the server. On cacheman and the CLI they cost a little on every call and record nothing.
+
+gRPC calls between ABFS processes carry the W3C `traceparent` header, and `baggage` when the caller set baggage. With tracing on, each process makes its tracer provider and this propagator the global OpenTelemetry ones, so libraries that trace through the globals add their spans to the same traces.
+
+A push trace has a `push` span with the attributes `abfs.project` and `abfs.push.first`. Its children are one span per push state, named after the state: `created` (first push only), `fetch`, `diff`, `push-blobs`, `push-objects` and `push-packs`, with the child spans `missing-hashes`, `lfs` and `tree-helpers`. The state spans carry the object, blob and ref counts, `abfs.process.remote_wait_seconds` (time spent waiting for `max-remote-pushes`) and `abfs.process.remote_bytes_sent`. These two count all pushes that run in the process at the same time. The per-object calls `PutObject`, `GetObject`, `AddMapResult` and `MapResults` get no span and send no `traceparent`, so a push of millions of objects stays a trace of tens of spans.
+
+Things to know:
+
+* Spans carry the same resource attributes as metrics.
+* gRPC health checks and reflection are not traced.
+* At exit, spans flush in parallel with metrics within the same 15 seconds. A push that is still running at exit loses its spans.
+* Spans are dropped without a log when the export queue is full (`OTEL_BSP_MAX_QUEUE_SIZE`, 2048 by default).
+* cacheman under `systemd` needs the variables in its drop-in, as described under Metrics.
 
 ## First Mount
 

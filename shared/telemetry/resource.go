@@ -17,6 +17,7 @@ package telemetry
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 
@@ -25,6 +26,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 )
+
+var detectResource = resource.New
 
 func (r Role) serviceName() string {
 	switch r {
@@ -64,14 +67,17 @@ func newResource(ctx context.Context, cfg Config) (*resource.Resource, error) {
 		semconv.ServiceInstanceID(instanceID(cfg, host)),
 	}
 	attrs = append(attrs, cfg.Attributes...)
-	res, err := resource.New(ctx,
+	res, err := detectResource(ctx,
 		resource.WithAttributes(attrs...),
 		resource.WithFromEnv(),
 		resource.WithTelemetrySDK(),
 	)
 	if errors.Is(err, resource.ErrPartialResource) {
-		log.Printf("Warning: metrics: %v", err)
+		log.Printf("Warning: telemetry: %v", err)
 		return res, nil
 	}
-	return res, err
+	if err != nil {
+		return nil, fmt.Errorf("failed to create the resource: %w", err)
+	}
+	return res, nil
 }

@@ -23,7 +23,6 @@ import (
 	"net/http"
 	"os"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -44,6 +43,9 @@ const (
 	histogramCardinalityLimit = 500
 )
 
+// metricExporters are the OTEL_METRICS_EXPORTER names other than none.
+var metricExporters = []string{"otlp", "prometheus", "console"}
+
 type readerConfig struct {
 	exporters      []string
 	otlpProtocol   string
@@ -53,43 +55,20 @@ type readerConfig struct {
 // readerConfigFromEnv leaves out prometheus for a command that is not a
 // daemon, since nothing scrapes a process that exits.
 func readerConfigFromEnv(daemon bool) (readerConfig, error) {
-	var rc readerConfig
-	value := os.Getenv("OTEL_METRICS_EXPORTER")
-	if strings.TrimSpace(value) == "" {
-		value = "otlp"
+	names, err := exportersFromEnv("metrics", "OTEL_METRICS_EXPORTER", "otlp", metricExporters...)
+	if err != nil {
+		return readerConfig{}, err
 	}
-	seen := make(map[string]bool)
-	for _, name := range strings.Split(value, ",") {
-		name = strings.ToLower(strings.TrimSpace(name))
-		if seen[name] {
-			return readerConfig{}, fmt.Errorf("metrics exporter %q is listed twice in %q", name, value)
-		}
-		seen[name] = true
-		switch name {
-		case "otlp", "console":
-		case "prometheus":
-			if !daemon {
-				continue
-			}
-		case "none":
+	var rc readerConfig
+	for _, name := range names {
+		if name == "prometheus" && !daemon {
 			continue
-		default:
-			return readerConfig{}, fmt.Errorf("unsupported metrics exporter %q in OTEL_METRICS_EXPORTER, should be otlp, prometheus, console or none", name)
 		}
 		rc.exporters = append(rc.exporters, name)
 	}
-
 	if slices.Contains(rc.exporters, "otlp") {
-		rc.otlpProtocol = os.Getenv("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL")
-		if rc.otlpProtocol == "" {
-			rc.otlpProtocol = os.Getenv("OTEL_EXPORTER_OTLP_PROTOCOL")
-		}
-		switch rc.otlpProtocol {
-		case "":
-			rc.otlpProtocol = "http/protobuf"
-		case "grpc", "http/protobuf":
-		default:
-			return readerConfig{}, fmt.Errorf("unsupported OTLP protocol %q, should be grpc or http/protobuf", rc.otlpProtocol)
+		if rc.otlpProtocol, err = otlpProtocolFromEnv("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL"); err != nil {
+			return readerConfig{}, err
 		}
 	}
 	if slices.Contains(rc.exporters, "prometheus") {

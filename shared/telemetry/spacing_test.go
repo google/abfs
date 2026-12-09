@@ -408,6 +408,7 @@ func TestSpacedExporter_UnknownSpacing(t *testing.T) {
 }
 
 func TestNewOTLPExporter(t *testing.T) {
+	clearOTelEnv(t)
 	tests := []struct {
 		proto string
 		want  sdkmetric.Exporter

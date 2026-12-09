@@ -32,6 +32,7 @@ func resourceValue(t *testing.T, res *resource.Resource, key attribute.Key) stri
 }
 
 func TestNewResource_ServiceName(t *testing.T) {
+	clearOTelEnv(t)
 	tests := []struct {
 		role Role
 		want string
@@ -51,6 +52,7 @@ func TestNewResource_ServiceName(t *testing.T) {
 }
 
 func TestNewResource_Attributes(t *testing.T) {
+	clearOTelEnv(t)
 	require := require.New(t)
 	host, err := os.Hostname()
 	require.NoError(err, "error reading the host name")
@@ -68,6 +70,7 @@ func TestNewResource_Attributes(t *testing.T) {
 }
 
 func TestNewResource_EnvironmentWins(t *testing.T) {
+	clearOTelEnv(t)
 	require := require.New(t)
 	t.Setenv("OTEL_SERVICE_NAME", "cacheman-eu")
 	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service.instance.id=builder-7,abfs.username=other,deployment.environment.name=ci")

@@ -34,6 +34,7 @@ import (
 )
 
 func TestReaderConfigFromEnv(t *testing.T) {
+	clearOTelEnv(t)
 	tests := []struct {
 		name          string
 		exporter      string
@@ -78,6 +79,7 @@ func TestReaderConfigFromEnv(t *testing.T) {
 }
 
 func TestReaderConfigFromEnv_PrometheusAddress(t *testing.T) {
+	clearOTelEnv(t)
 	t.Setenv("OTEL_METRICS_EXPORTER", "prometheus")
 	rc, err := readerConfigFromEnv(true)
 	require.NoError(t, err, "error from readerConfigFromEnv")
@@ -91,6 +93,7 @@ func TestReaderConfigFromEnv_PrometheusAddress(t *testing.T) {
 }
 
 func TestNewReaders(t *testing.T) {
+	clearOTelEnv(t)
 	require := require.New(t)
 	ctx := context.Background()
 	r, err := newReaders(ctx, readerConfig{exporters: []string{"otlp", "console", "prometheus"}, otlpProtocol: "grpc", prometheusAddr: "localhost:0"})
@@ -130,6 +133,7 @@ func TestMeterPipeline_ServesPrometheus(t *testing.T) {
 
 // A busy port drops the prometheus reader only.
 func TestNewReaders_ListenFailure(t *testing.T) {
+	clearOTelEnv(t)
 	require := require.New(t)
 	ctx := context.Background()
 	held, err := net.Listen("tcp", "localhost:0")
