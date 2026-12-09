@@ -48,6 +48,7 @@ import (
 	"go.uber.org/multierr"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 
 	"github.com/google/abfs/remoteconfig"
@@ -172,6 +173,7 @@ type CacheMan struct {
 	incomingConfig       atomic.Pointer[instance.Config]
 	newConfigC           chan struct{}
 	newARES              NewARESFunc
+	clientHandler        stats.Handler
 	checkCredsFn         CheckCredsFunc
 	healthStatusCode     atomic.Int32
 	healthCheckGroup     singleflight.Group
@@ -245,7 +247,16 @@ type CacheMan struct {
 	buildCacheMissesTotal  metrics.Counter
 }
 
-func New(inst *instance.Instance, newARES NewARESFunc) (*CacheMan, error) {
+func New(inst *instance.Instance, newARES NewARESFunc, opts ...Opt) (*CacheMan, error) {
+	var clientHandler stats.Handler
+	for _, o := range opts {
+		switch o := o.(type) {
+		case clientHandlerOpt:
+			clientHandler = o.handler
+		default:
+			return nil, fmt.Errorf("unsupported option %T", o)
+		}
+	}
 	provider := metrics.GetProvider()
 	serverCtx, cancelServerCtx := context.WithCancel(context.Background())
 	c := &CacheMan{
@@ -254,6 +265,7 @@ func New(inst *instance.Instance, newARES NewARESFunc) (*CacheMan, error) {
 		newConfigC:         make(chan struct{}, 1),
 		healthCheckTrigger: make(chan struct{}, 1),
 		newARES:            newARES,
+		clientHandler:      clientHandler,
 		printer:            new(DefaultPrinter),
 		serverCtx:          serverCtx,
 		cancelServerCtx:    cancelServerCtx,
@@ -1060,6 +1072,7 @@ func (c *CacheMan) setupABFSClient(config *instance.Config, force bool) error {
 		Servers:         abfsServers,
 		AuthInfo:        config.GetAuthInfo(),
 		SkipHealthCheck: true,
+		StatsHandler:    c.clientHandler,
 	})
 	if err != nil {
 		return err
