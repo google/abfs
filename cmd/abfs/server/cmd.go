@@ -25,6 +25,7 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/spf13/pflag"
+	"google.golang.org/grpc"
 
 	aresgrpc "github.com/google/abfs/ares/grpc"
 	arespb "github.com/google/abfs/ares/grpc/proto"
@@ -40,6 +41,7 @@ import (
 
 type serverCmd struct {
 	*root.RootCmd
+	*cmd.TelemetryProvider
 	port             int
 	httpPort         int
 	noLinkValidation bool
@@ -129,6 +131,14 @@ func (c *serverCmd) Serve(ctx context.Context, abfsServer remote.RemoteCloser) e
 	if !c.noLogging {
 		composedServer = servers.NewLoggingServer(composedServer, log.Default(), 3, c.logSampleRate)
 	}
+	composedServer, err = servers.NewMetricsServer(composedServer, servers.MeterProviderOpt(c.MeterProvider))
+	if err != nil {
+		return fmt.Errorf("failed to create the metrics server: %w", err)
+	}
+	var extraOpts []grpc.ServerOption
+	if c.ServerHandler != nil {
+		extraOpts = append(extraOpts, grpc.StatsHandler(c.ServerHandler))
+	}
 	s, err := server.NewGRPCServer(&server.GRPCServerOpts{
 		Server:                   composedServer,
 		ProxyPrefixToConnManager: proxyMap,
@@ -136,6 +146,7 @@ func (c *serverCmd) Serve(ctx context.Context, abfsServer remote.RemoteCloser) e
 		CertFile:                 c.tlsCertFile,
 		KeyFile:                  c.tlsKeyFile,
 		AuthEnabled:              c.authEnabled,
+		ExtraServerOpts:          extraOpts,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create gprc server: %w", err)

@@ -291,6 +291,85 @@ To enable faster source control operations, ABFS requires a slightly patched ver
 
 To update `repo` later, repeat these steps.
 
+### Metrics
+
+ABFS exports metrics with OpenTelemetry. Export is off by default. It is on for the `abfs` commands and daemons and for the standalone `cacheman` binary only when the instance config has both of these keys; any other `metrics-provider` leaves it off:
+
+* `metrics-provider: otel`
+* `record-client-metrics: true`
+
+Set them for one command with the global `--kv` flag, or write them to the instance config file:
+
+```sh
+abfs --kv metrics-provider=otel --kv record-client-metrics=true config -w
+```
+
+`OTEL_METRICS_EXPORTER` picks the exporters, as one name or a comma-separated list:
+
+* `otlp` (the default) sends OTLP to a collector. `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` or `OTEL_EXPORTER_OTLP_PROTOCOL` sets the protocol, `http/protobuf` (the default) or `grpc`. `OTEL_EXPORTER_OTLP_ENDPOINT` and the other `OTEL_EXPORTER_OTLP_*` variables apply.
+* `prometheus` serves `/metrics` on `OTEL_EXPORTER_PROMETHEUS_HOST` (default `localhost`) and `OTEL_EXPORTER_PROMETHEUS_PORT` (default `9464`). It answers in the OpenMetrics format, which carries exemplars, when the scraper asks for it. Only the daemons serve it: `abfs server`, `abfs git-pusher` and cacheman. Other commands skip it. Each process needs its own port, so give each daemon on a host a different `OTEL_EXPORTER_PROMETHEUS_PORT`. If the port is busy, the daemon logs a warning and runs without the Prometheus exporter; the other exporters keep working.
+* `console` writes JSON to standard output, which helps to check the setup.
+* `none` exports nothing.
+
+An unknown name, a name listed twice or an unknown OTLP protocol turns metrics off with a warning. `OTEL_SDK_DISABLED=true` turns them off as well. `OTEL_METRIC_EXPORT_INTERVAL` sets the export interval in milliseconds (60000 by default).
+
+Each process describes itself with these resource attributes:
+
+* `service.name`: `abfs-server`, `abfs-git-pusher`, `abfs-cacheman`, or `abfs` for the other commands.
+* `service.instance.id`: for a daemon, the host name and the ABFS instance name, for example `buildhost/default`, which stays the same across restarts. For other commands, a random UUID per process, so two commands that run at once write separate series.
+* `service.version`, `host.name`, `abfs.instance`, and `abfs.username` (a hash of the user name).
+* `telemetry.sdk.name`, `telemetry.sdk.language` and `telemetry.sdk.version`.
+
+`OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` override these attributes, except `telemetry.sdk.*`, and add others. A collector can add the attributes of the platform it runs on.
+
+Things to know:
+
+* A command that is not a daemon, such as `abfs mount`, starts an exporter only when it creates its first metric instrument. It then waits up to 15 seconds at exit for its final export. With `otlp` that export comes at least 5 seconds after the previous one, since some backends reject a point less than 5 seconds after the previous point of the same series.
+* Each metric keeps at most 2000 attribute sets for the life of the process (the exporters use cumulative temporality by default). Measurements with a new attribute set past that go to one series with the attribute `otel.metric.overflow=true`. Over `otlp` and `console`, histograms keep at most 500.
+* The cacheman service that `abfs init` sets up runs under `systemd` and does not see `OTEL_*` variables set in a shell. Set them in a drop-in with `systemctl --user edit cacheman@default` (replace `default` with the instance name), for example:
+
+  ```ini
+  [Service]
+  Environment=OTEL_EXPORTER_OTLP_PROTOCOL=grpc
+  Environment=OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
+  ```
+
+  Then run `abfs cacheman restart`.
+* The server records `rpc.server.call.duration` for each gRPC method and status code, with buckets from 50 microseconds to 1 hour. gRPC health checks and reflection are not recorded.
+
+The server also records these metrics. Each line gives the OpenTelemetry name, the Prometheus name, the kind, the unit and the attributes:
+
+* `abfs.server.requests` (`abfs_server_requests_total`): counter, `{request}`, `method` and `result`. Requests by method and result.
+* `abfs.server.active_requests` (`abfs_server_active_requests`): up-down counter, `{request}`, `method`. Requests in progress. A `GetObject` request is in progress until the server has sent the object.
+* `abfs.server.headers.keys` (`abfs_server_headers_keys_total`): counter, `{key}`, `result` (`found` or `not_found`). Keys that successful `Headers` calls looked up.
+* `abfs.server.headers.batch_keys` (`abfs_server_headers_batch_keys`): histogram, `{key}`, no attributes. Keys per `Headers` call, with buckets from 1 to 10000.
+* `abfs.server.object.io` (`abfs_server_object_io_bytes_total`): counter, `By`, `direction` (`in` for `PutObject`, `out` for `GetObject`). Encoded object bytes.
+
+The `result` of a request is `ok`, `not_found` (the object does not exist, or the ref's server is unknown), `missing_links` (the server does not have every object the request links to), `permission_denied`, `canceled` (the client canceled the request, went away, or its deadline passed before the server finished it; a `GetObject` is finished once the server has read the whole object) or `error` (any other error, or a `GetObject` the server stopped before the end of the object). Latency is in `rpc.server.call.duration`.
+
+### Traces
+
+ABFS traces with OpenTelemetry when `OTEL_TRACES_EXPORTER` names an exporter, as one name or a comma-separated list. Case does not matter. Tracing is off when the variable is empty or `none`, and when `OTEL_SDK_DISABLED=true`. It does not depend on `metrics-provider` or `record-client-metrics`. The exporters are:
+
+* `otlp` sends OTLP to a collector. `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` or `OTEL_EXPORTER_OTLP_PROTOCOL` sets the protocol, `http/protobuf` (the default) or `grpc`. `OTEL_EXPORTER_OTLP_ENDPOINT` and the other `OTEL_EXPORTER_OTLP_*` variables apply.
+* `console` writes spans as JSON to standard output.
+
+An unknown name (`prometheus` included), a name listed twice or an unknown OTLP protocol turns traces off with a warning; metrics stay on.
+
+Sampling follows the caller. When `OTEL_TRACES_SAMPLER` is empty, a process records a call only when the caller sent a sampled trace. Only git-pusher starts traces of its own, one per project push: for the first push of each project after git-pusher starts, and for the later pushes at the ratio in `OTEL_TRACES_SAMPLER_ARG` (`0.01` by default). Every project is pushed again each minute with the default push interval, so a ratio of `1` makes a trace per project per minute. A standard `OTEL_TRACES_SAMPLER` value replaces this default; an unknown value logs a warning and keeps it. So set the variables for git-pusher and the server. On cacheman and the CLI they cost a little on every call and record nothing.
+
+gRPC calls between ABFS processes carry the W3C `traceparent` header, and `baggage` when the caller set baggage. With tracing on, each process makes its tracer provider and this propagator the global OpenTelemetry ones, so libraries that trace through the globals add their spans to the same traces.
+
+A push trace has a `push` span with the attributes `abfs.project` and `abfs.push.first`. Its children are one span per push state, named after the state: `created` (first push only), `fetch`, `diff`, `push-blobs`, `push-objects` and `push-packs`, with the child spans `missing-hashes`, `lfs` and `tree-helpers`. The state spans carry the object, blob and ref counts, `abfs.process.remote_wait_seconds` (time spent waiting for `max-remote-pushes`) and `abfs.process.remote_bytes_sent`. These two count all pushes that run in the process at the same time. The per-object calls `PutObject`, `GetObject`, `AddMapResult` and `MapResults` get no span and send no `traceparent`, so a push of millions of objects stays a trace of tens of spans.
+
+Things to know:
+
+* Spans carry the same resource attributes as metrics.
+* gRPC health checks and reflection are not traced.
+* At exit, spans flush in parallel with metrics within the same 15 seconds. A push that is still running at exit loses its spans.
+* Spans are dropped without a log when the export queue is full (`OTEL_BSP_MAX_QUEUE_SIZE`, 2048 by default).
+* cacheman under `systemd` needs the variables in its drop-in, as described under Metrics.
+
 ## First Mount
 
 Unfortunately git-pusher does not yet have a great way to tell when it is complete and ready for clients to start mounting the source code. This is an area we need to improve. It could take a few days for the push to complete depending on the size of your git history and the number and size of your git-pusher servers.
