@@ -26,6 +26,7 @@ import (
 	"github.com/google/abfs/shared/cacheman/server"
 	"github.com/google/abfs/shared/cmd"
 	"github.com/google/abfs/shared/cmd/args"
+	"github.com/google/abfs/shared/telemetry"
 )
 
 type runCmd struct {
@@ -45,6 +46,7 @@ func (c *runCmd) Spec() cmd.CmdSpec {
 		Usage:  "",
 		Desc:   `Run the cacheman daemon and optionally with the necessary SSH tunnel.`,
 		Daemon: true,
+		Role:   telemetry.RoleCacheman,
 	}
 }
 

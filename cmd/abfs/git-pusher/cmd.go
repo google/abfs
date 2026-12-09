@@ -26,6 +26,7 @@ import (
 	"github.com/google/abfs/shared/cmd/args"
 	"github.com/google/abfs/shared/cmd/root"
 	"github.com/google/abfs/shared/hashpath"
+	"github.com/google/abfs/shared/telemetry"
 )
 
 type gitPusherCmd struct {
@@ -47,6 +48,8 @@ func (c *gitPusherCmd) Spec() cmd.CmdSpec {
 		Usage:   "[-c <config-hash-path>] [-i <instance-name>]",
 		Aliases: []string{},
 		Desc:    `Starts a daemon that will monitor the provided branches and push all git content to the ABFS servers.`,
+		Daemon:  true,
+		Role:    telemetry.RoleGitPusher,
 	}
 }
 

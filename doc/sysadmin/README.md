@@ -291,6 +291,51 @@ To enable faster source control operations, ABFS requires a slightly patched ver
 
 To update `repo` later, repeat these steps.
 
+### Metrics
+
+ABFS exports metrics with OpenTelemetry. Export is off by default. It is on for the `abfs` commands and daemons and for the standalone `cacheman` binary only when the instance config has both of these keys; any other `metrics-provider` leaves it off:
+
+* `metrics-provider: otel`
+* `record-client-metrics: true`
+
+Set them for one command with the global `--kv` flag, or write them to the instance config file:
+
+```sh
+abfs --kv metrics-provider=otel --kv record-client-metrics=true config -w
+```
+
+`OTEL_METRICS_EXPORTER` picks the exporters, as one name or a comma-separated list:
+
+* `otlp` (the default) sends OTLP to a collector. `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` or `OTEL_EXPORTER_OTLP_PROTOCOL` sets the protocol, `http/protobuf` (the default) or `grpc`. `OTEL_EXPORTER_OTLP_ENDPOINT` and the other `OTEL_EXPORTER_OTLP_*` variables apply.
+* `prometheus` serves `/metrics` on `OTEL_EXPORTER_PROMETHEUS_HOST` (default `localhost`) and `OTEL_EXPORTER_PROMETHEUS_PORT` (default `9464`). It answers in the OpenMetrics format, which carries exemplars, when the scraper asks for it. Only the daemons serve it: `abfs server`, `abfs git-pusher` and cacheman. Other commands skip it. Each process needs its own port, so give each daemon on a host a different `OTEL_EXPORTER_PROMETHEUS_PORT`. If the port is busy, the daemon logs a warning and runs without the Prometheus exporter; the other exporters keep working.
+* `console` writes JSON to standard output, which helps to check the setup.
+* `none` exports nothing.
+
+An unknown name, a name listed twice or an unknown OTLP protocol turns metrics off with a warning. `OTEL_SDK_DISABLED=true` turns them off as well. `OTEL_METRIC_EXPORT_INTERVAL` sets the export interval in milliseconds (60000 by default).
+
+Each process describes itself with these resource attributes:
+
+* `service.name`: `abfs-server`, `abfs-git-pusher`, `abfs-cacheman`, or `abfs` for the other commands.
+* `service.instance.id`: for a daemon, the host name and the ABFS instance name, for example `buildhost/default`, which stays the same across restarts. For other commands, a random UUID per process, so two commands that run at once write separate series.
+* `service.version`, `host.name`, `abfs.instance`, and `abfs.username` (a hash of the user name).
+* `telemetry.sdk.name`, `telemetry.sdk.language` and `telemetry.sdk.version`.
+
+`OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` override these attributes, except `telemetry.sdk.*`, and add others. A collector can add the attributes of the platform it runs on.
+
+Things to know:
+
+* A command that is not a daemon, such as `abfs mount`, starts an exporter only when it creates its first metric instrument. It then waits up to 15 seconds at exit for its final export. With `otlp` that export comes at least 5 seconds after the previous one, since some backends reject a point less than 5 seconds after the previous point of the same series.
+* Each metric keeps at most 2000 attribute sets for the life of the process (the exporters use cumulative temporality by default). Measurements with a new attribute set past that go to one series with the attribute `otel.metric.overflow=true`. Over `otlp` and `console`, histograms keep at most 500.
+* The cacheman service that `abfs init` sets up runs under `systemd` and does not see `OTEL_*` variables set in a shell. Set them in a drop-in with `systemctl --user edit cacheman@default` (replace `default` with the instance name), for example:
+
+  ```ini
+  [Service]
+  Environment=OTEL_EXPORTER_OTLP_PROTOCOL=grpc
+  Environment=OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
+  ```
+
+  Then run `abfs cacheman restart`.
+
 ## First Mount
 
 Unfortunately git-pusher does not yet have a great way to tell when it is complete and ready for clients to start mounting the source code. This is an area we need to improve. It could take a few days for the push to complete depending on the size of your git history and the number and size of your git-pusher servers.

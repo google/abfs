@@ -18,6 +18,8 @@ import (
 	"context"
 
 	"github.com/spf13/pflag"
+
+	"github.com/google/abfs/shared/telemetry"
 )
 
 type CmdSpec struct {
@@ -46,6 +48,8 @@ type CmdSpec struct {
 	ProviderInjects []any
 
 	Daemon bool
+	// Role names the service a long-running command reports telemetry as.
+	Role telemetry.Role
 
 	Subcommands []ABFSCmd
 }
