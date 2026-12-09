@@ -89,6 +89,7 @@ func (c *CacheMan) httpHandler() http.Handler {
 	r.HandleFunc("/local-gc", c.handleLocalGC).Methods("POST")
 	r.HandleFunc("/prefetch", c.handlePrefetch).Methods("POST")
 	r.HandleFunc("/push-build-metrics", c.handlePushBuildMetrics).Methods("POST")
+	r.HandleFunc("/push-build-progress", c.handlePushBuildProgress).Methods("POST")
 	return r
 }
 
@@ -102,9 +103,15 @@ func (c *CacheMan) handlePushBuildMetrics(w http.ResponseWriter, r *http.Request
 	c.buildDurationHist.Observe(req.BuildDurationSecs, req.BuildGoal, req.Status, req.AndroidTarget)
 
 	if req.HasNinjaRun {
-		c.buildCacheHitRatioHist.Observe(req.CacheHitRatio, req.BuildGoal, req.Status, req.AndroidTarget)
+		// A build that made no cache lookup has no hit ratio, and a 0 would skew the histogram.
+		if req.CacheHitCount+req.CacheMissCount > 0 {
+			c.buildCacheHitRatioHist.Observe(req.CacheHitRatio, req.BuildGoal, req.Status, req.AndroidTarget)
+		}
 		c.buildCacheHitsTotal.Add(float64(req.CacheHitCount), req.BuildGoal, req.Status, req.AndroidTarget)
 		c.buildCacheMissesTotal.Add(float64(req.CacheMissCount), req.BuildGoal, req.Status, req.AndroidTarget)
+		if req.Steps != nil {
+			c.telemetry.stepsReported(r.Context(), &req)
+		}
 	}
 
 	for phase, durationSecs := range req.Phases {
@@ -112,6 +119,18 @@ func (c *CacheMan) handlePushBuildMetrics(w http.ResponseWriter, r *http.Request
 	}
 
 	c.WriteJSON(w, r, true)
+}
+
+func (c *CacheMan) handlePushBuildProgress(w http.ResponseWriter, r *http.Request) {
+	var req protocol.PushBuildProgressReq
+	if !c.ReadJSON(w, r, &req) {
+		return
+	}
+	enabled := c.recordMetrics.Load()
+	if enabled {
+		c.recordBuildProgress(&req, time.Now())
+	}
+	c.WriteJSON(w, r, protocol.PushBuildProgressResp{Enabled: enabled})
 }
 
 // normalizeBuildGoal maps the goal targets of a build to a short fixed set of values, so

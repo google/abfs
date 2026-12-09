@@ -337,6 +337,30 @@ Things to know:
   Then run `abfs cacheman restart`.
 * The server records `rpc.server.call.duration` for each gRPC method and status code, with buckets from 50 microseconds to 1 hour. gRPC health checks and reflection are not recorded.
 
+Cacheman records the metrics below. Each line gives the OpenTelemetry name, the Prometheus name, the kind, the unit and the attributes. Gauges and up-down counters are read when the metrics are collected.
+
+The build metrics come from `abfsbox build-finished` at the end of a build and carry `build_goal`, `status` and `android_target`. Cacheman maps `build_goal` to one of `dist`, `otapackage`, `target-files-package`, `checkbuild`, `droid`, `sdk`, `platform`, `general-tests`, `nothing`, `soong` (the build stopped at the Soong bootstrap file), `other` or `unknown`. A `run_type` or `reason` value that cacheman does not know becomes `other`.
+
+* `abfs.build.steps` (`abfs_build_steps_total`): counter, `{step}`, `run_type` (`local`, `local-no-tap`, `fallback-busy`, `fallback-error`, `remote`, `cached`, `delayed-cached`). Steps that completed.
+* `abfs.build.cache.lookup_misses` (`abfs_build_cache_lookup_misses_total`): counter, `{step}`, `reason` (`no_result`, `skipped`, `mismatch`, `apply_failed`). Steps executed because the cache had no usable response.
+* `abfs.build.steps.not_looked_up` (`abfs_build_steps_not_looked_up_total`): counter, `{step}`, `reason` (`cache_off`). Steps executed without a cache lookup.
+* `abfs.build.cache.rejected_responses` (`abfs_build_cache_rejected_responses_total`): counter, `{response}`, `reason` (`skipped`, `mismatch`, `apply_failed`). Cached responses that the build did not use.
+* `abfs.build.step.time` (`abfs_build_step_time_seconds_total`): counter, `s`, `source` (`cache`, `executed`, `not_looked_up`). Step run time; for `cache` it is the time measured by the builds that produced the cached steps.
+* `abfs.build.cache.saved_cpu_time` (`abfs_build_cache_saved_cpu_time_seconds_total`): counter, `s`. User and system CPU time of the steps taken from the cache.
+* `abfs.build.cache.time_hit.ratio` (`abfs_build_cache_time_hit_ratio`): histogram, `1`. Share of the step run time of a build taken from the cache. A build whose looked-up steps took no time records none.
+
+The fetch metrics cover the requests that cacheman queues for the ABFS server:
+
+* `abfs.cacheman.fetch.wait_time` (`abfs_cacheman_fetch_wait_time_seconds`): histogram, `s`, `type` (`blob`, `tree`, `object`, `ari`, `cas_blob`, `map`, `other`). Time a request waited in the queue.
+* `abfs.cacheman.fetch.duration` (`abfs_cacheman_fetch_duration_seconds`): histogram, `s`, `type`, `result` (`ok`, `not_found`, `error`). Time a worker took to fetch the item and store it.
+* `abfs.cacheman.server_rpc.oldest.age` (`abfs_cacheman_server_rpc_oldest_age_seconds`): gauge, `s`. Age of the oldest RPC open to the ABFS server, 0 when none is open.
+
+Running ninja processes report their progress to cacheman every 15 seconds. Cacheman drops a run after 3 missed reports. A ninja process stops reporting when cacheman was started without `record-client-metrics: true`.
+
+* `abfs.build.active_ninja_runs` (`abfs_build_active_ninja_runs`): up-down counter, `{run}`. Ninja runs on the node that report their progress.
+* `abfs.build.progress.stall` (`abfs_build_progress_stall_seconds`): gauge, `s`, `builders` (`idle`, `busy`). Longest time a run has gone without progress, split by whether any of its builders runs a step; 0 when no run is in that class.
+* `abfs.build.cache.active_checks` (`abfs_build_cache_active_checks`): up-down counter, `{check}`, `phase` (`prepare`, `lookup`, `clean`). Cache checks open in the ninja runs on the node.
+
 ### Traces
 
 ABFS traces with OpenTelemetry when `OTEL_TRACES_EXPORTER` names an exporter, as one name or a comma-separated list. Case does not matter. Tracing is off when the variable is empty or `none`, and when `OTEL_SDK_DISABLED=true`. It does not depend on `metrics-provider` or `record-client-metrics`. The exporters are:

@@ -68,7 +68,7 @@ func (c *runCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 func (c *runCmd) run(ctx context.Context) error {
 	server.SetDebug(c.debug)
 
-	s, err := server.New(c.Instance, c.newARES, server.ClientHandlerOpt(c.ClientHandler))
+	s, err := server.New(c.Instance, c.newARES, server.ClientHandlerOpt(c.ClientHandler), server.MeterProviderOpt(c.MeterProvider))
 	if err != nil {
 		return err
 	}

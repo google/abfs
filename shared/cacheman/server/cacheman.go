@@ -45,6 +45,7 @@ import (
 	"github.com/gofrs/flock"
 	"github.com/iafan/cwalk"
 	"github.com/prometheus/procfs"
+	"go.opentelemetry.io/otel"
 	"go.uber.org/multierr"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
@@ -245,14 +246,25 @@ type CacheMan struct {
 	buildPhaseDurationHist metrics.Histogram
 	buildCacheHitsTotal    metrics.Counter
 	buildCacheMissesTotal  metrics.Counter
+
+	telemetry  *cachemanTelemetry
+	serverRPCs inFlightRPCs
+	buildRuns  buildRuns
+	// recordMetrics is decided when Serve starts; a config change does not turn it on or off.
+	recordMetrics atomic.Bool
 }
 
 func New(inst *instance.Instance, newARES NewARESFunc, opts ...Opt) (*CacheMan, error) {
 	var clientHandler stats.Handler
+	meterProvider := otel.GetMeterProvider()
 	for _, o := range opts {
 		switch o := o.(type) {
 		case clientHandlerOpt:
 			clientHandler = o.handler
+		case meterProviderOpt:
+			if o.provider != nil {
+				meterProvider = o.provider
+			}
 		default:
 			return nil, fmt.Errorf("unsupported option %T", o)
 		}
@@ -367,6 +379,12 @@ func New(inst *instance.Instance, newARES NewARESFunc, opts ...Opt) (*CacheMan, 
 	if !c.config.LocalOnly {
 		c.healthStatusCode.Store(int32(syscall.ENOTCONN))
 	}
+
+	tel, err := newCachemanTelemetry(meterProvider, c)
+	if err != nil {
+		return nil, err
+	}
+	c.telemetry = tel
 
 	return c, nil
 }
@@ -1078,7 +1096,7 @@ func (c *CacheMan) setupABFSClient(config *instance.Config, force bool) error {
 		return err
 	}
 
-	c.abfsClient = abfsClient
+	c.abfsClient = c.trackServerRPCs(abfsClient)
 
 	return nil
 }
@@ -1450,6 +1468,8 @@ func (c *CacheMan) handleFetchReq(ctx context.Context, req FetchReq) {
 	reqStat.Active.Add(1)
 	defer reqStat.Active.Add(-1)
 	reqStat.Output.Add(1)
+	kind := fetchTypeLabel(req.ObjType)
+	c.telemetry.fetchDequeued(ctx, kind, time.Since(req.Time))
 
 	// Synchronously track this hash in pendingAdd before writing the file to disk or
 	// unblocking CASFS callbacks. This ensures neither maintenanceWalkDir nor NewObject
@@ -1464,7 +1484,9 @@ func (c *CacheMan) handleFetchReq(ctx context.Context, req FetchReq) {
 		c.pendingAdd.Add(req.Hash)
 	}
 
+	fetchStart := time.Now()
 	t, sz, err := c.doFetch(ctx, req)
+	c.telemetry.fetched(ctx, kind, time.Since(fetchStart), err)
 	if err != nil {
 		if c.pendingAdd != nil {
 			c.pendingAdd.Remove(req.Hash)
@@ -1909,9 +1931,12 @@ func (c *CacheMan) fetchMaps(ctx context.Context) {
 			break
 		}
 		c.fetchMapsStat.Output.Add(1)
+		c.telemetry.fetchDequeued(ctx, fetchTypeMap, time.Since(req.Time))
+		fetchStart := time.Now()
 		func() {
 			var err error
 			defer func() {
+				c.telemetry.fetched(ctx, fetchTypeMap, time.Since(fetchStart), err)
 				if err != nil {
 					c.fetchMapsStat.Errors.Add(1)
 				}
@@ -2157,6 +2182,7 @@ func (c *CacheMan) checkCreds(ctx context.Context) error {
 }
 
 func (c *CacheMan) Serve(ctx context.Context) error {
+	c.recordMetrics.Store(c.config != nil && c.config.RecordClientMetrics)
 	c.printer.Printf("Listening on %s...\n", c.socket.Addr())
 
 	go c.handleNewConfig(ctx)
@@ -2361,7 +2387,7 @@ func (c *CacheMan) Stats() protocol.CacheManStats {
 		},
 	}
 
-	if cli, ok := c.abfsClient.(*client.ABFSClient); ok {
+	if cli, ok := unwrapABFSClient(c.abfsClient).(*client.ABFSClient); ok {
 		stat.ClientStat = cli.Stat()
 	}
 
@@ -2428,6 +2454,12 @@ func (c *CacheMan) Stop() error {
 	close(c.relFetchObjectReqs)
 	c.activeWorkers.Wait()
 
+	// Unregister the metric callbacks before taking maintenanceLock, so that no metrics SDK
+	// lock is taken while it is held.
+	if c.telemetry != nil {
+		multierr.AppendInto(&err, c.telemetry.Close())
+	}
+
 	// Wait for any in-flight maintenance run to finish before closing index/store.
 	c.maintenanceLock.Lock()
 	defer c.maintenanceLock.Unlock()
@@ -2460,7 +2492,6 @@ func (c *CacheMan) Stop() error {
 	if c.store != nil {
 		multierr.AppendInto(&err, c.store.Close())
 	}
-
 	return entities.FirstError(err, c.printer.Close())
 }
 
@@ -2985,7 +3016,16 @@ func (c *CacheMan) maintenanceWork() error {
 	c.maintenanceLock.Lock()
 	defer c.maintenanceLock.Unlock()
 
-	if !c.config.EnableIndex || c.isStopped(nil) {
+	// Stop closes the printer while holding maintenanceLock, so nothing below may log after it.
+	if c.isStopped(context.Background()) {
+		return nil
+	}
+
+	// Metric collection only skips build runs that stopped reporting. Drop them here in
+	// case no new report arrives to do it.
+	c.expireBuildRuns(time.Now())
+
+	if !c.config.EnableIndex {
 		return nil
 	}
 

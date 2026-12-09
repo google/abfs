@@ -14,7 +14,10 @@
 
 package server
 
-import "google.golang.org/grpc/stats"
+import (
+	"go.opentelemetry.io/otel/metric"
+	"google.golang.org/grpc/stats"
+)
 
 // Opt is an option for New.
 type Opt any
@@ -26,4 +29,14 @@ type clientHandlerOpt struct {
 // ClientHandlerOpt installs h on the connections to the ABFS servers.
 func ClientHandlerOpt(h stats.Handler) Opt {
 	return clientHandlerOpt{handler: h}
+}
+
+type meterProviderOpt struct {
+	provider metric.MeterProvider
+}
+
+// MeterProviderOpt makes cacheman record its metrics with mp instead of the global meter
+// provider. A nil mp keeps the global one.
+func MeterProviderOpt(mp metric.MeterProvider) Opt {
+	return meterProviderOpt{provider: mp}
 }

@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
@@ -52,4 +53,34 @@ func TestNew_ClientHandlerOpt(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, c.Stop()) }()
 	require.Equal(t, h, c.clientHandler, "the ABFS client gets the handler")
+}
+
+func TestNew_MeterProviderOpt(t *testing.T) {
+	mp, reader := newTestMeterProvider(t)
+	c, err := New(newLocalOnlyInstance(t), nil, MeterProviderOpt(mp))
+	require.NoError(t, err)
+	stopped := false
+	defer func() {
+		if !stopped {
+			require.NoError(t, c.Stop())
+		}
+	}()
+	id := c.serverRPCs.begin()
+	time.Sleep(10 * time.Millisecond)
+	age := values(t, reader, "abfs.cacheman.server_rpc.oldest.age")
+	require.Greater(t, age[""], 0.0, "the open RPC is reported")
+	c.serverRPCs.end(id)
+	require.Equal(t, map[string]float64{"": 0}, values(t, reader, "abfs.cacheman.server_rpc.oldest.age"))
+
+	// Stop unregisters the observable instruments.
+	require.NoError(t, c.Stop())
+	stopped = true
+	require.Empty(t, collectMetrics(t, reader))
+}
+
+func TestNew_NilMeterProviderOpt(t *testing.T) {
+	c, err := New(newLocalOnlyInstance(t), nil, MeterProviderOpt(nil))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, c.Stop()) }()
+	require.NotNil(t, c.telemetry)
 }
