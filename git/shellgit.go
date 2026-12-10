@@ -606,6 +606,78 @@ func (s *ShellGit) UpdateIndex(repoPath, file string) error {
 	return cmd.Run()
 }
 
+// UpdateIndexFiles runs a single git update-index for all the given files.
+func (s *ShellGit) UpdateIndexFiles(ctx context.Context, repoPath string, files []string) error {
+	if len(files) == 0 {
+		return nil
+	}
+	var stdin bytes.Buffer
+	for _, f := range files {
+		stdin.WriteString(f)
+		stdin.WriteByte(0)
+	}
+	stderr := new(bytes.Buffer)
+	cmd := exec.CommandContext(ctx, s.BinPath, "update-index", "-z", "--stdin")
+	cmd.Dir = repoPath
+	cmd.Stdin = &stdin
+	cmd.Stderr = stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("failed to update the index of %d files in %s (stderr: %q): %w", len(files), repoPath, strings.TrimSpace(stderr.String()), err)
+	}
+	return nil
+}
+
+// InstallLFSFilters sets the Git LFS filter in the local config of the
+// repository, so that git hashes LFS files as pointers even when no global or
+// system config sets it. The filter skips smudge, so a checkout writes pointer
+// files and downloads nothing. If any config already sets the filter, it is
+// left in force and nothing is installed. It installs no hooks.
+func (s *ShellGit) InstallLFSFilters(ctx context.Context, repoPath string) error {
+	set, err := s.lfsFilterSet(ctx, repoPath)
+	if err != nil {
+		return err
+	}
+	if set {
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, s.BinPath, "lfs", "install", "--local", "--skip-repo", "--skip-smudge")
+	cmd.Dir = repoPath
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("failed to set lfs filter config in %s (output: %q): %w", repoPath, strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
+
+// lfsFilterSet reports whether any config scope gives the LFS filter a clean
+// or process command. Git uses the process command alone when it is set, and
+// treats an empty command as unset.
+func (s *ShellGit) lfsFilterSet(ctx context.Context, repoPath string) (bool, error) {
+	for _, key := range []string{"filter.lfs.process", "filter.lfs.clean"} {
+		stdout := new(bytes.Buffer)
+		stderr := new(bytes.Buffer)
+		cmd := exec.CommandContext(ctx, s.BinPath, "config", "--get", key)
+		cmd.Dir = repoPath
+		cmd.Stdout = stdout
+		cmd.Stderr = stderr
+		if err := cmd.Run(); err != nil {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			// Exit code 1 means the key is not set.
+			var exErr *exec.ExitError
+			if errors.As(err, &exErr) && exErr.ExitCode() == 1 {
+				continue
+			}
+			return false, fmt.Errorf("failed to read %s in %s (stderr: %q): %w", key, repoPath, strings.TrimSpace(stderr.String()), err)
+		}
+		if strings.TrimSpace(stdout.String()) != "" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (s *ShellGit) InstallLFSHooks(repoPath string) error {
 	cmd := exec.Command(s.BinPath, "lfs", "update")
 	cmd.Dir = repoPath
