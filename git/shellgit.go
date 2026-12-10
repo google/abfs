@@ -22,12 +22,15 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/go-git/go-git/v5/plumbing"
@@ -582,18 +585,165 @@ func (s *ShellGit) LFSFiles(repoPath string) (map[string][]string, error) {
 	return s.lfsFiles(repoPath, false)
 }
 
-func (s *ShellGit) LFSFetch(repoPath string) error {
+// LFSFetch downloads the LFS objects of every commit of every ref. A
+// non-empty endpoint replaces the one git-lfs would pick, which in a bare
+// repository is the lfs.url of HEAD:.lfsconfig if HEAD points at a commit, or
+// else a URL derived from the remote.
+func (s *ShellGit) LFSFetch(ctx context.Context, repoPath, endpoint string) error {
 	stderr := new(bytes.Buffer)
 
-	cmd := exec.Command(s.BinPath, "lfs", "fetch", "--all")
+	args := []string{"lfs", "fetch", "--all"}
+	if endpoint != "" {
+		// Git configuration takes precedence over .lfsconfig.
+		args = append([]string{"-c", "lfs.url=" + endpoint}, args...)
+	}
+	cmd := exec.CommandContext(ctx, s.BinPath, args...)
 	cmd.Dir = repoPath
 	cmd.Stderr = stderr
+	// git runs git-lfs as a child, so cancel kills the whole process group.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	cmd.WaitDelay = 10 * time.Second
 	err := cmd.Run()
 	if err != nil {
 		return fmt.Errorf("lfs fetch failed with err: %w. stderr: %v", err, stderr.String())
 	}
 
 	return nil
+}
+
+// LFSConfigBlobs returns the distinct blob ids of .lfsconfig in the given
+// commits and tags, and whether any of them has no .lfsconfig blob.
+func (s *ShellGit) LFSConfigBlobs(repoPath string, tips []entities.Hash) (blobs []string, withoutConfig bool, returnErr error) {
+	seen := make(map[entities.Hash]struct{}, len(tips))
+	var sb strings.Builder
+	for _, tip := range tips {
+		if _, ok := seen[tip]; ok {
+			continue
+		}
+		seen[tip] = struct{}{}
+		fmt.Fprintf(&sb, "%s:.lfsconfig\n", tip)
+	}
+	if len(seen) == 0 {
+		return nil, false, nil
+	}
+
+	reader, closeCmd, err := s.streamingGitCommandStdin(repoPath, sb.String(), "cat-file", "--batch-check=%(objecttype) %(objectname)")
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() {
+		if err := closeCmd(); err != nil && returnErr == nil {
+			returnErr = err
+		}
+	}()
+
+	found := make(map[string]struct{})
+	scanner := bufio.NewScanner(reader)
+	for scanner.Scan() {
+		// A tip without the file gives "<tip>:.lfsconfig missing".
+		fields := strings.Fields(scanner.Text())
+		if len(fields) == 2 && fields[0] == plumbing.BlobObject.String() {
+			found[fields[1]] = struct{}{}
+		} else {
+			withoutConfig = true
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, false, err
+	}
+	return slices.Sorted(maps.Keys(found)), withoutConfig, nil
+}
+
+// LFSConfigHistoryBlobs returns every .lfsconfig blob that a commit reachable
+// from a branch or tag added or replaced, including commits of merged side
+// branches. Merge commits are not diffed, so a version that only a merge
+// resolution introduced is not listed.
+func (s *ShellGit) LFSConfigHistoryBlobs(repoPath string) ([]string, error) {
+	out, err := s.runGitCommand(repoPath, "log", "--branches", "--tags", "--full-history", "--format=", "--raw", "--no-abbrev", "--no-renames", "--", ".lfsconfig")
+	if err != nil {
+		return nil, err
+	}
+
+	found := make(map[string]struct{})
+	for line := range strings.Lines(out) {
+		// Raw lines look like ":<oldmode> <newmode> <oldsha> <newsha> <status>\t<path>".
+		meta, file, ok := strings.Cut(strings.TrimSuffix(line, "\n"), "\t")
+		if !ok || file != ".lfsconfig" || !strings.HasPrefix(meta, ":") {
+			continue
+		}
+		fields := strings.Fields(meta[1:])
+		if len(fields) != 5 {
+			continue
+		}
+		for _, side := range [][2]string{{fields[0], fields[2]}, {fields[1], fields[3]}} {
+			mode, blob := side[0], side[1]
+			if (mode == "100644" || mode == "100755") && strings.Trim(blob, "0") != "" {
+				found[blob] = struct{}{}
+			}
+		}
+	}
+	return slices.Sorted(maps.Keys(found)), nil
+}
+
+// LFSConfigEndpoint returns the LFS endpoint that a .lfsconfig blob names,
+// and whether it names one. Like git-lfs it prefers lfs.url over
+// remote.<remote>.lfsurl. The value is not checked; see ValidLFSEndpoint. It
+// reads no other key and does not follow include.path, so no other setting of
+// the file reaches git-lfs.
+func (s *ShellGit) LFSConfigEndpoint(repoPath, remote, blob string) (string, bool) {
+	out, err := s.runGitCommand(repoPath, "config", "--blob", blob, "--no-includes", "--list", "--null")
+	if err != nil {
+		return "", false
+	}
+
+	// Entries are "key\nvalue\0"; git lowercases the section and the key but
+	// keeps the case of the subsection.
+	var lfsURL, remoteURL string
+	hasLFSURL, hasRemoteURL := false, false
+	for entry := range strings.SplitSeq(out, "\x00") {
+		key, value, ok := strings.Cut(entry, "\n")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "lfs.url":
+			lfsURL, hasLFSURL = value, true
+		case "remote." + remote + ".lfsurl":
+			remoteURL, hasRemoteURL = value, true
+		}
+	}
+
+	switch {
+	case hasLFSURL:
+		return lfsURL, true
+	case hasRemoteURL:
+		return remoteURL, true
+	}
+	return "", false
+}
+
+// ValidLFSEndpoint reports whether an endpoint read from a .lfsconfig file is
+// safe to pass to git-lfs. Only http and https URLs with a host are accepted:
+// git-lfs up to 3.8.0 can be made to run commands through ssh endpoints, and a
+// file endpoint could name any repository on the pusher host.
+func ValidLFSEndpoint(endpoint string) bool {
+	for i := 0; i < len(endpoint); i++ {
+		if endpoint[i] < 0x20 || endpoint[i] == 0x7f {
+			return false
+		}
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return false
+	}
+	return (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != ""
 }
 
 func (s *ShellGit) LFSEnabled() bool {
@@ -1004,6 +1154,11 @@ func (s *ShellGit) RevListReverse(repoPath, from, to string) ([]string, error) {
 
 func (s *ShellGit) UpdateRef(repoPath, refName, commitHash string) error {
 	_, err := s.runGitCommand(repoPath, "update-ref", refName, commitHash)
+	return err
+}
+
+func (s *ShellGit) DeleteRef(repoPath, refName string) error {
+	_, err := s.runGitCommand(repoPath, "update-ref", "-d", refName)
 	return err
 }
 
