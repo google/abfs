@@ -433,8 +433,9 @@ func (s *pusher) pushSingleLFSObject(ctx context.Context, client remote.RemotePr
 	}
 	defer entities.CloseErrCheck(file, &retErr)
 
-	// Push the real file.
-	if err := client.PutObject(ctx, abfsHash, remote.NewBlobReader(file, size)); err != nil {
+	// Push the real file. Some providers close the reader they get, so they get
+	// one that leaves the file to the deferred close above.
+	if err := client.PutObject(ctx, abfsHash, remote.NewBlobReader(io.NopCloser(file), size)); err != nil {
 		return err
 	}
 
