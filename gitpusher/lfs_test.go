@@ -54,6 +54,8 @@ type lfsTestBranch struct {
 	// ref, if set, is the full name of the ref to create instead of a
 	// branch.
 	ref string
+	// path is the name of the LFS file, "file.bin" if empty.
+	path string
 }
 
 type lfsBatchObject struct {
@@ -210,7 +212,11 @@ func newLFSTestUpstream(t *testing.T, branches map[string]lfsTestBranch, basicAu
 		}
 
 		pointer := fmt.Sprintf("version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize %d\n", oid, len(content))
-		tree := fmt.Sprintf("100644 blob %s\tfile.bin\n", runTestGit(t, upstream, pointer, "hash-object", "-w", "--stdin"))
+		path := branch.path
+		if path == "" {
+			path = "file.bin"
+		}
+		tree := fmt.Sprintf("100644 blob %s\t%s\n", runTestGit(t, upstream, pointer, "hash-object", "-w", "--stdin"), path)
 		tree += fmt.Sprintf("100644 blob %s\t.gitattributes\n", runTestGit(t, upstream, "*.bin filter=lfs diff=lfs merge=lfs -text\n", "hash-object", "-w", "--stdin"))
 		if branch.lfsConfig != "" {
 			endpoint := branch.lfsConfig
@@ -312,6 +318,12 @@ func TestPushLFSObjects(t *testing.T) {
 		{
 			name:       "no .lfsconfig",
 			branches:   map[string]lfsTestBranch{"main": {storedOn: "upstream"}},
+			head:       "main",
+			wantPushed: []string{"main"},
+		},
+		{
+			name:       "path with spaces",
+			branches:   map[string]lfsTestBranch{"main": {lfsConfig: "ext1", storedOn: "ext1", path: "a large file.bin"}},
 			head:       "main",
 			wantPushed: []string{"main"},
 		},
