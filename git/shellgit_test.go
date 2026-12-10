@@ -15,7 +15,11 @@
 package git
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -262,4 +266,217 @@ func TestConfigWithNonGitConfigFileOrDir(t *testing.T) {
 		require.NoError(err)
 		require.Equal([]string{"bareval"}, vals)
 	})
+}
+
+// lfsPointer returns the Git LFS pointer file for content.
+func lfsPointer(content []byte) string {
+	return fmt.Sprintf("version https://git-lfs.github.com/spec/v1\noid sha256:%x\nsize %d\n",
+		sha256.Sum256(content), len(content))
+}
+
+// commitLFSPointers creates a repository in repoDir with one commit per map,
+// each writing the given pointers to the given paths, all tracked by LFS.
+func commitLFSPointers(t *testing.T, shgit *ShellGit, repoDir string, commits ...map[string]string) {
+	t.Helper()
+	require := require.New(t)
+	require.NoError(os.MkdirAll(repoDir, 0755))
+	_, err := shgit.runGitCommand(repoDir, "init")
+	require.NoError(err)
+	require.NoError(os.WriteFile(filepath.Join(repoDir, ".gitattributes"), []byte("*.bin filter=lfs diff=lfs merge=lfs -text\n"), 0644))
+	for _, pointers := range commits {
+		for p, pointer := range pointers {
+			require.NoError(os.MkdirAll(filepath.Join(repoDir, filepath.Dir(p)), 0755))
+			require.NoError(os.WriteFile(filepath.Join(repoDir, p), []byte(pointer), 0644))
+		}
+		_, err = shgit.runGitCommand(repoDir, "add", ".")
+		require.NoError(err)
+		_, err = shgit.runGitCommand(repoDir, "-c", "user.name=Test User", "-c", "user.email=test@example.com",
+			"commit", "-m", "set lfs pointers")
+		require.NoError(err)
+	}
+}
+
+// moveAndLink moves oldPath to newPath and puts a relative symlink to it at
+// oldPath.
+func moveAndLink(t *testing.T, oldPath, newPath string) {
+	t.Helper()
+	require := require.New(t)
+	require.NoError(os.MkdirAll(filepath.Dir(newPath), 0755))
+	require.NoError(os.Rename(oldPath, newPath))
+	rel, err := filepath.Rel(filepath.Dir(oldPath), newPath)
+	require.NoError(err)
+	require.NoError(os.Symlink(rel, oldPath))
+}
+
+func TestInstallLFSFilters_UpdateIndexStoresPointer(t *testing.T) {
+	if _, err := exec.LookPath("git-lfs"); err != nil {
+		t.Skip("git-lfs not installed")
+	}
+	// No global or system config may set the LFS filter for this test.
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+
+	tests := []struct {
+		name        string
+		linkGitDir  bool
+		linkObjects bool
+	}{
+		{name: "git dir"},
+		{name: "linked git dir", linkGitDir: true},
+		{name: "repo layout", linkGitDir: true, linkObjects: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require := require.New(t)
+			ctx := t.Context()
+			shgit := NewShellGit("")
+
+			paths := []string{"big.bin", "sub/dir/nested.bin", "with space.bin"}
+			oldPointers := make(map[string]string)
+			newPointers := make(map[string]string)
+			contents := make(map[string][]byte)
+			for _, p := range paths {
+				oldPointers[p] = lfsPointer(bytes.Repeat([]byte("old content of "+p+"\n"), 10000))
+				contents[p] = bytes.Repeat([]byte("content of "+p+"\n"), 10000)
+				newPointers[p] = lfsPointer(contents[p])
+			}
+
+			base := t.TempDir()
+			repoDir := filepath.Join(base, "work")
+			commitLFSPointers(t, shgit, repoDir, oldPointers, newPointers)
+
+			if tt.linkGitDir {
+				// A repo checkout links the project .git to a directory elsewhere.
+				gitDir := filepath.Join(base, "projects", "work.git")
+				moveAndLink(t, filepath.Join(repoDir, ".git"), gitDir)
+				if tt.linkObjects {
+					// The hooks and objects of that directory link to the
+					// shared project objects directory.
+					objDir := filepath.Join(base, "project-objects", "work.git")
+					require.NoError(os.MkdirAll(filepath.Join(gitDir, "rr-cache"), 0755))
+					for _, d := range []string{"hooks", "rr-cache", "objects"} {
+						moveAndLink(t, filepath.Join(gitDir, d), filepath.Join(objDir, d))
+					}
+				}
+			}
+
+			// The git steps of the client LFS setup. Writing the content stands
+			// in for setting the file to the LFS object in a mount.
+			require.NoError(shgit.InstallLFSFilters(ctx, repoDir))
+			for _, p := range paths {
+				require.NoError(os.WriteFile(filepath.Join(repoDir, p), contents[p], 0644))
+			}
+			require.NoError(shgit.UpdateIndexFiles(ctx, repoDir, paths))
+			require.NoError(shgit.InstallLFSHooks(repoDir))
+
+			status, err := shgit.runGitCommand(repoDir, "status", "--porcelain")
+			require.NoError(err)
+			require.Empty(strings.TrimSpace(status))
+
+			for _, p := range paths {
+				headBlob, err := shgit.runGitCommand(repoDir, "rev-parse", "HEAD:"+p)
+				require.NoError(err)
+				indexBlob, err := shgit.runGitCommand(repoDir, "rev-parse", ":"+p)
+				require.NoError(err)
+				require.Equal(headBlob, indexBlob, p)
+				indexContent, err := shgit.runGitCommand(repoDir, "cat-file", "blob", ":"+p)
+				require.NoError(err)
+				require.Equal(newPointers[p], indexContent, p)
+			}
+
+			clean, err := shgit.runGitCommand(repoDir, "config", "--local", "--get", "filter.lfs.clean")
+			require.NoError(err)
+			require.Equal("git-lfs clean -- %f", strings.TrimSpace(clean))
+			require.FileExists(filepath.Join(repoDir, ".git", "hooks", "pre-push"))
+
+			// A checkout downloads nothing: with an unreachable LFS server it
+			// succeeds and writes the pointer files.
+			_, err = shgit.runGitCommand(repoDir, "config", "lfs.url", "http://127.0.0.1:1/")
+			require.NoError(err)
+			_, err = shgit.runGitCommand(repoDir, "checkout", "-f", "HEAD~1")
+			require.NoError(err)
+			for _, p := range paths {
+				got, err := os.ReadFile(filepath.Join(repoDir, p))
+				require.NoError(err)
+				require.Equal(oldPointers[p], string(got), p)
+			}
+		})
+	}
+}
+
+func TestInstallLFSFilters_GlobalConfig(t *testing.T) {
+	if _, err := exec.LookPath("git-lfs"); err != nil {
+		t.Skip("git-lfs not installed")
+	}
+	tests := []struct {
+		name        string
+		config      string
+		wantInstall bool
+		wantErr     bool
+	}{
+		{
+			name: "filter set",
+			config: "[filter \"lfs\"]\n" +
+				"\tclean = git-lfs clean -- %f\n" +
+				"\tsmudge = git-lfs smudge --skip -- %f\n" +
+				"\tprocess = git-lfs filter-process --skip\n" +
+				"\trequired = true\n",
+		},
+		{
+			name:   "only process set",
+			config: "[filter \"lfs\"]\n\tprocess = git-lfs filter-process --skip\n",
+		},
+		{
+			name:        "empty clean",
+			config:      "[filter \"lfs\"]\n\tclean =\n",
+			wantInstall: true,
+		},
+		{
+			name:    "broken config",
+			config:  "[filter \"lfs\"\n",
+			wantErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require := require.New(t)
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+			t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+			shgit := NewShellGit("")
+			repoDir := filepath.Join(t.TempDir(), "work")
+			commitLFSPointers(t, shgit, repoDir, map[string]string{"big.bin": lfsPointer([]byte("lfs content\n"))})
+
+			globalConfig := filepath.Join(t.TempDir(), "gitconfig")
+			require.NoError(os.WriteFile(globalConfig, []byte(tt.config), 0644))
+			t.Setenv("GIT_CONFIG_GLOBAL", globalConfig)
+
+			err := shgit.InstallLFSFilters(t.Context(), repoDir)
+			if tt.wantErr {
+				require.Error(err)
+				require.NoError(os.WriteFile(globalConfig, nil, 0644))
+			} else {
+				require.NoError(err)
+			}
+
+			local, err := shgit.runGitCommand(repoDir, "config", "--local", "--list")
+			require.NoError(err)
+			if tt.wantInstall {
+				require.Contains(local, "filter.lfs.clean=git-lfs clean -- %f")
+			} else {
+				require.NotContains(local, "filter.lfs")
+			}
+		})
+	}
+}
+
+func TestUpdateIndexFiles_NoFiles(t *testing.T) {
+	// Neither the git binary nor the repository exists, so running anything
+	// would fail.
+	shgit := NewShellGit(filepath.Join(t.TempDir(), "no-git"))
+	require.NoError(t, shgit.UpdateIndexFiles(t.Context(), filepath.Join(t.TempDir(), "no-repo"), nil))
+	require.NoError(t, shgit.UpdateIndexFiles(t.Context(), filepath.Join(t.TempDir(), "no-repo"), []string{}))
 }

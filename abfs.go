@@ -972,41 +972,65 @@ func (a *ABFS) configureLFS(ctx context.Context, prjPath string) error {
 	if err != nil {
 		return err
 	}
+	if len(pathToOID) > 0 {
+		// Without the filter, git update-index below stores the file content
+		// instead of the LFS pointer.
+		if err := a.shgit.InstallLFSFilters(ctx, prjPath); err != nil {
+			log.Printf("Could not set the LFS filter in %s: %v", prjPath, err)
+		}
+	}
+	var setErr error
+	lfsPaths := make([]string, 0, len(pathToOID))
 	for lfsPath, oids := range pathToOID {
-		oid := oids[0]
-		lfsReq := &binding.LFSRequest{LFSOID: oid}
-		if err := lfsReq.Encode(); err != nil {
-			return err
+		if setErr = a.setLFSObject(ctx, prjPath, lfsPath, oids[0]); setErr != nil {
+			break
 		}
-		hashes, err := a.store.MapResults(ctx, lfsReq.Hash)
-		if err != nil {
-			return err
+		lfsPaths = append(lfsPaths, lfsPath)
+	}
+	// Files already set to their LFS object are updated in the index even when
+	// a later file failed, so that they do not show as modified.
+	if err := a.shgit.UpdateIndexFiles(ctx, prjPath, lfsPaths); err != nil {
+		if setErr != nil {
+			log.Printf("Could not update the index of LFS files in %s: %v", prjPath, err)
+			return setErr
 		}
-		if len(hashes) == 0 {
-			if err := a.store.RefreshMapResults(ctx, lfsReq.Hash); err != nil {
-				return err
-			}
-			hashes, err = a.store.MapResults(ctx, lfsReq.Hash)
-			if err != nil {
-				return err
-			}
-		}
-		if len(hashes) != 1 {
-			return fmt.Errorf("expecting a single hash for a lfsrequest, but got %v in projPath: %q for path: %q with hash: %v", len(hashes), prjPath, lfsPath, lfsReq.Hash)
-		}
-		result, err := binding.FetchObject[binding.LFSResult](ctx, a.store, hashes[0])
-		if err != nil {
-			return err
-		}
-		if err = bindcas.SetHash(path.Join(prjPath, lfsPath), result.ABFSOID); err != nil {
-			return err
-		}
-		if err = a.shgit.UpdateIndex(prjPath, lfsPath); err != nil {
-			return err
-		}
+		return err
+	}
+	if setErr != nil {
+		return setErr
 	}
 
 	return a.shgit.InstallLFSHooks(prjPath)
+}
+
+// setLFSObject sets the file at lfsPath in the project to the ABFS object of
+// the LFS object oid.
+func (a *ABFS) setLFSObject(ctx context.Context, prjPath, lfsPath, oid string) error {
+	lfsReq := &binding.LFSRequest{LFSOID: oid}
+	if err := lfsReq.Encode(); err != nil {
+		return err
+	}
+	hashes, err := a.store.MapResults(ctx, lfsReq.Hash)
+	if err != nil {
+		return err
+	}
+	if len(hashes) == 0 {
+		if err := a.store.RefreshMapResults(ctx, lfsReq.Hash); err != nil {
+			return err
+		}
+		hashes, err = a.store.MapResults(ctx, lfsReq.Hash)
+		if err != nil {
+			return err
+		}
+	}
+	if len(hashes) != 1 {
+		return fmt.Errorf("expecting a single hash for a lfsrequest, but got %v in projPath: %q for path: %q with hash: %v", len(hashes), prjPath, lfsPath, lfsReq.Hash)
+	}
+	result, err := binding.FetchObject[binding.LFSResult](ctx, a.store, hashes[0])
+	if err != nil {
+		return err
+	}
+	return bindcas.SetHash(path.Join(prjPath, lfsPath), result.ABFSOID)
 }
 
 func (a *ABFS) configureCommitMsgHook(ctx context.Context, prjPath string) error {
