@@ -15,10 +15,13 @@
 package collector
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
+	"unsafe"
 
+	"cloud.google.com/go/bigtable"
 	"github.com/stretchr/testify/require"
 
 	"github.com/google/abfs/shared/remote/servers/gcp/gc"
@@ -85,4 +88,50 @@ func TestListHolds_Eligible(t *testing.T) {
 	require.Equal([]int64{3}, holds.prunable(6, values[1:]))
 	require.Equal([]int64{3, 4}, holds.prunable(6, nil))
 	require.Nil((&listHolds{err: errors.New("unavailable")}).prunable(6, nil))
+}
+
+// The scan reads the newest marker of every objects row: an unreachable node
+// keeps its marker, a live one with a marker goes to the marked list, and a
+// node stays 16 bytes.
+func TestCheckConsistency_ReadsMarkers(t *testing.T) {
+	require := require.New(t)
+	require.Equal(uintptr(16), unsafe.Sizeof(sizedNode{}))
+	ctx := context.Background()
+	f := newStepFixture(t, 2)
+	h := testHashes(5)
+	f.objectWith(h[0], "blob", nil, gc.MarkerValue(1), true)
+	f.objectWith(h[1], "blob", nil, gc.MarkerValue(2), true)
+	f.objectWith(h[2], "blob", nil, nil, true)
+	f.objectWith(h[3], "blob", nil, gc.MarkerValue(1), true)
+	f.objectWith(h[4], "blob", nil, gc.MarkerValue(2), true)
+	// An older cell of another value does not count.
+	mut := bigtable.NewMutation()
+	mut.Set(gc.ObjectsFamily, gc.CondemnedColumn, bigtable.Time(f.now.Add(-time.Hour)), gc.MarkerValue(7))
+	require.NoError(f.client.Open(gc.ObjectsTable).Apply(ctx, h[0].String(), mut))
+
+	bounds := f.bounds()
+	g, _, err := scanNodes(ctx, f.client.Open(gc.TableName), bounds, f.now.Add(-DefaultGrace))
+	require.NoError(err)
+	live := newBitmap(g.size())
+	live.set(g.find(h[3]))
+	live.set(g.find(h[2]))
+	scan, err := checkConsistency(ctx, f.client.Open(gc.ObjectsTable), bounds, g, live, f.now.Add(-time.Minute), true, nil)
+	require.NoError(err)
+	require.Len(scan.markers, 2)
+	value := func(n sizedNode) []byte {
+		if n.marker == 0 {
+			return nil
+		}
+		return scan.markers[n.marker-1]
+	}
+	got := make(map[Hash][]byte)
+	for _, n := range scan.unreachable {
+		got[g.key(n.id)] = value(n)
+	}
+	require.Equal(map[Hash][]byte{h[0]: gc.MarkerValue(1), h[1]: gc.MarkerValue(2), h[4]: gc.MarkerValue(2)}, got)
+	require.Len(scan.marked, 1)
+	require.Equal(g.find(h[3]), scan.marked[0].id)
+	require.Equal(gc.MarkerValue(1), value(scan.marked[0]))
+	require.Equal(int64(4), scan.report.Marked)
+	require.Equal(int64(1), scan.report.MarkedLive)
 }

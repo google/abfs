@@ -17,6 +17,7 @@ package gcp
 import (
 	"context"
 	"os"
+	"sync"
 	"testing"
 
 	"cloud.google.com/go/bigtable"
@@ -25,6 +26,16 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
+
+// fakeChecks answers the checks of the Bigtable instance. hook runs once, at
+// the next probe: after the mark of a cycle and before its delete step.
+type fakeChecks struct {
+	mu       sync.Mutex
+	clusters []string
+	probeErr error
+	hook     func()
+	probes   int
+}
 
 // newInterceptedClient returns a Bigtable client of the emulator whose calls
 // pass through the interceptors.

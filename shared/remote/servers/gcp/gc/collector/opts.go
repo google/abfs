@@ -17,6 +17,8 @@ package collector
 import (
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/abfs/shared/instance"
@@ -155,4 +157,67 @@ func (o *CondemnOpts) Validate() error {
 		return fmt.Errorf("invalid rate %g or batch size %d", o.Rate, o.BatchSize)
 	}
 	return nil
+}
+
+const (
+	DefaultDeleteRate    = 2000
+	DefaultDeleteWorkers = 32
+)
+
+// DeleteOpts sets a delete cycle of the garbage collector.
+type DeleteOpts struct {
+	CondemnOpts
+	// Types lists the object types the cycle may delete; empty allows all.
+	Types []string
+	// AcceptMountsWithoutKeepAlive turns the keep-alive check into a warning.
+	AcceptMountsWithoutKeepAlive bool
+	// DeleteRate and ChunkRate are deletes per second; zero means no limit.
+	DeleteRate    float64
+	DeleteWorkers int
+	ChunkRate     float64
+	// Deadline is when the run must end. The chunk and delete steps stop in
+	// time for the cycle to condemn; zero means no limit.
+	Deadline time.Time
+	// StartDelay pauses the cycle before the delete step, for tests.
+	StartDelay time.Duration
+	// Now replaces the clock of the time budget, for tests.
+	Now func() time.Time
+}
+
+// DefaultDeleteOpts returns the default options.
+func DefaultDeleteOpts() DeleteOpts {
+	return DeleteOpts{CondemnOpts: DefaultCondemnOpts(), DeleteRate: DefaultDeleteRate, DeleteWorkers: DefaultDeleteWorkers, ChunkRate: DefaultChunkRate}
+}
+
+// Validate checks the options.
+func (o *DeleteOpts) Validate() error {
+	if err := o.CondemnOpts.Validate(); err != nil {
+		return err
+	}
+	for _, t := range o.Types {
+		if _, ok := typeIndex[t]; !ok {
+			return fmt.Errorf("invalid object type %q to delete: the known types are %s", t, strings.Join(typeNames, ", "))
+		}
+	}
+	switch {
+	case o.DeleteRate < 0:
+		return fmt.Errorf("invalid delete rate %g", o.DeleteRate)
+	case o.ChunkRate < 0:
+		return fmt.Errorf("invalid chunk delete rate %g", o.ChunkRate)
+	case o.DeleteWorkers <= 0:
+		return fmt.Errorf("invalid number of delete workers %d", o.DeleteWorkers)
+	case o.DeleteWorkers < o.Shards:
+		return fmt.Errorf("%d delete workers are fewer than the %d key ranges, each of which keeps at least one delete in flight", o.DeleteWorkers, o.Shards)
+	case o.StartDelay < 0:
+		return fmt.Errorf("invalid delete start delay %s", o.StartDelay)
+	}
+	return nil
+}
+
+func (o *DeleteOpts) allows(t string) bool {
+	return len(o.Types) == 0 || slices.Contains(o.Types, t)
+}
+
+func (o *DeleteOpts) allowsClientWrittenTypes() bool {
+	return slices.ContainsFunc(clientWrittenTypes, o.allows)
 }

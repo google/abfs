@@ -106,6 +106,37 @@ func TestLiveBlockers_ServeLimit(t *testing.T) {
 	require.Empty(liveBlockers(e, &o))
 }
 
+// A map row loss since the window start, less the time clients reuse map
+// results and the time a keep-alive pass may take, is reported and changes
+// no limit and no check.
+func TestServerEvidence_MapRowLoss(t *testing.T) {
+	require := require.New(t)
+	c := newDeleteCase()
+	e, snapshot, grace := c.ev.servers, c.ev.snapshot, c.o.Grace
+	limit := grace - 36*time.Hour - 6*time.Hour - clockSkewMargin
+	require.Equal(limit, e.keepAliveTouchLimit(snapshot, grace))
+	_, lost := e.mapRowLoss(snapshot, grace)
+	require.False(lost)
+
+	e.servers[1].MapRowLossTime = snapshot.Add(-time.Hour)
+	e.servers[2].MapRowLossTime = snapshot.Add(-2 * time.Hour)
+	require.Equal(limit, e.keepAliveTouchLimit(snapshot, grace))
+	at, lost := e.mapRowLoss(snapshot, grace)
+	require.True(lost)
+	require.Equal(snapshot.Add(-time.Hour), at)
+	require.Empty(windowBlockers(e, snapshot, &c.o.DryRunOpts))
+
+	// A loss of a process that stopped before map row losses are reported is
+	// not reported, and a crashed row is not a loss.
+	before := windowStart(snapshot, grace).Add(-clientMapReuse - keepAlivePassAllowance - time.Minute)
+	e.servers[1] = stoppedServer("srv-1-bb", before)
+	e.servers[1].MapRowLossTime = before
+	e.servers[2] = liveServer("srv-2-cc", snapshot)
+	e.servers[2].LastSeen = windowStart(snapshot, grace).Add(-time.Hour)
+	_, lost = e.mapRowLoss(snapshot, grace)
+	require.False(lost)
+}
+
 // The cache TTL a list records is the largest of every row whose process may
 // have run in the window: rows that stopped in it and crashed rows whose last
 // heartbeat is within the age of a live row before it count, older ones do
