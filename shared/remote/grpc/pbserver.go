@@ -81,7 +81,7 @@ func (s *PBServer) SHA256(ctx context.Context, req *pb.SHA256Request) (*pb.SHA25
 	keys := HashesFromInputBytes(req.Keys)
 	shas, err := s.server.SHA256(ctx, keys)
 	if err != nil {
-		return nil, err
+		return nil, WrapErrorInStatus(err)
 	}
 
 	return &pb.SHA256Reply{Sha256: OutputBytesFromSHA256(shas)}, nil
@@ -96,11 +96,19 @@ func (s *PBServer) GetObject(req *pb.GetObjectRequest, stream pb.ABFS_GetObjectS
 			return status.Error(codes.NotFound, "object not found on the server")
 		}
 
-		return err
+		return WrapErrorInStatus(err)
 	}
 	defer entities.CloseErrCheck(reader, &retErr)
 
-	return copyToStream(reader, stream, nil)
+	// An object can also disappear while it is read, after some content was
+	// sent; the status still reaches the client.
+	if err := copyToStream(reader, stream, nil); err != nil {
+		if entities.IsNotExist(err) {
+			return status.Error(codes.NotFound, "object not found on the server")
+		}
+		return WrapErrorInStatus(err)
+	}
+	return nil
 }
 
 // PutObject implements ABFSServer.
@@ -122,7 +130,7 @@ func (s *PBServer) MapResults(ctx context.Context, req *pb.MapResultsRequest) (*
 	key := HashFromInputBytes(req.Id)
 	results, err := s.server.MapResults(ctx, key)
 	if err != nil {
-		return nil, err
+		return nil, WrapErrorInStatus(err)
 	}
 	return &pb.MapResultsReply{Results: OutputBytesFromHashes(results)}, nil
 }
@@ -145,9 +153,7 @@ func (s *PBServer) GetRefs(ctx context.Context, req *pb.GetRefsRequest) (*pb.Get
 		return nil, status.Errorf(codes.NotFound, "the server %q not found", req.Server)
 	}
 	if err != nil {
-		// Currently, these errors don't need wrapped in a gRPC status because we just log and don't return an error
-		// if there is permission denied.
-		return nil, err
+		return nil, WrapErrorInStatus(err)
 	}
 	return &pb.GetRefsReply{Hashes: OutputBytesFromHashes(hashes)}, nil
 }
@@ -156,9 +162,7 @@ func (s *PBServer) GetRefs(ctx context.Context, req *pb.GetRefsRequest) (*pb.Get
 func (s *PBServer) SearchRefs(ctx context.Context, req *pb.SearchRefsRequest) (*pb.SearchRefsReply, error) {
 	result, err := s.server.SearchRefs(ctx, req.Server, req.Project, req.RefPrefix, int(req.Limit))
 	if err != nil {
-		// Currently, these errors don't need wrapped in a gRPC status because we just log and don't return an error
-		// if there is permission denied.
-		return nil, err
+		return nil, WrapErrorInStatus(err)
 	}
 
 	refs := make([]*pb.ProjectRefHash, len(result))
@@ -227,7 +231,7 @@ func (s *PBServer) XchgRefs(ctx context.Context, req *pb.XchgRefsRequest) (*pb.X
 func (s *PBServer) GetVersion(ctx context.Context, req *pb.GetVersionRequest) (*pb.GetVersionReply, error) {
 	version, err := s.server.Version(ctx)
 	if err != nil {
-		return nil, err
+		return nil, WrapErrorInStatus(err)
 	}
 	return &pb.GetVersionReply{Version: version}, nil
 }
