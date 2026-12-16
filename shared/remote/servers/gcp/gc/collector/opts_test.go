@@ -1,0 +1,43 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package collector
+
+import (
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+// A mount ref is rewritten every 15 minutes, so a shorter idle time would
+// remove the refs of live mounts.
+func TestDryRunOpts_MountIdleFloor(t *testing.T) {
+	o := DefaultDryRunOpts()
+	o.MountIdle = time.Hour - time.Second
+	require.ErrorContains(t, o.Validate(), "mount idle time 59m59s is shorter than 1h0m0s")
+	o.MountIdle = time.Hour
+	require.NoError(t, o.Validate())
+}
+
+// Two attempts of the write deadline must fit into a quarter of the lease,
+// the margin at which the watchdog stops the run.
+func TestDryRunOpts_WriteDeadlineFitsLease(t *testing.T) {
+	o := DefaultDryRunOpts()
+	o.LeaseDuration = 4 * time.Minute
+	o.WriteDeadline = 30 * time.Second
+	require.NoError(t, o.Validate())
+	o.WriteDeadline = 31 * time.Second
+	require.ErrorContains(t, o.Validate(), "write deadline 31s is too long for the lease 4m0s")
+}

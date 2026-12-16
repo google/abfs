@@ -1,0 +1,56 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package collector
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+// Nodes with many, few and no edges round-trip through the blocks of a
+// segment, also when a node's edges do not fit the current block.
+func TestSegment_Blocks(t *testing.T) {
+	require := require.New(t)
+	sizes := []int{0, 3, minEdgeBlock - 3, 0, 4, maxEdgeBlock + 5, 0, 1, minEdgeBlock, 2}
+	var want [][]uint32
+	seg := segment{lo: 7}
+	next := uint32(0)
+	for _, n := range sizes {
+		ids := make([]uint32, n)
+		for i := range ids {
+			ids[i] = next
+			next++
+		}
+		want = append(want, ids)
+		seg.add(ids)
+	}
+	seg.finish()
+	require.Equal(len(sizes), seg.nodes())
+	for k := range want {
+		got := seg.nodeEdges(uint32(k))
+		require.Len(got, len(want[k]), k)
+		if len(want[k]) > 0 {
+			require.Equal(want[k], got, k)
+		}
+	}
+	for _, b := range seg.blocks {
+		require.LessOrEqual(len(b), cap(b))
+	}
+	g := &graph{segs: []segment{seg}}
+	require.Equal(want[1], g.edges(8))
+	require.Nil(g.edges(6))
+	require.Nil(g.edges(7 + uint32(len(sizes))))
+}
