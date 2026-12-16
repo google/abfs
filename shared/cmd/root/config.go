@@ -59,4 +59,11 @@ func registerConfigFlags(fl *pflag.FlagSet, c *instance.ConfigOptional) {
 	optflags.OptBool(fl, &c.NoObjectCompression, "no-object-compression", "", "Disable object compression (override config)")
 	optflags.OptString(fl, &c.RBEInstance, "rbe-instance", "", "RBE instance name (override config)")
 	optflags.OptString(fl, &c.RBERemote, "rbe-remote", "", "RBE remote address (override config)")
+
+	// Server GC keep-alive flags
+	optflags.OptBool(fl, &c.GCKeepAlive, "gc-keepalive", "", "Keep what this client uses from the server GC: live mounts, workspace snapshots, and local writes until the server confirms them (override config)")
+	optflags.OptDuration(fl, &c.GCKeepAliveTouchInterval, "gc-keepalive-touch-interval", "", "With gc-keepalive, interval between Headers touches of a live mount's objects for the server GC, zero disables (override config)")
+	if err := fl.MarkHidden("gc-keepalive-touch-interval"); err != nil {
+		panic(err)
+	}
 }

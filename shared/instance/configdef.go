@@ -66,6 +66,12 @@ type Config struct {
 	GitPrefetchIndices  bool `yaml:"git.prefetch-indices,omitempty" json:",omitempty" desc:"Prefetch Git index files"`
 	GitPrefetchSymlinks bool `yaml:"git.prefetch-symlinks,omitempty" json:",omitempty" desc:"Prefetch Git symlinks"`
 
+	GCKeepAlive              bool          `yaml:"gc-keepalive,omitempty" json:",omitempty" desc:"Keep live mounts and workspace snapshots visible to the server GC: refresh the mount ref, touch the mount's objects, give each ws snapshot a ref, and keep local writes in the cache until the server confirms them"`
+	GCKeepAliveTouchInterval time.Duration `yaml:"gc-keepalive-touch-interval,omitempty" json:",omitempty" desc:"With gc-keepalive, interval between Headers touches of a live mount's objects for the server GC; zero disables"`
+	// GCKeepAliveRefInterval is always GCKeepAliveRefInterval and cannot be
+	// configured; the mount details record it for the server GC.
+	GCKeepAliveRefInterval time.Duration `yaml:"-" json:",omitempty"`
+
 	SetupIgnoreEvalCacheRegex string  `yaml:"setup.ignore-eval-cache-regex,omitempty" json:",omitempty" desc:"Regex of targets to exclude from eval cache"`
 	SetupLogMismatches        bool    `yaml:"setup.log-mismatches,omitempty" json:",omitempty" desc:"Log eval cache mismatches"`
 	SetupPSICPU               float64 `yaml:"setup.psi-cpu,omitempty" json:",omitempty" desc:"PSI CPU pressure stall threshold"`
@@ -136,6 +142,9 @@ type ConfigOptional struct {
 
 	GitPrefetchIndices  *bool `yaml:"git.prefetch-indices,omitempty" json:",omitempty"`
 	GitPrefetchSymlinks *bool `yaml:"git.prefetch-symlinks,omitempty" json:",omitempty"`
+
+	GCKeepAlive              *bool          `yaml:"gc-keepalive,omitempty" json:",omitempty"`
+	GCKeepAliveTouchInterval *time.Duration `yaml:"gc-keepalive-touch-interval,omitempty" json:",omitempty"`
 
 	SetupIgnoreEvalCacheRegex *string  `yaml:"setup.ignore-eval-cache-regex,omitempty" json:",omitempty"`
 	SetupLogMismatches        *bool    `yaml:"setup.log-mismatches,omitempty" json:",omitempty"`
