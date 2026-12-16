@@ -129,25 +129,23 @@ type gcpInitCmd struct {
 func (c *gcpInitCmd) Spec() cmd.CmdSpec {
 	return cmd.CmdSpec{
 		Name:  "init",
-		Usage: "--project <project> --instance <instance> --bucket <bucket> [--db <db>] [--bt-instance <instance>]",
+		Usage: "--project <project> --instance <instance> --bucket <bucket> [--db <db>] [--bt-instance <instance>] [--gc]",
 		Desc: `Prepare the Spanner and Bigtable instances and the bucket of a GCP-backed ABFS server.
 Creates the Spanner database, its schema and the Bigtable tables when they are missing and
 checks that the bucket exists. The instances and the bucket must exist. Existing data is
-kept, so it is safe to run again, for example after an upgrade.`,
+kept, so it is safe to run again, for example after an upgrade. With --gc it also creates
+the tables of the garbage collector.`,
 	}
 }
 
 func (c *gcpInitCmd) RegisterFlags(fl *pflag.FlagSet) {
-	fl.StringVar(&c.opts.ProjectID, "project", "", "The GCP Project which contains the databases (required)")
-	fl.StringVar(&c.opts.InstanceID, "instance", "", "The GCP Spanner Database Instance (required)")
-	fl.StringVar(&c.opts.DatabaseID, "db", defaultDatabase, "The GCP Spanner Database Name")
-	fl.StringVar(&c.opts.BtInstance, "bt-instance", defaultBtInstance, "The GCP Bigtable Database Instance")
-	fl.StringVar(&c.opts.BucketName, "bucket", "", "The GCS Bucket Name (required)")
+	registerStoreFlags(fl, &c.opts.ProjectID, &c.opts.InstanceID, &c.opts.DatabaseID, &c.opts.BtInstance, &c.opts.BucketName)
+	fl.BoolVar(&c.opts.GC, "gc", false, "Also create the garbage collector resources: the Bigtable table abfsgc, the column family abfsgc of the table objects and the Spanner tables AbfsGcState, AbfsGcServers and AbfsGcLists")
 }
 
 func (c *gcpInitCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 	args.EnsureNoArgs(fl)
-	if err := requireFlags(map[string]string{"--project": c.opts.ProjectID, "--instance": c.opts.InstanceID, "--bucket": c.opts.BucketName}); err != nil {
+	if err := requireStoreFlags(c.opts.ProjectID, c.opts.InstanceID, c.opts.BucketName); err != nil {
 		return err
 	}
 	if err := gcp.Setup(ctx, &c.opts); err != nil {
@@ -155,6 +153,18 @@ func (c *gcpInitCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 	}
 	fmt.Println("The GCP server resources are ready.")
 	return nil
+}
+
+func registerStoreFlags(fl *pflag.FlagSet, project, instance, database, btInstance, bucket *string) {
+	fl.StringVar(project, "project", "", "The GCP Project which contains the databases (required)")
+	fl.StringVar(instance, "instance", "", "The GCP Spanner Database Instance (required)")
+	fl.StringVar(database, "db", defaultDatabase, "The GCP Spanner Database Name")
+	fl.StringVar(btInstance, "bt-instance", defaultBtInstance, "The GCP Bigtable Database Instance")
+	fl.StringVar(bucket, "bucket", "", "The GCS Bucket Name (required)")
+}
+
+func requireStoreFlags(project, instance, bucket string) error {
+	return requireFlags(map[string]string{"--project": project, "--instance": instance, "--bucket": bucket})
 }
 
 func requireFlags(flags map[string]string) error {

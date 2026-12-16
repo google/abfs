@@ -55,6 +55,7 @@ type CASDB struct {
 	mapsTable    *bigtable.Table
 	objectsTable *bigtable.Table
 	headersSem   chan struct{}
+	gc           bool
 }
 
 // New connects to the Spanner database and the Bigtable instance. The client

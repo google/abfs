@@ -30,6 +30,7 @@ import (
 	"cloud.google.com/go/spanner/admin/instance/apiv1/instancepb"
 	"cloud.google.com/go/storage"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -62,9 +63,16 @@ func randomID(t *testing.T, prefix string) string {
 	return prefix + hex.EncodeToString(b)
 }
 
-// newEmulatorDatabase creates a database with the server schema on the Spanner
-// emulator and returns its ID.
+// newEmulatorDatabase creates a database with the server schema and the
+// garbage collector tables on the Spanner emulator and returns its ID.
 func newEmulatorDatabase(t *testing.T) string {
+	t.Helper()
+	return newEmulatorDatabaseWith(t, append(casdb.SchemaStatements(), casdb.GCSchemaStatements()...))
+}
+
+// newEmulatorDatabaseWith creates a database with the given DDL on the Spanner
+// emulator and returns its ID.
+func newEmulatorDatabaseWith(t *testing.T, ddl []string) string {
 	t.Helper()
 	requireSpannerEmulator(t)
 	ctx := context.Background()
@@ -95,7 +103,7 @@ func newEmulatorDatabase(t *testing.T) string {
 	dop, err := dc.CreateDatabase(ctx, &databasepb.CreateDatabaseRequest{
 		Parent:          fmt.Sprintf("projects/%s/instances/%s", emulatorProject, emulatorInstance),
 		CreateStatement: "CREATE DATABASE `" + dbID + "`",
-		ExtraStatements: casdb.SchemaStatements(),
+		ExtraStatements: ddl,
 	})
 	require.NoError(t, err)
 	_, err = dop.Wait(ctx)
@@ -103,14 +111,22 @@ func newEmulatorDatabase(t *testing.T) string {
 	return dbID
 }
 
-// newEmulatorBigtable starts an in-process Bigtable with the server tables.
+// newEmulatorBigtable starts an in-process Bigtable with the server tables and
+// those of the garbage collector.
 func newEmulatorBigtable(t *testing.T) {
 	t.Helper()
-	newEmptyEmulatorBigtable(t)
+	newEmulatorBigtableWith(t, serverTables(true))
+}
+
+// newEmulatorBigtableWith starts an in-process Bigtable with the given tables
+// and gRPC server options.
+func newEmulatorBigtableWith(t *testing.T, tables []tableFamilies, opt ...grpc.ServerOption) {
+	t.Helper()
+	newEmptyEmulatorBigtable(t, opt...)
 	adm, err := bigtable.NewAdminClient(context.Background(), emulatorProject, emulatorBigtable)
 	require.NoError(t, err)
 	defer adm.Close()
-	for _, table := range bigtableTables {
+	for _, table := range tables {
 		require.NoError(t, adm.CreateTable(context.Background(), table.name))
 		for _, f := range table.families {
 			require.NoError(t, adm.CreateColumnFamily(context.Background(), table.name, f))
@@ -119,9 +135,9 @@ func newEmulatorBigtable(t *testing.T) {
 }
 
 // newEmptyEmulatorBigtable starts an in-process Bigtable without tables.
-func newEmptyEmulatorBigtable(t *testing.T) {
+func newEmptyEmulatorBigtable(t *testing.T, opt ...grpc.ServerOption) {
 	t.Helper()
-	srv, err := bttest.NewServer("localhost:0")
+	srv, err := bttest.NewServer("localhost:0", opt...)
 	require.NoError(t, err)
 	t.Cleanup(srv.Close)
 	t.Setenv("BIGTABLE_EMULATOR_HOST", srv.Addr)
