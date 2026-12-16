@@ -262,6 +262,9 @@ func flags(cmd cmd.ABFSCmd) []string {
 	cmd.RegisterFlags(fl)
 	flags := []string{"--help"}
 	fl.VisitAll(func(f *pflag.Flag) {
+		if f.Hidden {
+			return
+		}
 		flags = append(flags, "--"+f.Name)
 		if len(f.Shorthand) > 0 {
 			flags = append(flags, "-"+f.Shorthand)
