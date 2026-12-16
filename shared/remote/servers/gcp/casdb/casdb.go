@@ -15,6 +15,7 @@
 package casdb
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -28,6 +29,7 @@ import (
 	"cloud.google.com/go/spanner"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/api/option"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 
 	"github.com/google/abfs/shared/entities"
@@ -45,6 +47,8 @@ const (
 	maxLocalHeadersConcurrency = 40
 	defaultHeadersSemSize      = 2500
 	headersSemPoolMultiplier   = 50
+	// serverSpannerChannels is the number of Spanner channels of a server.
+	serverSpannerChannels = 50
 )
 
 type CASDB struct {
@@ -53,36 +57,71 @@ type CASDB struct {
 	mapsTable    *bigtable.Table
 	objectsTable *bigtable.Table
 	headersSem   chan struct{}
+	gc           bool
 }
 
-func New(ctx context.Context, spannerDB, projectID, btInstance, btAppProfile string, btConnPoolSize int) (*CASDB, error) {
+// Options are the settings of New other than the names of the database and
+// the instance.
+type Options struct {
+	BtAppProfile string
+	// BtConnPoolSize is the number of Bigtable connections; a non-positive
+	// value keeps the library default.
+	BtConnPoolSize int
+	// ClientMetrics exports the built-in metrics of the client libraries to
+	// Cloud Monitoring.
+	ClientMetrics bool
+	// Small keeps the default Spanner channels of the library, for a short
+	// command, instead of those sized for a server.
+	Small bool
+	// UnaryInterceptor and StreamInterceptor, when set, see the calls of both
+	// clients. A client of the Bigtable emulator dials its own connection and
+	// ignores them.
+	UnaryInterceptor  grpc.UnaryClientInterceptor
+	StreamInterceptor grpc.StreamClientInterceptor
+}
+
+func (o *Options) interceptors() []option.ClientOption {
+	var opts []option.ClientOption
+	if o.UnaryInterceptor != nil {
+		opts = append(opts, option.WithGRPCDialOption(grpc.WithChainUnaryInterceptor(o.UnaryInterceptor)))
+	}
+	if o.StreamInterceptor != nil {
+		opts = append(opts, option.WithGRPCDialOption(grpc.WithChainStreamInterceptor(o.StreamInterceptor)))
+	}
+	return opts
+}
+
+// New connects to the Spanner database and the Bigtable instance.
+func New(ctx context.Context, spannerDB, projectID, btInstance string, o Options) (*CASDB, error) {
 	sessionPoolConfig := spanner.SessionPoolConfig{
 		MinOpened:     400,
 		MaxOpened:     5000,
 		WriteSessions: 0.2,
 	}
 
-	numChannels := option.WithGRPCConnectionPool(int(sessionPoolConfig.MaxOpened) / 100)
+	var spannerOpts []option.ClientOption
+	if !o.Small {
+		spannerOpts = append(spannerOpts, option.WithGRPCConnectionPool(serverSpannerChannels))
+	}
 	client, err := spanner.NewClientWithConfig(ctx, spannerDB, spanner.ClientConfig{
-		SessionPoolConfig: sessionPoolConfig,
-	}, numChannels)
+		SessionPoolConfig:    sessionPoolConfig,
+		DisableNativeMetrics: !o.ClientMetrics,
+	}, append(spannerOpts, o.interceptors()...)...)
 	if err != nil {
 		return nil, err
 	}
 
-	btClient, err := bigtable.NewClientWithConfig(ctx, projectID, btInstance, bigtable.ClientConfig{
-		AppProfile: btAppProfile,
-	}, bigtableClientOptions(btConnPoolSize)...)
+	btClient, err := newBigtableClient(ctx, projectID, btInstance, &o)
 	if err != nil {
 		client.Close()
-		return nil, fmt.Errorf("failed to create bigtable client: %w", err)
+		return nil, err
 	}
 	mapsTable := btClient.Open("maps")
 	objectsTable := btClient.Open("objects")
 
 	semSize := defaultHeadersSemSize
-	if btConnPoolSize > 0 {
-		semSize = btConnPoolSize * headersSemPoolMultiplier
+	if o.BtConnPoolSize > 0 {
+		semSize = o.BtConnPoolSize * headersSemPoolMultiplier
 	}
 
 	cas := &CASDB{
@@ -93,6 +132,29 @@ func New(ctx context.Context, spannerDB, projectID, btInstance, btAppProfile str
 		headersSem:   make(chan struct{}, semSize),
 	}
 	return cas, nil
+}
+
+// newBigtableClient creates the Bigtable client of New. opts are added to
+// those of o.
+func newBigtableClient(ctx context.Context, projectID, btInstance string, o *Options, opts ...option.ClientOption) (*bigtable.Client, error) {
+	clientOpts := append(append(bigtableClientOptions(o.BtConnPoolSize), o.interceptors()...), opts...)
+	btClient, err := bigtable.NewClientWithConfig(ctx, projectID, btInstance, bigtableConfig(o), clientOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create bigtable client: %w", err)
+	}
+	return btClient, nil
+}
+
+// bigtableConfig returns the config of the Bigtable client. The session
+// transport of the library sends calls as messages on streams opened without
+// the context of the call, so interceptors never see them; a client with
+// interceptors keeps to the classic connections, which carry them.
+func bigtableConfig(o *Options) bigtable.ClientConfig {
+	config := bigtable.ClientConfig{AppProfile: o.BtAppProfile, DisableSession: o.UnaryInterceptor != nil || o.StreamInterceptor != nil}
+	if !o.ClientMetrics {
+		config.MetricsProvider = bigtable.NoopMetricsProvider{}
+	}
+	return config
 }
 
 // bigtableClientOptions sets the Bigtable client's gRPC connection pool size.
@@ -180,7 +242,7 @@ func (c *CASDB) GetObjectData(ctx context.Context, hash entities.Hash) (*ObjectH
 	}
 
 	if row != nil && len(row["meta"]) > 0 && len(row["data"]) > 0 {
-		hdr := &ObjectHeader{Id: hash}
+		hdr := &ObjectHeader{Id: hash, Condemned: c.condemnedValue(row)}
 		for _, item := range row["meta"] {
 			switch item.Column {
 			case "meta:type":
@@ -205,14 +267,14 @@ func (c *CASDB) GetObjectData(ctx context.Context, hash entities.Hash) (*ObjectH
 }
 
 func (c *CASDB) GetHeader(ctx context.Context, hash entities.Hash) (*ObjectHeader, error) {
-	row, err := c.objectsTable.ReadRow(ctx, hash.String(), bigtable.RowFilter(bigtable.ChainFilters(bigtable.FamilyFilter("meta"), bigtable.LatestNFilter(1))))
+	row, err := c.objectsTable.ReadRow(ctx, hash.String(), bigtable.RowFilter(bigtable.ChainFilters(bigtable.FamilyFilter(c.headerFamilies()), bigtable.LatestNFilter(1))))
 	if err != nil {
 		return nil, err
 	}
 	if row == nil || len(row["meta"]) == 0 {
 		return nil, ErrNotFound
 	}
-	obj := &ObjectHeader{Id: hash}
+	obj := &ObjectHeader{Id: hash, Condemned: c.condemnedValue(row)}
 	for _, item := range row["meta"] {
 		switch item.Column {
 		case "meta:type":
@@ -225,7 +287,7 @@ func (c *CASDB) GetHeader(ctx context.Context, hash entities.Hash) (*ObjectHeade
 }
 
 func (c *CASDB) GetHeaders(ctx context.Context, hashes []entities.Hash) ([]*ObjectHeader, error) {
-	filter := bigtable.ChainFilters(bigtable.FamilyFilter("meta"), bigtable.LatestNFilter(1))
+	filter := bigtable.ChainFilters(bigtable.FamilyFilter(c.headerFamilies()), bigtable.LatestNFilter(1))
 	var outMu sync.Mutex
 
 	rowKeys := make(bigtable.RowList, len(hashes))
@@ -253,7 +315,7 @@ func (c *CASDB) GetHeaders(ctx context.Context, hashes []entities.Hash) ([]*Obje
 
 			batch := make([]*ObjectHeader, 0, len(rowList))
 			err := c.objectsTable.ReadRows(gctx, rowList, func(row bigtable.Row) bool {
-				obj := &ObjectHeader{Id: entities.NewHash(row.Key())}
+				obj := &ObjectHeader{Id: entities.NewHash(row.Key()), Condemned: c.condemnedValue(row)}
 				for _, item := range row["meta"] {
 					switch item.Column {
 					case "meta:type":
@@ -312,26 +374,41 @@ func (c *CASDB) AddMapResult(ctx context.Context, from, to entities.Hash) error 
 	// The value is don't care and only signals existence.
 	mut := bigtable.NewMutation()
 	mut.Set("cf", "", bigtable.Now(), []byte("1"))
-	rowKey := fmt.Sprintf("%s#%s", from, to)
-	return c.mapsTable.Apply(ctx, rowKey, mut)
+	return c.mapsTable.Apply(ctx, MapRowKey(from, to), mut)
 }
 
+// MapResults returns the results added for from, oldest first, as file-based
+// does. Rows are keyed by result, so the order comes from the cell timestamps;
+// results added in the same millisecond keep the row key order. Each server
+// sets the timestamps from its own clock, so with several servers the order of
+// results added close together follows their clock skew.
 func (c *CASDB) MapResults(ctx context.Context, from entities.Hash) ([]entities.Hash, error) {
 	prefix := from.String() + "#"
-	var results []entities.Hash
+	type mapResult struct {
+		hash  entities.Hash
+		added bigtable.Timestamp
+	}
+	var results []mapResult
 
 	filter := bigtable.ChainFilters(bigtable.CellsPerRowLimitFilter(1), bigtable.StripValueFilter())
 	err := c.mapsTable.ReadRows(ctx, bigtable.PrefixRange(prefix), func(row bigtable.Row) bool {
 		toStr := strings.TrimPrefix(row.Key(), prefix)
-		if toStr != "" {
-			results = append(results, entities.NewHash(toStr))
+		if toStr != "" && len(row["cf"]) > 0 {
+			results = append(results, mapResult{hash: entities.NewHash(toStr), added: row["cf"][0].Timestamp})
 		}
 		return true
 	}, bigtable.RowFilter(filter))
 	if err != nil {
 		return nil, err
 	}
-	return results, nil
+	slices.SortStableFunc(results, func(a, b mapResult) int {
+		return cmp.Compare(a.added, b.added)
+	})
+	hashes := make([]entities.Hash, len(results))
+	for i, r := range results {
+		hashes[i] = r.hash
+	}
+	return hashes, nil
 }
 
 func (c *CASDB) GetOrCreateProject(ctx context.Context, host, project string) (int64, error) {
@@ -466,7 +543,7 @@ func (c *CASDB) XchgRefs(ctx context.Context, projectID int64, refs []remote.Ref
 		return nil
 	}
 	if len(refs) > maxRefsBatch {
-		return fmt.Errorf("cannot xchg %d refs in a single transaction (max %d)", len(refs), maxRefsBatch)
+		return &remote.ErrInvalidArgument{Reason: fmt.Sprintf("cannot xchg %d refs in a single transaction (max %d)", len(refs), maxRefsBatch)}
 	}
 
 	cols := []string{"ProjectId", "Ref", "UpdateTime", "Target"}
@@ -588,36 +665,48 @@ type ProjectRefHash struct {
 	Hash      entities.Hash
 }
 
-func (c *CASDB) SearchRefs(ctx context.Context, projectID *int64, refPrefix string, limit int) ([]ProjectRefHash, error) {
+// SearchRefs returns the refs of host whose name is refPrefix or starts with
+// refPrefix and a slash, newest name first, without deleted refs. An empty
+// refPrefix matches every ref. projectID limits the search to one project.
+func (c *CASDB) SearchRefs(ctx context.Context, host string, projectID *int64, refPrefix string, limit int) ([]ProjectRefHash, error) {
 	refPrefix = strings.Trim(refPrefix, "/")
 
-	var stmt spanner.Statement
-	if projectID == nil {
-		stmt = spanner.Statement{
-			SQL: "SELECT ProjectId, Ref, Target FROM Refs WHERE Ref = @refPrefix OR STARTS_WITH(Ref, @refPrefix || '/')",
-			Params: map[string]any{
-				"refPrefix": refPrefix,
-			},
-		}
-	} else {
-		stmt = spanner.Statement{
-			SQL: "SELECT ProjectId, Ref, Target FROM Refs WHERE ProjectId = @projectId AND (Ref = @refPrefix OR STARTS_WITH(Ref, @refPrefix || '/'))",
-			Params: map[string]any{
-				"projectId": *projectID,
-				"refPrefix": refPrefix,
-			},
-		}
+	sql := `SELECT r.ProjectId, r.Ref, r.Target FROM Refs AS r JOIN Projects AS p ON p.ProjectId = r.ProjectId
+		WHERE p.Host = @host AND r.Target IS NOT NULL`
+	params := map[string]any{"host": host}
+	if projectID != nil {
+		sql += " AND r.ProjectId = @projectId"
+		params["projectId"] = *projectID
 	}
+	if refPrefix != "" {
+		sql += " AND (r.Ref = @refPrefix OR STARTS_WITH(r.Ref, @refPrefix || '/'))"
+		params["refPrefix"] = refPrefix
+	}
+	sql += " ORDER BY r.Ref DESC"
 	if limit > 0 {
-		stmt.SQL += " ORDER BY Ref DESC LIMIT @limit"
-		stmt.Params["limit"] = limit
+		sql += " LIMIT @limit"
+		params["limit"] = limit
 	}
 
 	capHint := limit
 	if capHint <= 0 {
 		capHint = 16
 	}
-	return c.runProjectIDRefTargetQuery(ctx, stmt, capHint)
+	return c.runProjectIDRefTargetQuery(ctx, spanner.Statement{SQL: sql, Params: params}, capHint)
+}
+
+// HostExists reports whether any project of host has been created.
+func (c *CASDB) HostExists(ctx context.Context, host string) (bool, error) {
+	stmt := spanner.Statement{
+		SQL:    "SELECT 1 FROM Projects WHERE Host = @host LIMIT 1",
+		Params: map[string]any{"host": host},
+	}
+	found := false
+	err := c.dbClient.Single().Query(ctx, stmt).Do(func(row *spanner.Row) error {
+		found = true
+		return nil
+	})
+	return found, err
 }
 
 func hashesToStrings(hashes []entities.Hash) []string {

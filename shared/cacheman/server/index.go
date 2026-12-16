@@ -126,6 +126,62 @@ type IndexStore interface {
 
 	// KeepAlive should be called to update the last alive time of the entry.
 	KeepAlive(key entities.Hash) error
+
+	// SetLocalWriteCheck makes eviction keep entries that are not Remote or hold a check
+	// marker, and makes deletes remove the marker.
+	SetLocalWriteCheck()
+
+	// ClearRemote records a local write of hash. When the existing entry is Remote, it clears
+	// Remote, writes a check marker and takes the entry out of the LRU in one transaction.
+	// A nil entry clears the existing entry if it is Local and Remote. It makes one attempt
+	// and returns ErrTxnConflict on a conflict.
+	ClearRemote(hash entities.Hash, entry *IndexEntry) (prevEnt *IndexEntry, cleared bool, err error)
+
+	// ConfirmRemote deletes the check marker of hash, if it has one, and marks the local
+	// entry Remote and tracks it in the LRU. It reports whether there was a marker.
+	ConfirmRemote(hash entities.Hash) (bool, error)
+
+	// HasCheckMarker reports whether hash holds a check marker.
+	HasCheckMarker(hash entities.Hash) bool
+
+	// CheckMarkers returns the hashes that hold a check marker.
+	CheckMarkers() ([]entities.Hash, error)
+
+	// EvictUpTo is Evict limited to entries last used at or before maxTimestamp.
+	EvictUpTo(maxTimestamp int64) ([]*IndexKeyEntry, int64, int64, error)
+
+	// EvictSkippedUnconfirmed returns how many LRU entries eviction kept because the server
+	// had not confirmed them.
+	EvictSkippedUnconfirmed() int64
+
+	// Park takes a Local and Remote entry without a check marker out of the LRU until
+	// Unpark or its release, and reports whether it is parked. An entry released from an
+	// earlier park and not used since is not parked but moves to the young end of the LRU.
+	// It makes one attempt and returns ErrTxnConflict on a conflict. ClearRemote and deletes
+	// end a park.
+	Park(hash entities.Hash) (bool, error)
+
+	// ParkUnconfirmed parks an entry in place of its check marker and marks it Remote. It
+	// makes one attempt and returns ErrTxnConflict on a conflict.
+	ParkUnconfirmed(hash entities.Hash) (bool, error)
+
+	// Unpark ends the park of hash and tracks the entry in the LRU at timestamp. It
+	// reports whether hash was parked.
+	Unpark(hash entities.Hash, timestamp int64) (bool, error)
+
+	// IsParked reports whether hash is parked.
+	IsParked(hash entities.Hash) bool
+
+	// ParkedSize returns the size of the parked entries.
+	ParkedSize() int64
+
+	// ReleaseParked returns up to limit entries parked at or before the time before to the
+	// LRU, oldest park first, each at its LRU timestamp before the park, or at its park time
+	// if it had none. It reports how many it released and whether none are left.
+	ReleaseParked(before int64, limit int) (int, bool, error)
+
+	// EvictParked is Evict for parked entries, oldest park first.
+	EvictParked() ([]*IndexKeyEntry, int64, int64, error)
 }
 
 type EntryType int
@@ -307,6 +363,8 @@ type Index interface {
 	Close() error
 	KeepAlive(key entities.Hash) error
 	Sweep(timestampThreshold int64) (deletedCount int, err error)
+	sweepCandidates(timestampThreshold int64) ([]entities.Hash, error)
+	sweepBlobs(hashes []entities.Hash, timestampThreshold int64) (deletedCount int, err error)
 	markObjectRemote(key entities.Hash) error
 	markObjectOffline(key entities.Hash) error
 
@@ -377,6 +435,14 @@ func (e *EmptyIndex) KeepAlive(key entities.Hash) error {
 }
 
 func (e *EmptyIndex) Sweep(timestampThreshold int64) (deletedCount int, err error) {
+	return 0, nil
+}
+
+func (e *EmptyIndex) sweepCandidates(timestampThreshold int64) ([]entities.Hash, error) {
+	return nil, nil
+}
+
+func (e *EmptyIndex) sweepBlobs(hashes []entities.Hash, timestampThreshold int64) (deletedCount int, err error) {
 	return 0, nil
 }
 
@@ -459,6 +525,10 @@ type badgerIndex struct {
 	evictCount atomic.Int64
 	oldestUsed time.Time
 	closed     atomic.Bool
+
+	// localWriteCheck is set by enableLocalWriteCheck; gate holds eviction for the start pass.
+	localWriteCheck atomic.Bool
+	gate            evictGate
 }
 
 type IndexOptions struct {
@@ -529,13 +599,15 @@ func (i *badgerIndex) PutMany(entries []*IndexKeyEntry) (newSize int64, newLRUSi
 	return newSize, newLRUSize, nil
 }
 
+// maybeTriggerEviction starts an eviction when the LRU and the parked entries together reach
+// the background trigger.
 func (i *badgerIndex) maybeTriggerEviction(newLRUSize int64) {
 	if i.evictThreshold == 0 || i.closed.Load() {
 		return
 	}
 
 	bgThreshold := int64(float64(i.evictThreshold) * evictBackgroundTrigger)
-	if newLRUSize <= bgThreshold {
+	if newLRUSize+i.indexStore.ParkedSize() <= bgThreshold {
 		return
 	}
 
@@ -580,8 +652,11 @@ func (i *badgerIndex) LockEviction() func() {
 // until sufficient space is available. The metadata is purged prior
 // to disk contents.
 func (i *badgerIndex) evictIndexAndCache() error {
+	if i.evictionHeld() {
+		return nil
+	}
 	i.evictStart = time.Now()
-	startLRUSz := i.indexStore.LRUSize()
+	startLRUSz := i.evictableSize()
 	currLRUSz := startLRUSz
 	i.printer.Printf("Starting eviction process with starting LRU size %s...\n", humanize.Bytes(uint64(currLRUSz)))
 
@@ -594,16 +669,18 @@ func (i *badgerIndex) evictIndexAndCache() error {
 		i.writeEvictionLog(startLRUSz, currLRUSz, allVictims)
 	}()
 
-	targetSize := int64(float64(i.evictThreshold) * (1.0 - evictHeadroom))
+	targetSize := evictTarget(int64(i.evictThreshold))
 
 	for currLRUSz > targetSize {
 		// Evict from the index store while holding the lock for DB metadata updates.
 		// It is possible that we are interrupted in between evicting
 		// a cached item from the index, but before removing it from disk.
 		// This will get rectified on a cacheman maintenance run.
-		i.evictRWLock.Lock()
-		victims, _, lruSz, err := i.indexStore.Evict()
-		i.evictRWLock.Unlock()
+		victims, lruSz, err := i.evictBatch(currLRUSz, int64(i.evictThreshold))
+		// Nothing is left when the LRU and the park emptied while the run went.
+		if errors.Is(err, errEvictionHeld) || errors.Is(err, errNothingToEvict) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -636,6 +713,11 @@ func (i *badgerIndex) evictIndexAndCache() error {
 	return nil
 }
 
+// evictTarget returns the size an eviction run brings a cache with threshold down to.
+func evictTarget(threshold int64) int64 {
+	return int64(float64(threshold) * (1.0 - evictHeadroom))
+}
+
 // writeEvictionLog records a dedicated, atomic eviction log (recent_eviction.log) containing the
 // metadata and all evicted object hashes from the most recent eviction run.
 func (i *badgerIndex) writeEvictionLog(startLRUSz, endLRUSz int64, victims []*IndexKeyEntry) {
@@ -659,7 +741,7 @@ func (i *badgerIndex) writeEvictionLog(startLRUSz, endLRUSz int64, victims []*In
 	fmt.Fprintf(w, "Duration: %s\n", i.evictEnd.Sub(i.evictStart))
 	fmt.Fprintf(w, "StartingLRUSize: %s (%d bytes)\n", humanize.Bytes(uint64(startLRUSz)), startLRUSz)
 	fmt.Fprintf(w, "EndingLRUSize: %s (%d bytes)\n", humanize.Bytes(uint64(endLRUSz)), endLRUSz)
-	targetSize := int64(float64(i.evictThreshold) * (1.0 - evictHeadroom))
+	targetSize := evictTarget(int64(i.evictThreshold))
 	fmt.Fprintf(w, "TargetLRUSize: %s (%d bytes)\n", humanize.Bytes(uint64(targetSize)), targetSize)
 	fmt.Fprintf(w, "TotalEvicted: %d\n\n", len(victims))
 	fmt.Fprintf(w, "# Format: <hash> <type> <size_bytes>\n")
@@ -755,9 +837,15 @@ func (i *badgerIndex) removeCachedObject(entry *IndexKeyEntry) error {
 
 func (i *badgerIndex) markObjectRemote(key entities.Hash) error {
 	i.evictRWLock.RLock()
-	defer i.evictRWLock.RUnlock()
+	err := i.indexStore.MarkObjectRemote(key)
+	i.evictRWLock.RUnlock()
+	if err != nil {
+		return err
+	}
 
-	return i.indexStore.MarkObjectRemote(key)
+	// An upload moves the object into the LRU, which can take it over the threshold.
+	i.maybeTriggerEviction(i.indexStore.LRUSize())
+	return nil
 }
 
 func (i *badgerIndex) markObjectOffline(key entities.Hash) error {
@@ -815,36 +903,73 @@ func (i *badgerIndex) KeepAlive(key entities.Hash) error {
 }
 
 func (i *badgerIndex) Sweep(timestampThreshold int64) (deletedCount int, err error) {
-	i.evictCh <- struct{}{}
-	defer func() { <-i.evictCh }()
-	if i.closed.Load() {
-		return 0, nil
-	}
-
-	// Backpressure put() calls during sweep.
-	i.evictRWLock.Lock()
-	defer i.evictRWLock.Unlock()
-
-	t := time.Now()
-	entries, err := i.indexStore.ReadAll()
+	candidates, err := i.sweepCandidates(timestampThreshold)
 	if err != nil {
 		return 0, err
 	}
+	return i.sweepBlobs(candidates, timestampThreshold)
+}
+
+// sweepable reports whether entry is a local-only blob not put or kept alive since
+// timestampThreshold.
+func sweepable(entry *IndexEntry, timestampThreshold int64) bool {
+	// We only sweep unreachable blobs
+	return entry != nil && entry.EntryType == EntryTypeBlob &&
+		entry.Local && !entry.Remote && entry.LastAliveTime.Unix() < timestampThreshold
+}
+
+// Read-Only transaction doesn't need the evict lock since it won't cause conflict.
+func (i *badgerIndex) sweepCandidates(timestampThreshold int64) ([]entities.Hash, error) {
+	entries, err := i.indexStore.ReadAll()
+	if err != nil {
+		return nil, err
+	}
+	var hashes []entities.Hash
+	for _, keyEntry := range entries {
+		if sweepable(keyEntry.IndexEntry, timestampThreshold) {
+			hashes = append(hashes, keyEntry.Key)
+		}
+	}
+	return hashes, nil
+}
+
+// sweepBlobs deletes hashes in batches. Each batch reads the entries again under the
+// eviction lock, so a blob put or kept alive after it was selected stays.
+func (i *badgerIndex) sweepBlobs(hashes []entities.Hash, timestampThreshold int64) (deletedCount int, err error) {
+	i.evictCh <- struct{}{}
+	defer func() { <-i.evictCh }()
+
+	t := time.Now()
 	i.printer.Println("Starting Sweep process...")
 	defer func() {
 		i.printer.Println("Sweep process took", time.Since(t))
 	}()
+	for start := 0; start < len(hashes); start += MaxEvictBatchSize {
+		if i.closed.Load() {
+			break
+		}
+		swept, err := i.sweepBatch(hashes[start:min(start+MaxEvictBatchSize, len(hashes))], timestampThreshold)
+		deletedCount += swept
+		if err != nil {
+			return deletedCount, err
+		}
+	}
+	return deletedCount, nil
+}
+
+func (i *badgerIndex) sweepBatch(hashes []entities.Hash, timestampThreshold int64) (int, error) {
+	// Backpressure put() calls during sweep.
+	i.evictRWLock.Lock()
+	defer i.evictRWLock.Unlock()
+
 	var toDeleteKeys []entities.Hash
 	var toDeleteEntries []*IndexKeyEntry
-	for _, keyEntry := range entries {
-		// We only sweep unreachable blobs
-		entry := keyEntry.IndexEntry
-		if entry.EntryType != EntryTypeBlob {
-			continue
-		}
-		if entry.Local && !entry.Remote && entry.LastAliveTime.Unix() < timestampThreshold {
-			toDeleteKeys = append(toDeleteKeys, keyEntry.Key)
-			toDeleteEntries = append(toDeleteEntries, keyEntry)
+	for _, hash := range hashes {
+		entry := i.indexStore.Get(hash)
+		// A local write that waits for the server to confirm it is the only copy.
+		if sweepable(entry, timestampThreshold) && !(i.localWriteCheck.Load() && i.indexStore.HasCheckMarker(hash)) {
+			toDeleteKeys = append(toDeleteKeys, hash)
+			toDeleteEntries = append(toDeleteEntries, &IndexKeyEntry{Key: hash, IndexEntry: entry})
 		}
 	}
 
@@ -852,9 +977,7 @@ func (i *badgerIndex) Sweep(timestampThreshold int64) (deletedCount int, err err
 		return 0, nil
 	}
 	cnt := i.indexStore.IndexCount()
-	_, _, err = i.indexStore.DeleteMany(toDeleteKeys)
-
-	if err != nil {
+	if _, _, err := i.indexStore.DeleteMany(toDeleteKeys); err != nil {
 		return 0, err
 	}
 
