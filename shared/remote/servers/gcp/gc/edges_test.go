@@ -231,6 +231,16 @@ func TestEdges_DigestMapKeepsOnlySubMaps(t *testing.T) {
 	requireEdges(t, typ, obj, []Hash{testHash("sub map 1"), testHash("sub map 2")}, 0)
 }
 
+func TestEdges_MountDetailsUsesLinks(t *testing.T) {
+	md := &binding.MountDetails{
+		Version:            binding.CurrentMountDetailsVersion,
+		ManifestHash:       testHash("manifest"),
+		PinnedManifestHash: testHash("pinned"),
+	}
+	typ, obj := decoded(t, md)
+	requireEdges(t, typ, obj, []Hash{testHash("manifest"), testHash("pinned")}, 0)
+}
+
 // Of the types whose edges Edges picks itself, only the build types have edges
 // that are not links.
 func TestUnlinked(t *testing.T) {
