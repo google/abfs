@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"cloud.google.com/go/bigtable"
 	"cloud.google.com/go/spanner"
 	database "cloud.google.com/go/spanner/admin/database/apiv1"
 	"cloud.google.com/go/spanner/admin/database/apiv1/databasepb"
@@ -33,7 +34,9 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/remote/servers/gcp/casdb"
+	"github.com/google/abfs/shared/remote/servers/gcp/gc"
 )
 
 // newTestSpanner creates a database with the garbage collector tables on the
@@ -115,4 +118,26 @@ func TestLease_RenewalMovesWriteCheck(t *testing.T) {
 	require.ErrorIs(l.checkWrite(d), errLeaseExpiring, "a second after the take")
 	require.NoError(l.renew(ctx))
 	require.NoError(l.checkWrite(d), "right after the renewal")
+}
+
+// A gc row write of the backfill that stalls ends after its attempt deadline
+// and is retried, so that a stalled tablet does not hold the backfill.
+func TestBackfill_AttemptDeadline(t *testing.T) {
+	require := require.New(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stalls := &stallCalls{method: "/MutateRow"}
+	client := newHooksTestBigtable(t, stalls.options()...)
+	key := "1111111111111111111111111111111111111111"
+	mut := bigtable.NewMutation()
+	mut.Set("meta", "type", bigtable.Now(), []byte("blob"))
+	require.NoError(client.Open(gc.ObjectsTable).Apply(ctx, key, mut))
+
+	stalls.n.Store(2)
+	stats, err := Backfill(ctx, client, &treeServer{}, &BackfillOpts{Shards: 1, WriteDeadline: 200 * time.Millisecond})
+	require.NoError(ctx.Err(), "the backfill's context ended first")
+	require.NoError(err)
+	require.True(stats.Done)
+	require.NotNil(readGCRow(t, client, entities.NewHash(key)))
+	require.GreaterOrEqual(stalls.calls.Load(), int32(3))
 }

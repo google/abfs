@@ -54,3 +54,12 @@ func TestSegment_Blocks(t *testing.T) {
 	require.Nil(g.edges(6))
 	require.Nil(g.edges(7 + uint32(len(sizes))))
 }
+
+func TestPrefixBounds(t *testing.T) {
+	bounds, err := splitRange("", "", 3)
+	require.NoError(t, err)
+	require.Equal(t, []string{"", "55555555", "aaaaaaaa", ""}, bounds)
+	require.Equal(t, []string{"", "5555", "aaaa", ""}, prefixBounds(bounds))
+	require.Equal(t, []string{"", "0000", "0001", ""}, prefixBounds([]string{"", "00000000", "00000001", "00010000", ""}))
+	require.Equal(t, []string{"", ""}, prefixBounds([]string{"", ""}))
+}

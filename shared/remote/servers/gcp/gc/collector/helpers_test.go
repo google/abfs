@@ -31,6 +31,45 @@ import (
 	"github.com/google/abfs/shared/remote/servers/gcp/gc"
 )
 
+// newTestBigtable starts an in-process Bigtable with the tables objects and abfsgc
+// and returns a client for it.
+func newTestBigtable(t *testing.T) *bigtable.Client {
+	t.Helper()
+	ctx := context.Background()
+	srv, err := bttest.NewServer("localhost:0")
+	require.NoError(t, err)
+	t.Cleanup(srv.Close)
+	conn, err := grpc.NewClient(srv.Addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	adm, err := bigtable.NewAdminClient(ctx, "test-proj", "test-bt", option.WithGRPCConn(conn))
+	require.NoError(t, err)
+	require.NoError(t, adm.CreateTable(ctx, "objects"))
+	for _, f := range []string{"meta", "data", gc.ObjectsFamily} {
+		require.NoError(t, adm.CreateColumnFamily(ctx, "objects", f))
+	}
+	require.NoError(t, adm.CreateTable(ctx, gc.TableName))
+	require.NoError(t, adm.CreateColumnFamily(ctx, gc.TableName, gc.EdgesFamily))
+	require.NoError(t, adm.CreateColumnFamily(ctx, gc.TableName, gc.TouchFamily))
+
+	client, err := bigtable.NewClient(ctx, "test-proj", "test-bt", option.WithGRPCConn(conn))
+	require.NoError(t, err)
+	return client
+}
+
+func readGCRow(t *testing.T, client *bigtable.Client, key Hash) *gc.Row {
+	t.Helper()
+	row, err := client.Open(gc.TableName).ReadRow(context.Background(), key.String(), bigtable.RowFilter(bigtable.LatestNFilter(1)))
+	require.NoError(t, err)
+	if len(row) == 0 {
+		return nil
+	}
+	r, err := gc.ParseRow(row)
+	require.NoError(t, err)
+	return r
+}
+
 // newHooksTestBigtable starts an in-process Bigtable with the tables objects,
 // maps and abfsgc and returns a client for it that dials with opts.
 func newHooksTestBigtable(t *testing.T, opts ...grpc.DialOption) *bigtable.Client {
