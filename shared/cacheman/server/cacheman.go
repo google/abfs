@@ -180,6 +180,7 @@ type CacheMan struct {
 	initDeeptreeGroup    singleflight.Group // see (*CacheMan).resolveDeeptree
 	healthCheckTrigger   chan struct{}
 	abfsClient           ABFSClient
+	abfsClientLock       sync.RWMutex
 	ariClient            ari.BlobClient
 	aresClient           ARESClient
 	cancelOverridesWatch func()
@@ -226,6 +227,8 @@ type CacheMan struct {
 	executeStat     *protocol.ExecutionStat
 
 	statStore StatStore
+
+	localWrites localWriteCheck
 
 	printer              Printer
 	cacheBlockSize       int64
@@ -425,6 +428,7 @@ func (c *CacheMan) setupDAGSync(ctx context.Context, config *instance.Config, fo
 		PeekOffline:      peekOffline,
 		Logger:           log.New(&printerLogWriter{c: c}, "", 0),
 	})
+	c.localWrites.useSync(sync, config.OfflineThreshold)
 
 	syncCtx, syncCancel := context.WithCancel(ctx)
 	c.cancelSync = syncCancel
@@ -778,6 +782,7 @@ func (c *CacheMan) applyLocalConfig(config *instance.Config, force bool) (applyE
 	}
 
 	c.config = config
+	c.applyLocalWriteCheck(config)
 	return nil
 }
 
@@ -869,7 +874,7 @@ func (c *CacheMan) setupRBE(config *instance.Config, force bool) error {
 
 	// Wrap the original abfsClient with RBEClient.
 	// TODO: Rename abfsClient to something more generic.
-	c.abfsClient = rbe.NewRBEClient(&rexec.Client{GrpcClient: rbeClient}, idStore)
+	c.setABFSClient(rbe.NewRBEClient(&rexec.Client{GrpcClient: rbeClient}, idStore))
 	c.ariClient = ari.NewClient(&rexec.Client{GrpcClient: rbeClient})
 	return nil
 }
@@ -1041,7 +1046,7 @@ func (c *CacheMan) setupABFSClient(config *instance.Config, force bool) error {
 			c.printer.Printf("Error closing abfs client: %v\n", err)
 		}
 	}
-	c.abfsClient = &localOnlyClient{}
+	c.setABFSClient(&localOnlyClient{})
 	if c.ariClient != nil {
 		if err := c.ariClient.Close(); err != nil {
 			c.printer.Printf("Error closing ari client: %v\n", err)
@@ -1050,14 +1055,14 @@ func (c *CacheMan) setupABFSClient(config *instance.Config, force bool) error {
 	}
 
 	if config.LocalOnly || config.RBEAsCAS {
-		c.abfsClient = &localOnlyClient{}
+		c.setABFSClient(&localOnlyClient{})
 		return nil
 	}
 
 	abfsServers := config.EffectiveRemoteServers()
 	if len(abfsServers) <= 0 {
 		c.printer.Println("No remote servers configured, running with local-only fallback")
-		c.abfsClient = &localOnlyClient{}
+		c.setABFSClient(&localOnlyClient{})
 		return nil
 	}
 
@@ -1070,7 +1075,7 @@ func (c *CacheMan) setupABFSClient(config *instance.Config, force bool) error {
 		return err
 	}
 
-	c.abfsClient = abfsClient
+	c.setABFSClient(abfsClient)
 
 	return nil
 }
@@ -1606,7 +1611,7 @@ func (c *CacheMan) addObjectToIndexWithSize(hash entities.Hash, entryType EntryT
 		return false, err
 	}
 
-	_, _, prevEnt, _, err := c.index.Put(ke.Key, ke.IndexEntry)
+	prevEnt, err := c.putIndexEntry(ke, remote)
 	if err != nil {
 		return false, err
 	}
@@ -2152,6 +2157,7 @@ func (c *CacheMan) checkCreds(ctx context.Context) error {
 func (c *CacheMan) Serve(ctx context.Context) error {
 	c.printer.Printf("Listening on %s...\n", c.socket.Addr())
 
+	c.startLocalWriteCheck(ctx)
 	go c.handleNewConfig(ctx)
 
 	go func() {
@@ -2359,6 +2365,7 @@ func (c *CacheMan) Stats() protocol.CacheManStats {
 	if cli, ok := c.abfsClient.(*client.ABFSClient); ok {
 		stat.ClientStat = cli.Stat()
 	}
+	stat.RemoteChecks = c.localWriteStats()
 
 	return stat
 }
@@ -2509,19 +2516,19 @@ func (c *CacheMan) NewObject(hash entities.Hash, objType protocol.RequestObjectT
 		notifyRemote, addErr = c.addLocalObjectToIndex(hash, EntryTypeBlob)
 		if sync := c.getSync(); sync != nil && c.config.EagerPush && !c.noRemotePush() && notifyRemote {
 			c.pushBlobsStat.Request.Add(1)
-			go sync.PutBlob(hash)
+			go sync.PutObjectOrDrop(hash, entities.ObjectTypeBlob, speculativePushDropAfter, c.logDroppedPush("object", hash))
 		}
 	case protocol.TypeTree:
 		notifyRemote, addErr = c.addLocalObjectToIndex(hash, EntryTypeTree)
 		if sync := c.getSync(); sync != nil && c.config.EagerPush && !c.noRemotePush() && notifyRemote {
 			c.pushTreesStat.Request.Add(1)
-			go sync.PutTree(hash)
+			go sync.PutObjectOrDrop(hash, gitobjects.ObjectTypeDir, speculativePushDropAfter, c.logDroppedPush("object", hash))
 		}
 	case protocol.TypeObject:
 		notifyRemote, addErr = c.addLocalObjectToIndex(hash, EntryTypeObject)
 		if sync := c.getSync(); sync != nil && c.config.EagerPush && !c.noRemotePush() && notifyRemote {
 			c.pushObjectsStat.Request.Add(1)
-			go sync.PutObject(hash)
+			go sync.PutObjectOrDrop(hash, "", speculativePushDropAfter, c.logDroppedPush("object", hash))
 		}
 	case protocol.TypeARI: // This only happens on maintenance runs. CASFS does not notify any ARI.
 		_, addErr = c.addLocalObjectToIndex(hash, EntryTypeARI)
@@ -2535,6 +2542,8 @@ func (c *CacheMan) NewObject(hash entities.Hash, objType protocol.RequestObjectT
 		// This is self-correcting because the next time it is read, it will be re-fetched.
 		if !entities.IsNotExist(addErr) {
 			c.printer.Printf("NewObject(%s): Unable to add to index err: %v\n", hash, addErr)
+		} else {
+			c.checkLostLocalWrite(hash, objType)
 		}
 	}
 }
@@ -2548,7 +2557,7 @@ func (c *CacheMan) Phony(priority dagsync.RequestPriority, objects []entities.Ha
 
 	for _, h := range objects {
 		ent := c.index.Get(h)
-		if ent == nil || !ent.Remote {
+		if ent == nil || !ent.Remote || c.isParked(h) {
 			misses = append(misses, h)
 		}
 	}
@@ -2559,7 +2568,7 @@ func (c *CacheMan) Phony(priority dagsync.RequestPriority, objects []entities.Ha
 	}
 
 	if sync := c.getSync(); sync != nil && !c.noRemotePush() { // calling this function with localOnly=true doesn't make much sense, but we check just in case
-		go sync.Phony(priority, misses, callback)
+		go sync.Phony(priority, misses, c.confirmAfterPhony(sync, misses, callback))
 	} else {
 		callback(nil)
 	}
@@ -2587,7 +2596,16 @@ func (c *CacheMan) NewMap(from, to entities.Hash, localOnly bool) {
 		c.printer.Printf("failed to put map for %v: %v\n", from.String(), err)
 	}
 	if sync := c.getSync(); sync != nil && !localOnly && !c.config.RemoteReadOnly {
-		go sync.AddMapResult(from, to)
+		go sync.AddMapResultOrDrop(from, to, speculativePushDropAfter, c.logDroppedPush("map result of", from))
+	}
+}
+
+// logDroppedPush returns the callback of a push that may be dropped.
+func (c *CacheMan) logDroppedPush(what string, key entities.Hash) dagsync.Callback {
+	return func(err error) {
+		if errors.Is(err, dagsync.ErrDropped) {
+			c.printer.Printf("Dropped the push of the %s %s: %v\n", what, key, err)
+		}
 	}
 }
 
@@ -2910,6 +2928,9 @@ func (c *CacheMan) reconcileDiskObject(hash entities.Hash, objType protocol.Requ
 	}
 
 	entry := c.index.Get(hash)
+	if c.reindexLocalWrite(hash, entry) {
+		return
+	}
 	resolveObjType := func() protocol.RequestObjectType {
 		if objType != protocol.TypeObject {
 			return objType
@@ -2953,7 +2974,7 @@ func (c *CacheMan) reconcileDiskObject(hash entities.Hash, objType protocol.Requ
 		}
 	} else if entry.Local && entry.Remote {
 		// 4. Object is fully synced but might be missing from LRU tracking.
-		if _, tracked := trackedInLRU[hash]; !tracked {
+		if _, tracked := trackedInLRU[hash]; !tracked && !c.checkUntrackedEntry(hash, entry) {
 			if err := c.index.Use(hash); err != nil {
 				c.printer.Printf("Failed to restore LRU tracking for %q: %v\n", hash.String(), err)
 			}
@@ -3054,6 +3075,10 @@ func (c *CacheMan) maintenanceWork() error {
 	defer func() {
 		c.printer.Println("Maintenance completed in", time.Since(t))
 	}()
+
+	// Before the LRU is read, so that the released entries count as tracked. Park keeps
+	// them in the LRU until they are used again.
+	c.releaseParked()
 
 	// Read the full LRU list to find what is tracked
 	lruList, err := c.index.ReadLRU()
