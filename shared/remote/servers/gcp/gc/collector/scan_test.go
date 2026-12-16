@@ -15,9 +15,13 @@
 package collector
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/google/abfs/shared/remote/servers/gcp/gc"
 )
 
 // Nodes with many, few and no edges round-trip through the blocks of a
@@ -62,4 +66,24 @@ func TestPrefixBounds(t *testing.T) {
 	require.Equal(t, []string{"", "5555", "aaaa", ""}, prefixBounds(bounds))
 	require.Equal(t, []string{"", "0000", "0001", ""}, prefixBounds([]string{"", "00000000", "00000001", "00010000", ""}))
 	require.Equal(t, []string{"", ""}, prefixBounds([]string{"", ""}))
+}
+
+// A map row whose result has no gc row still names its request: the scan
+// keeps its key, and the delete step removes it before the request.
+func TestMapScan_KeepsRawKeys(t *testing.T) {
+	require := require.New(t)
+	f := newStepFixture(t, 4)
+	h := testHashes(2)
+	req, noNode := h[0], h[1]
+	f.object(req, "blob", nil)
+	f.mapRow(req, noNode, f.now.Add(-1000*time.Hour))
+	res := f.mark(nil)
+	require.Equal(int64(1), res.plan.report.MapRows)
+
+	d := f.deleter(farLease(), nil)
+	_, err := d.deleteStep(context.Background(), farLease(), res)
+	require.NoError(err)
+	require.Equal(int64(1), d.rep.Step.MapRowsDeleted)
+	require.Equal(int64(1), d.rep.Step.Deleted)
+	require.False(f.rowExists(gc.MapsTableName, req.String()+"#"+noNode.String()))
 }

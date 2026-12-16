@@ -29,6 +29,7 @@ import (
 	"github.com/google/abfs/binding"
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/objects"
+	"github.com/google/abfs/shared/objects/gitobjects"
 	"github.com/google/abfs/shared/remote"
 	"github.com/google/abfs/shared/remote/servers/gcp/gc"
 )
@@ -259,4 +260,73 @@ func TestPutObject_UnlinkedGCEdgesMayBeAbsent(t *testing.T) {
 			require.Equal(tt.wantReads, s.headersReqCount.Load()-before)
 		})
 	}
+}
+
+// A build-info written between the scan and the delete step of a delete cycle
+// names the condemned details of its mount, a GC edge that is not a link. Its
+// validation rescues the details, so the cycle keeps them.
+func TestDeleteGC_BuildInfoDuringTheCycleKeepsItsChild(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	f := newDeleteFixture(t)
+	details, pinned := f.mountDetails([]string{"1111111111111111111111111111111111111111"})
+	f.delete(nil)
+	require.Equal([][]byte{marker(1)}, f.markerCells(details))
+	f.age()
+
+	require.NoError(f.s.enableGCHooks(ctx, &NewServerOpts{GCTouchInterval: time.Hour}))
+	t.Cleanup(f.s.stopGCHooks)
+	var parent entities.Hash
+	f.checks.hook = func() {
+		// The header cached before the marker has expired.
+		f.s.forget(details)
+		bi := &binding.BuildInfo{Version: binding.CurrentBuildInfoVersion, BuildStartData: binding.BuildStartData{BuildID: "b1", MountDetails: details.String()}}
+		require.NoError(bi.Encode())
+		parent = bi.GetHash()
+		require.NoError(putRaw(f.s, parent, bi.GetEncoded()))
+		f.ref(entities.ABFSMetaProject, "refs/abfs/build/user/u/b1", parent, time.Now())
+	}
+	res := f.deletes(nil)
+	require.Zero(res.Report.Delete.Step.Deleted)
+	require.Equal(int64(1), res.Report.Delete.Step.NotMatched)
+	require.Equal(int64(1), rescuesOf(f.s, pathValidation))
+	f.requirePresent(parent, details, pinned)
+}
+
+// A map lookup between the mark and the delete step rescues the request of a
+// deep tree with the deep tree. When the touch of the map row has not landed,
+// the step deletes the row, but the request it could not delete keeps the
+// tree and the file that the deep tree names.
+func TestDeleteGC_MapLookupKeepsTheTreeOfItsRequest(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	f := newDeleteFixture(t)
+	old := f.old
+	file := f.blob("file of a deep tree", old)
+	tree := f.tree(old, file)
+	req := f.object(&objects.DeepTreeRequest{Version: objects.CurrentDeepTreeRequestVersion, Tree: tree}, old)
+	dt := f.object(&gitobjects.DeepTreeObject{DeepTree: entities.DeepTree{Entries: []*entities.DeepEntry{{Name: "f0", Mode: entities.FileModeRegular, Hash: file}}}}, old)
+	f.mapRow(req, dt, old)
+	f.delete(nil)
+	f.age()
+
+	require.NoError(f.s.enableGCHooks(ctx, &NewServerOpts{GCTouchInterval: time.Hour}))
+	t.Cleanup(f.s.stopGCHooks)
+	f.s.gcHooks.toucher.Close()
+	f.s.gcHooks.toucher = &fakeToucher{}
+	f.checks.hook = func() {
+		// The headers cached before the markers have expired.
+		f.s.forget(req)
+		f.s.forget(dt)
+		results, err := f.s.MapResults(ctx, req)
+		require.NoError(err)
+		require.Equal([]entities.Hash{dt}, results)
+	}
+	res := f.deletes(nil)
+	step := res.Report.Delete.Step
+	require.Equal(int64(1), step.MapRowsDeleted)
+	require.Zero(step.Deleted)
+	require.Equal(int64(2), step.NotMatched)
+	require.Equal(int64(2), rescuesOf(f.s, pathMapResults))
+	f.requirePresent(req, dt, tree, file)
 }

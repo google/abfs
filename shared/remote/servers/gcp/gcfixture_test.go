@@ -24,12 +24,14 @@ import (
 	"time"
 
 	"cloud.google.com/go/bigtable"
+	"cloud.google.com/go/spanner"
 	"github.com/stretchr/testify/require"
 
 	"github.com/google/abfs/binding"
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/objects"
 	"github.com/google/abfs/shared/remote/servers/gcp/gc"
+	"github.com/google/abfs/shared/remote/servers/gcp/gc/collector"
 )
 
 // gcFixture stores objects with gc rows of a chosen first write time, and refs
@@ -72,8 +74,20 @@ func (f *gcFixture) gcRow(key entities.Hash, typ string, edges []entities.Hash, 
 	writeGCRow(f.t, f.s, key, typ, edges, bigtable.Time(at), gc.ExtractorVersion)
 }
 
+func (f *gcFixture) touch(key entities.Hash, at time.Time) {
+	f.t.Helper()
+	mut := bigtable.NewMutation()
+	mut.Set(gc.TouchFamily, "touch", bigtable.Time(at), nil)
+	require.NoError(f.t, f.s.casdb.BTClient().Open(gc.TableName).Apply(context.Background(), key.String(), mut))
+}
+
 func (f *gcFixture) blob(content string, at time.Time) entities.Hash {
 	return f.put(objects.HashBlobBytes([]byte(content)), fmt.Appendf(nil, "blob %d\x00%s", len(content), content), at)
+}
+
+func (f *gcFixture) tree(at time.Time, blobs ...entities.Hash) entities.Hash {
+	key, data := treeOf(blobs...)
+	return f.put(key, data, at)
 }
 
 func (f *gcFixture) commit(tree entities.Hash, msg string, at time.Time, parents ...entities.Hash) entities.Hash {
@@ -92,6 +106,46 @@ func (f *gcFixture) object(obj objects.Object, at time.Time) entities.Hash {
 	return f.put(obj.GetHash(), obj.GetEncoded(), at)
 }
 
+// ref writes a ref with the given update time; a zero target writes a
+// tombstone.
+func (f *gcFixture) ref(project, ref string, target entities.Hash, updated time.Time) {
+	f.t.Helper()
+	ctx := context.Background()
+	id, err := f.s.casdb.GetOrCreateProject(ctx, gcTestHost, project)
+	require.NoError(f.t, err)
+	t := spanner.NullString{StringVal: target.String(), Valid: !target.IsZero()}
+	_, err = f.s.casdb.SpannerClient().Apply(ctx, []*spanner.Mutation{
+		spanner.InsertOrUpdate("Refs", []string{"ProjectId", "Ref", "UpdateTime", "Target"}, []any{id, ref, updated, t}),
+	})
+	require.NoError(f.t, err)
+}
+
+func (f *gcFixture) mapRow(from, to entities.Hash, at time.Time) {
+	f.t.Helper()
+	mut := bigtable.NewMutation()
+	mut.Set("cf", "", bigtable.Time(at), []byte("1"))
+	require.NoError(f.t, f.s.casdb.BTClient().Open("maps").Apply(context.Background(), from.String()+"#"+to.String(), mut))
+}
+
+func (f *gcFixture) run(opts *collector.DryRunOpts) *collector.Result {
+	f.t.Helper()
+	if opts == nil {
+		o := collector.DefaultDryRunOpts()
+		o.Shards = 3
+		opts = &o
+	}
+	res, err := collector.DryRun(context.Background(), f.s.casdb.SpannerClient(), f.s.casdb.BTClient(), f.s, opts)
+	require.NoError(f.t, err)
+	return res
+}
+
+func (f *gcFixture) mount(ref string, revisions []string, updated time.Time) (details, pinned entities.Hash) {
+	f.t.Helper()
+	details, pinned = f.mountDetails(revisions)
+	f.ref(entities.ABFSMetaProject, ref, details, updated)
+	return details, pinned
+}
+
 // mountDetails stores the details of a mount that pinned the revisions.
 func (f *gcFixture) mountDetails(revisions []string) (details, pinned entities.Hash) {
 	f.t.Helper()
@@ -104,6 +158,26 @@ func (f *gcFixture) mountDetails(revisions []string) (details, pinned entities.H
 		PinnedManifestHash: pinned,
 	}, f.old)
 	return details, pinned
+}
+
+// workspace writes a workspace ref to a snapshot of root taken from the mount
+// with the given details, which need not exist.
+func (f *gcFixture) workspace(ref string, details, root entities.Hash) entities.Hash {
+	f.t.Helper()
+	f.s.validateLinks = false
+	defer func() { f.s.validateLinks = true }()
+	ws := f.object(&binding.WSSnapshot{Version: binding.CurrentWSSnapshotVersion, MountDetails: details, Snapshot: binding.Snapshot{Root: root}}, f.old)
+	f.ref(entities.ABFSMetaProject, ref, ws, f.old)
+	return ws
+}
+
+// snapshot stores a workspace snapshot of root taken from the mount with the
+// given details, and writes a snapshot ref to it last written at updated.
+func (f *gcFixture) snapshot(details, root entities.Hash, updated time.Time) entities.Hash {
+	f.t.Helper()
+	ws := f.object(&binding.WSSnapshot{Version: binding.CurrentWSSnapshotVersion, MountDetails: details, Snapshot: binding.Snapshot{Root: root}}, f.old)
+	f.ref(entities.ABFSMetaProject, "refs/abfs/snapshot/user/u/"+ws.String(), ws, updated)
+	return ws
 }
 
 // writeGCRow writes a gc row as a server of the given extractor version does.

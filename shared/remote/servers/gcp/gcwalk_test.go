@@ -19,6 +19,7 @@ import (
 	"crypto/sha1"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -41,6 +42,60 @@ func (f *gcFixture) namedTree(entries ...treeEntry) entities.Hash {
 	}
 	data := append(fmt.Appendf(nil, "tree %d\x00", len(body)), body...)
 	return f.put(entities.Hash(sha1.Sum(data)), data, f.old)
+}
+
+// A key the mark misses because a gc row lacks an edge is in the content of
+// a mount's checkout; the walk finds it by content, with the path of the
+// first project in manifest order that holds it, even once it is deleted, and
+// tells it from content the client wrote that no checkout holds. Its reads
+// leave the markers in place and touch nothing.
+func TestGCWalk_FindsKeysByContent(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	f := newGCFixture(t)
+	lib := f.blob("int lib;", f.old)
+	readme := f.blob("readme", f.old)
+	src := f.namedTree(treeEntry{"100644", "lib.c", lib})
+	// The gc rows of src and otherRoot miss their edges to lib.
+	f.gcRow(src, "tree", nil, f.old)
+	root := f.namedTree(treeEntry{"100644", "README", readme}, treeEntry{"40000", "src", src})
+	commit := f.commit(root, "pinned", f.old)
+	otherRoot := f.namedTree(treeEntry{"100644", "lib.c", lib})
+	f.gcRow(otherRoot, "tree", nil, f.old)
+	other := f.commit(otherRoot, "other", f.old)
+	details, pinned := f.mount("refs/abfs/mount/user/u/1", []string{commit.String(), other.String()}, f.now.Add(-time.Hour))
+	written := f.blob("hostname of the build", f.old)
+
+	res := f.run(nil)
+	requireReachable(t, res, true, commit, root, src, readme)
+	requireReachable(t, res, false, lib, written)
+	deleteObjectRow(t, f.s, lib)
+	f.s.forget(lib)
+	read := []entities.Hash{details, pinned, commit, root, src}
+	for _, h := range read {
+		condemnObject(t, f.s, h, 3)
+	}
+	require.NoError(f.s.enableGCHooks(context.Background(), &NewServerOpts{GCReadOnly: true, GCTouchInterval: time.Hour}))
+	t.Cleanup(f.s.stopGCHooks)
+
+	got, err := collector.Walk(ctx, f.s, &collector.WalkOpts{MountDetails: []entities.Hash{details}, Keys: []entities.Hash{lib, written, src, commit, pinned, lib}, Workers: 2})
+	require.NoError(err)
+	require.Equal([]collector.WalkKey{
+		{Key: lib, Reached: true, Type: collector.WalkBlob, MountDetails: details, Commit: commit, Path: "p0/src/lib.c"},
+		{Key: written},
+		{Key: src, Reached: true, Type: collector.WalkTree, MountDetails: details, Commit: commit, Path: "p0/src"},
+		{Key: commit, Reached: true, Type: collector.WalkCommit, MountDetails: details, Commit: commit, Path: "p0"},
+		{Key: pinned, Reached: true, Type: collector.WalkPinnedManifest, MountDetails: details},
+	}, got.Keys)
+	require.Equal(int64(0), got.Incomplete, got.IncompleteSamples)
+	require.NoError(got.Err())
+	require.Equal(int64(2), got.Revisions)
+	require.Equal(int64(3), got.Trees)
+	require.Equal(int64(3), got.Entries)
+	for _, h := range read {
+		require.True(isCondemned(t, f.s, h), h)
+		require.False(objectTouched(t, f.s, h), h)
+	}
 }
 
 // What the walk cannot read or follow makes it incomplete, so that a key it

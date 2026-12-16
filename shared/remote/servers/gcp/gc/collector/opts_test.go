@@ -15,11 +15,26 @@
 package collector
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestDryRunOpts_TimingCheck(t *testing.T) {
+	o := DefaultDryRunOpts()
+	o.Grace = 3 * time.Hour
+	require.ErrorContains(t, o.Validate(), "grace 3h0m0s is not longer than the longest push 3h0m0s")
+	// The check runs before anything is read or written.
+	_, err := DryRun(context.Background(), nil, nil, nil, &o)
+	require.ErrorContains(t, err, "is not longer than")
+
+	o.Grace = 3*time.Hour + time.Minute
+	require.NoError(t, o.Validate())
+	o.LongestPush = -time.Minute
+	require.ErrorContains(t, o.Validate(), "invalid longest push")
+}
 
 // A mount ref is rewritten every 15 minutes, so a shorter idle time would
 // remove the refs of live mounts.

@@ -135,3 +135,45 @@ func TestCheckConsistency_ReadsMarkers(t *testing.T) {
 	require.Equal(int64(4), scan.report.Marked)
 	require.Equal(int64(1), scan.report.MarkedLive)
 }
+
+// The delete step matches each candidate with the marker its own row held at
+// the scan, so one step deletes the keys of two lists, and a key whose
+// marker changed since keeps its row.
+func TestDeleteStep_PerKeyMarker(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	f := newStepFixture(t, 2)
+	h := testHashes(3)
+	f.objectWith(h[0], "blob", nil, gc.MarkerValue(stepListCycle), true)
+	f.objectWith(h[1], "blob", nil, gc.MarkerValue(stepListCycle-1), true)
+	f.objectWith(h[2], "blob", nil, gc.MarkerValue(stepListCycle-1), true)
+	bounds := f.bounds()
+	g, _, err := scanNodes(ctx, f.client.Open(gc.TableName), bounds, f.now.Add(-DefaultGrace))
+	require.NoError(err)
+	live := newBitmap(g.size())
+	scan, err := checkConsistency(ctx, f.client.Open(gc.ObjectsTable), bounds, g, live, f.now.Add(-time.Minute), true, nil)
+	require.NoError(err)
+	res := &Result{Report: &Report{Cycle: stepCycle, SnapshotTime: f.now}, graph: g, live: live, seen: scan.seen, unreachable: scan.unreachable, markers: scan.markers, bounds: bounds}
+	o := DefaultDryRunOpts()
+	holds := &listHolds{records: map[int64]*ListRecord{
+		stepListCycle:     {Cycle: stepListCycle, CompleteTime: f.now.Add(-100 * time.Hour)},
+		stepListCycle - 1: {Cycle: stepListCycle - 1, CompleteTime: f.now.Add(-120 * time.Hour)},
+	}}
+	eligible, lists := holds.eligible(res.markers, res.unreachable, f.now, 0, &o)
+	res.plan = planDeletes(res, eligible, lists, f.now.Add(-DefaultRetention).UnixMicro(), func(string) bool { return true })
+	require.Equal(int64(3), res.plan.report.Candidates)
+
+	// h[2] gets the marker of the other list after the scan.
+	mut := bigtable.NewMutation()
+	mut.Set(gc.ObjectsFamily, gc.CondemnedColumn, bigtable.Now(), gc.MarkerValue(stepListCycle))
+	require.NoError(f.client.Open(gc.ObjectsTable).Apply(ctx, h[2].String(), mut))
+
+	d := f.deleter(farLease(), nil)
+	_, err = d.deleteStep(ctx, farLease(), res)
+	require.NoError(err)
+	require.Equal(int64(2), d.rep.Step.Deleted)
+	require.Equal(int64(1), d.rep.Step.NotMatched)
+	require.False(f.rowExists(gc.ObjectsTable, h[0].String()))
+	require.False(f.rowExists(gc.ObjectsTable, h[1].String()))
+	require.True(f.rowExists(gc.ObjectsTable, h[2].String()))
+}
