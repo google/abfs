@@ -42,6 +42,7 @@ func (c *gcpGCCmd) Spec() cmd.CmdSpec {
 		Desc:  `Garbage collection of a GCP-backed ABFS server.`,
 		Subcommands: []cmd.ABFSCmd{
 			&gcpGCBackfillCmd{RootCmd: c.RootCmd},
+			&gcpGCRunCmd{RootCmd: c.RootCmd},
 			&gcpGCWalkCmd{RootCmd: c.RootCmd},
 		},
 	}
