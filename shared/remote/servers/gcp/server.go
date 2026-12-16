@@ -23,6 +23,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,6 +45,7 @@ import (
 
 	"github.com/google/abfs/shared/remote/servers/gcp/casdb"
 	"github.com/google/abfs/shared/remote/servers/gcp/depot"
+	"github.com/google/abfs/shared/remote/servers/gcp/gc"
 )
 
 type (
@@ -57,9 +59,13 @@ type (
 // the 20-byte hash. It reduces heap allocations and GC pointer scans.
 type CachedHeader struct {
 	Size int64
+	// Loaded is the cacheNow time the Bigtable read of the header started.
+	Loaded uint32
 	// Passing for up to 2^16 unique object types
 	Type  uint16
 	Valid bool
+	// Touched is the touch period of this server's last touch of the object.
+	Touched uint8
 }
 
 const (
@@ -155,9 +161,10 @@ func decodeObjectType(id uint16) string {
 
 func newCachedHeader(hdr *ObjectHeader) CachedHeader {
 	return CachedHeader{
-		Size:  hdr.Size,
-		Type:  encodeObjectType(hdr.Type),
-		Valid: true,
+		Size:   hdr.Size,
+		Loaded: cacheNow(),
+		Type:   encodeObjectType(hdr.Type),
+		Valid:  true,
 	}
 }
 
@@ -199,6 +206,7 @@ type GCPServer struct {
 	casdb                 *casdb.CASDB
 	addObject             func(ctx context.Context, hdr *ObjectHeader, content *ObjectContent) error
 	depot                 *depot.MasterDepot
+	gcEdges               *gc.EdgeWriter
 	storage               *storage.Client
 	storeLinks            bool
 	validateHash          bool
@@ -207,7 +215,7 @@ type GCPServer struct {
 	linksContentThreshold int64
 
 	headers        []*lru.Cache[entities.Hash, CachedHeader]
-	content        []*lru.Cache[entities.Hash, *ObjectContent]
+	content        []*lru.Cache[entities.Hash, contentEntry]
 	projectIDsLock sync.RWMutex
 	projectsByName map[[2]string]int64
 	projectsByID   map[int64][2]string
@@ -217,6 +225,8 @@ type GCPServer struct {
 	headersCacheMissCount atomic.Int64
 	headersErrCount       atomic.Int64
 	headersMissCount      atomic.Int64
+
+	gcHooks gcHooks
 }
 
 type NewServerOpts struct {
@@ -240,6 +250,19 @@ type NewServerOpts struct {
 	// content for objects larger than LinksContentThreshold bytes.
 	LinksContent          bool
 	LinksContentThreshold int64
+	// GC turns on the server side of the garbage collector.
+	GC bool
+	// CacheTTL bounds the age of cache entries; GC needs it unless GCReadOnly.
+	CacheTTL time.Duration
+	// GCTouchInterval is the touch period; GC needs it unless GCReadOnly.
+	GCTouchInterval time.Duration
+	// GCHeartbeatInterval is at most gc.MaxHeartbeatInterval; zero uses the default.
+	GCHeartbeatInterval time.Duration
+	// SmallPools uses the client libraries' default pools, for a short command.
+	SmallPools bool
+	// GCReadOnly, with GC, writes no rescues, touches or heartbeat, so that the
+	// reads of the collector's own commands do not count as a use.
+	GCReadOnly bool
 }
 
 func New(ctx context.Context, opts *NewServerOpts) (*GCPServer, error) {
@@ -257,7 +280,7 @@ func New(ctx context.Context, opts *NewServerOpts) (*GCPServer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid headers cache size: %w", err)
 	}
-	content, err := newShardedCache[*ObjectContent](maxCachedContents)
+	content, err := newShardedCache[contentEntry](maxCachedContents)
 	if err != nil {
 		return nil, fmt.Errorf("invalid contents cache size: %w", err)
 	}
@@ -266,10 +289,17 @@ func New(ctx context.Context, opts *NewServerOpts) (*GCPServer, error) {
 	}
 
 	btConnPool := opts.BtConnPool
-	if btConnPool <= 0 {
+	switch {
+	case opts.SmallPools:
+		btConnPool = 0
+	case btConnPool <= 0:
 		btConnPool = DefaultBtConnPool
 	}
-	cas, err := casdb.New(ctx, spannerDB, opts.ProjectID, opts.BtInstance, opts.BtAppProfile, btConnPool, opts.ClientMetrics)
+	dbOpts := casdb.Options{BtAppProfile: opts.BtAppProfile, BtConnPoolSize: btConnPool, ClientMetrics: opts.ClientMetrics, Small: opts.SmallPools}
+	if opts.GC && !opts.GCReadOnly {
+		dbOpts.UnaryInterceptor, dbOpts.StreamInterceptor = writeBoundUnary, writeBoundStream
+	}
+	cas, err := casdb.New(ctx, spannerDB, opts.ProjectID, opts.BtInstance, dbOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -294,8 +324,15 @@ func New(ctx context.Context, opts *NewServerOpts) (*GCPServer, error) {
 		_ = s.Close()
 		return nil, fmt.Errorf("resources missing, run 'abfs server gcp init' to create them: %w", err)
 	}
+	if err := s.startGCHooks(ctx, opts); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
 	// As file-based, so that trees and refs that link the empty file or
 	// directory pass link validation on a new database.
+	if opts.GC && opts.GCReadOnly {
+		return s, nil
+	}
 	if err := s.PutObject(ctx, entities.EmptyFileHash, remote.NewZStdContentReader(entities.EmptyFileContent)); err != nil {
 		_ = s.Close()
 		return nil, fmt.Errorf("failed to put empty file: %w", err)
@@ -365,7 +402,11 @@ func (s *GCPServer) handleGetStatus(w http.ResponseWriter, r *http.Request) {
 
 // Headers implements remote.RemoteProvider.
 func (s *GCPServer) Headers(ctx context.Context, keys []remote.Hash) ([]entities.ObjectHeader, error) {
-	headers, err := s.getHeaders(ctx, keys)
+	answer := s.gcHooks.startAnswer()
+	if err := s.gcHooks.checkHeartbeat(); err != nil {
+		return nil, err
+	}
+	headers, err := s.getHeaders(ctx, pathHeaders, keys, remote.NoTouch(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -376,6 +417,9 @@ func (s *GCPServer) Headers(ctx context.Context, keys []remote.Hash) ([]entities
 			result[i].Size = obj.Size
 			result[i].Type = entities.ObjectType(obj.TypeString())
 		}
+	}
+	if err := s.gcHooks.checkAnswer(ctx, pathHeaders, answer); err != nil {
+		return nil, err
 	}
 	return result, nil
 }
@@ -405,9 +449,12 @@ func (s *GCPServer) supportsLinksContent(ctx context.Context) bool {
 }
 
 func (s *GCPServer) getObjectData(ctx context.Context, key remote.Hash) (CachedHeader, *ObjectContent, error) {
+	if s.gcHooks.on {
+		return s.getObjectDataGC(ctx, key)
+	}
 	shard := key[0]
 	cachedHdr, hdrOk := s.headers[shard].Get(key)
-	content, contentOk := s.content[shard].Get(key)
+	content, contentOk := s.lookupContent(key)
 
 	switch {
 	case hdrOk && contentOk:
@@ -422,7 +469,7 @@ func (s *GCPServer) getObjectData(ctx context.Context, key remote.Hash) (CachedH
 		if err != nil {
 			return CachedHeader{}, nil, err
 		}
-		s.content[shard].PeekOrAdd(key, content)
+		s.storeContent(key, content, cacheNow())
 		return cachedHdr, content, nil
 	case !hdrOk && contentOk:
 		header, err := s.casdb.GetHeader(ctx, key)
@@ -447,13 +494,17 @@ func (s *GCPServer) getObjectData(ctx context.Context, key remote.Hash) (CachedH
 		cachedHdr = newCachedHeader(header)
 		content = objContent
 		s.headers[shard].PeekOrAdd(key, cachedHdr)
-		s.content[shard].PeekOrAdd(key, content)
+		s.storeContent(key, content, cacheNow())
 		return cachedHdr, content, nil
 	}
 }
 
 // GetObject implements remote.RemoteProvider.
 func (s *GCPServer) GetObject(ctx context.Context, key remote.Hash) (remote.ContentReadCloser, error) {
+	answer := s.gcHooks.startAnswer()
+	if err := s.gcHooks.checkHeartbeat(); err != nil {
+		return nil, err
+	}
 	header, content, err := s.getObjectData(ctx, key)
 	if err != nil {
 		return nil, err
@@ -468,6 +519,9 @@ func (s *GCPServer) GetObject(ctx context.Context, key remote.Hash) (remote.Cont
 			}
 			linksJSON, err := json.Marshal(linksContent)
 			if err == nil {
+				if err := s.gcHooks.checkAnswer(ctx, pathGetObject, answer); err != nil {
+					return nil, err
+				}
 				return remote.NewContentReader(io.NopCloser(bytes.NewReader(linksJSON)), remote.EncodingLinks), nil
 			}
 		}
@@ -477,6 +531,13 @@ func (s *GCPServer) GetObject(ctx context.Context, key remote.Hash) (remote.Cont
 	if err != nil {
 		return nil, err
 	}
+	if err := s.gcHooks.checkAnswer(ctx, pathGetObject, answer); err != nil {
+		_ = r.Close()
+		return nil, err
+	}
+	if s.gcHooks.on {
+		r = &missingChunkReader{ReadCloser: r, ctx: ctx, s: s, key: key, content: content.Content}
+	}
 
 	return remote.NewContentReader(r, content.Encoding), nil
 }
@@ -484,10 +545,17 @@ func (s *GCPServer) GetObject(ctx context.Context, key remote.Hash) (remote.Cont
 // PutObject implements remote.RemoteProvider.
 func (s *GCPServer) PutObject(ctx context.Context, key remote.Hash, reader remote.ContentReadCloser) (retErr error) {
 	defer entities.CloseErrCheck(reader, &retErr)
+	answer := s.gcHooks.startAnswer()
+	if err := s.gcHooks.checkHeartbeat(); err != nil {
+		return err
+	}
 
 	existingHdr, err := s.getHeader(ctx, key)
-	if err != nil || existingHdr.Valid {
+	if err != nil {
 		return err
+	}
+	if existingHdr.Valid {
+		return s.gcHooks.checkAnswer(ctx, pathPutObject, answer)
 	}
 
 	validateOpt := remote.ExtractLinksOpt(true)
@@ -524,8 +592,28 @@ func (s *GCPServer) PutObject(ctx context.Context, key remote.Hash, reader remot
 	}
 
 	links := validator.Links()
-	if err := s.validateObjectLinks(ctx, links); err != nil {
+	var edges, unlinked []entities.Hash
+	if s.gcEdges != nil {
+		if edges, err = gc.ObjectEdges(key, validator.Type(), validator.Object()); err != nil {
+			return err
+		}
+		if s.gcHooks.on && s.validateLinks {
+			unlinked = gc.Unlinked(edges, links)
+		}
+	}
+	guard := s.validationGuard()
+	if err := s.validateObjectLinks(ctx, links, unlinked); err != nil {
 		return err
+	}
+	// The edges go first, so that no object row exists without them. Their
+	// touch is made after written, so the cached touch period holds.
+	written := cacheNow()
+	if s.gcEdges != nil {
+		if err := guard.do(ctx, func(ctx context.Context) error {
+			return s.gcEdges.Write(ctx, key, validator.Type(), edges)
+		}); err != nil {
+			return err
+		}
 	}
 
 	header := &casdb.ObjectHeader{
@@ -538,11 +626,13 @@ func (s *GCPServer) PutObject(ctx context.Context, key remote.Hash, reader remot
 		Content:  content,
 	}
 
-	addAttempted = true
-	err = s.addObject(ctx, header, objContent)
+	err = guard.do(ctx, func(ctx context.Context) error {
+		addAttempted = true
+		return s.addObject(ctx, header, objContent)
+	})
 	if err == nil {
-		s.headers[key[0]].PeekOrAdd(key, newCachedHeader(header))
-		s.content[key[0]].PeekOrAdd(key, objContent)
+		s.storeHeader(header, written, true)
+		s.storeContent(key, objContent, written)
 	}
 
 	return err
@@ -563,16 +653,34 @@ func (s *GCPServer) removeFailedContent(key entities.Hash, content string) {
 
 // MapResults implements remote.RemoteProvider.
 func (s *GCPServer) MapResults(ctx context.Context, from remote.Hash) ([]remote.Hash, error) {
-	return s.casdb.MapResults(ctx, from)
+	answer := s.gcHooks.startAnswer()
+	if err := s.gcHooks.checkHeartbeat(); err != nil {
+		return nil, err
+	}
+	results, err := s.casdb.MapResults(ctx, from)
+	if err != nil || !s.gcHooks.on {
+		return results, err
+	}
+	if results, err = s.liveMapResults(ctx, from, results); err != nil {
+		return nil, err
+	}
+	if err := s.gcHooks.checkAnswer(ctx, pathMapResults, answer); err != nil {
+		return nil, err
+	}
+	return results, nil
 }
 
 // AddMapResult implements remote.RemoteProvider.
 func (s *GCPServer) AddMapResult(ctx context.Context, from remote.Hash, to remote.Hash) error {
+	if err := s.gcHooks.checkHeartbeat(); err != nil {
+		return err
+	}
 	if !s.validateLinks {
 		return s.casdb.AddMapResult(ctx, from, to)
 	}
 	// Unlike object links, a zero hash is not allowed here, as in file-based.
-	hdrs, err := s.getHeaders(ctx, []entities.Hash{from, to})
+	guard := s.validationGuard()
+	hdrs, err := s.getHeaders(ctx, pathValidation, []entities.Hash{from, to}, false)
 	if err != nil {
 		return err
 	}
@@ -589,7 +697,7 @@ func (s *GCPServer) AddMapResult(ctx context.Context, from remote.Hash, to remot
 
 		return &remote.ErrObjectLinkValidation{MissingLinks: missing}
 	}
-	return s.casdb.AddMapResult(ctx, from, to)
+	return guard.do(ctx, func(ctx context.Context) error { return s.casdb.AddMapResult(ctx, from, to) })
 }
 
 func (s *GCPServer) projectForRefs(ctx context.Context, server string, project string, createIfMissing bool) (int64, error) {
@@ -628,6 +736,9 @@ func (s *GCPServer) projectForRefs(ctx context.Context, server string, project s
 
 // GetRefs implements remote.RemoteProvider.
 func (s *GCPServer) GetRefs(ctx context.Context, server string, project string, refs []string) ([]remote.Hash, error) {
+	if err := s.gcHooks.checkHeartbeat(); err != nil {
+		return nil, err
+	}
 	id, err := s.projectForRefs(ctx, server, project, false)
 	if errors.Is(err, casdb.ErrNotFound) {
 		if err := s.checkServerExists(ctx, server); err != nil {
@@ -656,6 +767,9 @@ func (s *GCPServer) checkServerExists(ctx context.Context, server string) error 
 
 // SearchRefs implements remote.RemoteProvider.
 func (s *GCPServer) SearchRefs(ctx context.Context, server string, project string, refPrefix string, limit int) ([]remote.ProjectRefHash, error) {
+	if err := s.gcHooks.checkHeartbeat(); err != nil {
+		return nil, err
+	}
 	var projectID *int64
 	if project != "" {
 		id, err := s.projectForRefs(ctx, server, project, false)
@@ -723,6 +837,9 @@ func (s *GCPServer) SearchRefs(ctx context.Context, server string, project strin
 
 // PutRefs implements remote.RemoteProvider.
 func (s *GCPServer) PutRefs(ctx context.Context, server string, project string, refs []remote.RefHash) error {
+	if err := s.gcHooks.checkHeartbeat(); err != nil {
+		return err
+	}
 	id, err := s.projectForRefs(ctx, server, project, true)
 	if err != nil {
 		return err
@@ -731,10 +848,11 @@ func (s *GCPServer) PutRefs(ctx context.Context, server string, project string, 
 	for i, ref := range refs {
 		links[i] = ref.Hash
 	}
-	if err := s.validateObjectLinks(ctx, links); err != nil {
+	guard := s.validationGuard()
+	if err := s.validateObjectLinks(ctx, links, nil); err != nil {
 		return err
 	}
-	return s.casdb.AddRefs(ctx, id, refs)
+	return guard.do(ctx, func(ctx context.Context) error { return s.casdb.AddRefs(ctx, id, refs) })
 }
 
 // XchgRef implements remote.RemoteProvider.
@@ -750,6 +868,9 @@ func (s *GCPServer) XchgRef(ctx context.Context, server string, project string, 
 
 // XchgRefs implements remote.RemoteProvider.
 func (s *GCPServer) XchgRefs(ctx context.Context, server string, project string, refs []remote.RefXchg) error {
+	if err := s.gcHooks.checkHeartbeat(); err != nil {
+		return err
+	}
 	if len(refs) == 0 {
 		return nil
 	}
@@ -761,10 +882,11 @@ func (s *GCPServer) XchgRefs(ctx context.Context, server string, project string,
 	for i, ref := range refs {
 		links[i] = ref.Desired
 	}
-	if err := s.validateObjectLinks(ctx, links); err != nil {
+	guard := s.validationGuard()
+	if err := s.validateObjectLinks(ctx, links, nil); err != nil {
 		return err
 	}
-	return s.casdb.XchgRefs(ctx, id, refs)
+	return guard.do(ctx, func(ctx context.Context) error { return s.casdb.XchgRefs(ctx, id, refs) })
 }
 
 // Mark implements remote.RemoteProvider.
@@ -787,6 +909,7 @@ func (s *GCPServer) WhoAmI(ctx context.Context) (string, error) {
 
 // Close implements remote.RemoteCloser.
 func (s *GCPServer) Close() error {
+	s.stopGCHooks()
 	err := s.casdb.Close()
 	if s.storage != nil {
 		err = errors.Join(err, s.storage.Close())
@@ -819,31 +942,45 @@ func (s *GCPServer) setMasterDepot(ctx context.Context, bucketName string, clien
 }
 
 func (s *GCPServer) getHeader(ctx context.Context, hash entities.Hash) (CachedHeader, error) {
-	if cached, ok := s.headers[hash[0]].Get(hash); ok {
+	if cached, ok := s.lookupHeader(hash); ok {
+		s.touchHit(pathPutObject, hash, cached)
 		return cached, nil
 	}
+	start := cacheNow()
 	obj, err := s.casdb.GetHeader(ctx, hash)
+	rescued := false
+	if err == nil && obj != nil {
+		if err = s.gcHooks.checkReadAge(start); err == nil {
+			rescued, err = s.rescueCondemned(ctx, pathPutObject, obj)
+		}
+	}
 	if err == casdb.ErrNotFound {
+		s.forgetMissing(hash)
 		return CachedHeader{}, nil
 	}
 	if err != nil || obj == nil {
 		return CachedHeader{}, err
 	}
-	cached := newCachedHeader(obj)
-	s.headers[hash[0]].PeekOrAdd(hash, cached)
+	cached := s.storeHeader(obj, start, rescued)
+	s.touchHit(pathPutObject, hash, cached)
 	return cached, nil
 }
 
-func (s *GCPServer) getHeaders(ctx context.Context, hashes []entities.Hash) ([]CachedHeader, error) {
+// With noTouch, getHeaders records no use and rescues nothing: a condemned
+// object is answered as missing and not cached, so a later read rescues it.
+func (s *GCPServer) getHeaders(ctx context.Context, path rescuePath, hashes []entities.Hash, noTouch bool) ([]CachedHeader, error) {
 	result := make([]CachedHeader, len(hashes))
 	var misses []entities.Hash
 	missesIdx := make(map[entities.Hash][]int)
 	s.headersReqCount.Add(int64(len(hashes)))
 	missCount := 0
 	for i, h := range hashes {
-		if cached, ok := s.headers[h[0]].Get(h); ok {
+		if cached, ok := s.lookupHeader(h); ok {
 			result[i] = cached
 			s.headersRespCount.Add(1)
+			if !noTouch {
+				s.touchHit(path, h, cached)
+			}
 		} else if m, ok := missesIdx[h]; ok {
 			missesIdx[h] = append(m, i)
 			missCount++
@@ -860,7 +997,14 @@ func (s *GCPServer) getHeaders(ctx context.Context, hashes []entities.Hash) ([]C
 
 	s.headersCacheMissCount.Add(int64(missCount))
 
+	start := cacheNow()
 	objs, err := s.casdb.GetHeaders(ctx, misses)
+	var rescued map[entities.Hash]bool
+	if err == nil && s.gcHooks.on {
+		if err = s.gcHooks.checkReadAge(start); err == nil && !noTouch {
+			objs, rescued, err = s.rescueHeaders(ctx, path, objs)
+		}
+	}
 	if err != nil {
 		s.headersErrCount.Add(int64(missCount))
 		return nil, err
@@ -868,12 +1012,22 @@ func (s *GCPServer) getHeaders(ctx context.Context, hashes []entities.Hash) ([]C
 
 	foundCount := 0
 	for _, o := range objs {
-		cached := newCachedHeader(o)
-		s.headers[o.Id[0]].PeekOrAdd(o.Id, cached)
+		if noTouch && o.Condemned != nil {
+			continue
+		}
+		cached := s.storeHeader(o, start, rescued[o.Id])
+		if !noTouch {
+			s.touchHit(path, o.Id, cached)
+		}
 		for _, i := range missesIdx[o.Id] {
 			foundCount++
 			result[i] = cached
 		}
+		delete(missesIdx, o.Id)
+	}
+	// The keys left do not exist; drop their expired entries.
+	for h := range missesIdx {
+		s.forgetMissing(h)
 	}
 
 	s.headersRespCount.Add(int64(foundCount))
@@ -882,7 +1036,10 @@ func (s *GCPServer) getHeaders(ctx context.Context, hashes []entities.Hash) ([]C
 	return result, nil
 }
 
-func (s *GCPServer) validateObjectLinks(ctx context.Context, links []entities.Hash) error {
+// validateObjectLinks reads the unlinked GC edges with the links, so that it
+// rescues them as links, but accepts them absent: a client may never upload
+// them.
+func (s *GCPServer) validateObjectLinks(ctx context.Context, links, unlinked []entities.Hash) error {
 	if !s.validateLinks {
 		return nil
 	}
@@ -894,12 +1051,16 @@ func (s *GCPServer) validateObjectLinks(ctx context.Context, links []entities.Ha
 	}
 	links = nonZeroLinks
 
-	objs, err := s.getHeaders(ctx, links)
+	hashes := links
+	if len(unlinked) > 0 {
+		hashes = slices.Concat(links, unlinked)
+	}
+	objs, err := s.getHeaders(ctx, pathValidation, hashes, false)
 	if err != nil {
 		return err
 	}
 	var missing []entities.Hash
-	for i, o := range objs {
+	for i, o := range objs[:len(links)] {
 		if !o.Valid && !links[i].IsZero() {
 			missing = append(missing, links[i])
 		}

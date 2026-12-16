@@ -147,10 +147,17 @@ func newEmptyEmulatorBigtable(t *testing.T, opt ...grpc.ServerOption) {
 // whose content is in memory.
 func newEmulatorCASDBServer(t *testing.T) *GCPServer {
 	t.Helper()
-	dbID := newEmulatorDatabase(t)
-	newEmulatorBigtable(t)
+	return newEmulatorCASDBServerWith(t)
+}
 
-	db, err := casdb.New(context.Background(), fmt.Sprintf("projects/%s/instances/%s/databases/%s", emulatorProject, emulatorInstance, dbID), emulatorProject, emulatorBigtable, "", 1, false)
+// newEmulatorCASDBServerWith is newEmulatorCASDBServer with the given gRPC
+// server options for the in-process Bigtable.
+func newEmulatorCASDBServerWith(t *testing.T, opt ...grpc.ServerOption) *GCPServer {
+	t.Helper()
+	dbID := newEmulatorDatabase(t)
+	newEmulatorBigtableWith(t, serverTables(true), opt...)
+
+	db, err := casdb.New(context.Background(), fmt.Sprintf("projects/%s/instances/%s/databases/%s", emulatorProject, emulatorInstance, dbID), emulatorProject, emulatorBigtable, casdb.Options{BtConnPoolSize: 1})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 
@@ -200,6 +207,9 @@ func newEmulatorServer(t *testing.T, opts *NewServerOpts) *GCPServer {
 	}
 	if o.MaxCachedContents == 0 {
 		o.MaxCachedContents = 1024
+	}
+	if o.GC && o.GCHeartbeatInterval == 0 {
+		o.GCHeartbeatInterval = DefaultGCHeartbeatInterval
 	}
 	s, err := New(context.Background(), &o)
 	require.NoError(t, err)

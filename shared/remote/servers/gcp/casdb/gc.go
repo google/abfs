@@ -19,7 +19,21 @@ import (
 	_ "embed"
 	"fmt"
 
+	"cloud.google.com/go/bigtable"
 	"cloud.google.com/go/spanner"
+
+	"github.com/google/abfs/shared/entities"
+)
+
+// The garbage collector condemns an object by setting the cell abfsgc:condemned of
+// its objects row; package gc owns these names. With EnableGC, header reads
+// include the family, so that the server can rescue a condemned object that is
+// still used.
+const (
+	headerFamily    = "meta"
+	condemnedFamily = "abfsgc"
+	condemnedColumn = condemnedFamily + ":condemned"
+	gcHeaderFamily  = headerFamily + "|" + condemnedFamily
 )
 
 //go:embed gcschema.sql
@@ -39,6 +53,19 @@ func schemaStatements(gc bool) []string {
 	return stmts
 }
 
+// EnableGC makes header and object reads return the condemn marker of the
+// garbage collector. Without it the reads are those of a server without GC.
+func (c *CASDB) EnableGC() {
+	c.gc = true
+}
+
+func (c *CASDB) headerFamilies() string {
+	if c.gc {
+		return gcHeaderFamily
+	}
+	return headerFamily
+}
+
 // CheckGCSchema checks that the garbage collector tables a server uses are
 // readable with their columns. AbfsGcLists is the collector's alone.
 func (c *CASDB) CheckGCSchema(ctx context.Context) error {
@@ -52,4 +79,27 @@ func (c *CASDB) CheckGCSchema(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// condemnedValue returns the newest abfsgc:condemned value of row, or nil when the
+// row has none or GC is off.
+func (c *CASDB) condemnedValue(row bigtable.Row) []byte {
+	if !c.gc {
+		return nil
+	}
+	for _, item := range row[condemnedFamily] {
+		if item.Column == condemnedColumn {
+			if item.Value == nil {
+				return []byte{}
+			}
+			return item.Value
+		}
+	}
+	return nil
+}
+
+// MapRowKey returns the key of the row of the table maps that records to as a
+// result of from.
+func MapRowKey(from, to entities.Hash) string {
+	return fmt.Sprintf("%s#%s", from, to)
 }

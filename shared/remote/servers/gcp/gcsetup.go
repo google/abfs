@@ -15,7 +15,12 @@
 package gcp
 
 import (
+	"context"
+	"fmt"
 	"slices"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/google/abfs/shared/remote/servers/gcp/gc"
 )
@@ -44,4 +49,31 @@ func serverTables(withGC bool) []tableFamilies {
 		tables[i].families = append(slices.Clone(tables[i].families), extra.families...)
 	}
 	return tables
+}
+
+// Read-only, checkGCResources writes nothing, so it cannot check the family.
+func (s *GCPServer) checkGCResources(ctx context.Context, readOnly bool) error {
+	if err := s.casdb.CheckGCSchema(ctx); err != nil {
+		return err
+	}
+	return gc.CheckTables(ctx, s.casdb.BTClient(), readOnly)
+}
+
+// checkSingleRowTransactions checks that the app profile allows the conditional
+// writes that rescue condemned objects. The client does not retry conditional
+// writes, so the probe retries transient errors itself.
+func (s *GCPServer) checkSingleRowTransactions(ctx context.Context, opts *NewServerOpts) error {
+	err := gc.Retry(ctx, func() error { return gc.ProbeConditionalWrite(ctx, s.casdb.BTClient()) })
+	if err == nil {
+		return nil
+	}
+	switch status.Code(err) {
+	case codes.FailedPrecondition, codes.InvalidArgument:
+		profile := opts.BtAppProfile
+		if profile == "" {
+			profile = "default"
+		}
+		return fmt.Errorf("the Bigtable app profile %s refused a conditional write: with --gc the server needs single-cluster routing with single-row transactions allowed; allow them with 'gcloud bigtable app-profiles update %s --instance=%s --route-to=<cluster> --transactional-writes', or start the server without --gc: %w", profile, profile, opts.BtInstance, err)
+	}
+	return fmt.Errorf("failed to check that a conditional write to Bigtable table objects works: %w", err)
 }
