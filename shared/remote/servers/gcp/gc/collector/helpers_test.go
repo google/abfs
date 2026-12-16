@@ -17,6 +17,7 @@ package collector
 import (
 	"context"
 	"crypto/sha1"
+	"encoding/binary"
 	"fmt"
 	"testing"
 
@@ -79,4 +80,8 @@ func condemnedOf(t *testing.T, client *bigtable.Client, key Hash) []byte {
 		}
 	}
 	return nil
+}
+
+func versionBytes(v int64) []byte {
+	return binary.BigEndian.AppendUint64(nil, uint64(v))
 }

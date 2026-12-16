@@ -281,3 +281,10 @@ func TestLease_ListRecords(t *testing.T) {
 	require.Len(records, 1)
 	require.NotNil(records[2])
 }
+
+// farLease is a lease that does not expire during a test.
+func farLease() *Lease {
+	l := &Lease{Epoch: 3}
+	l.expiry.Store(time.Now().Add(time.Hour).UnixNano())
+	return l
+}
