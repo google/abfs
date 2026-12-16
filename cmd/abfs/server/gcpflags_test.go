@@ -157,3 +157,87 @@ func TestGCPGCRunFlags_Modes(t *testing.T) {
 		require.NotContains(t, fl.FlagUsages(), "--"+name, name)
 	}
 }
+
+// The server and every GC command take --gcp-client-metrics, off by default.
+func TestGCPGCFlags_ClientMetrics(t *testing.T) {
+	run := &gcpGCRunCmd{RootCmd: root.NewRootCommand()}
+	backfill := &gcpGCBackfillCmd{RootCmd: root.NewRootCommand()}
+	undo := &gcpGCUndoCmd{RootCmd: root.NewRootCommand()}
+	walk := &gcpGCWalkCmd{RootCmd: root.NewRootCommand()}
+	server := NewStandaloneGCPServerCmd(root.NewRootCommand())
+	for _, tt := range []struct {
+		register func(*pflag.FlagSet)
+		got      *bool
+	}{
+		{run.RegisterFlags, &run.server.opts.ClientMetrics},
+		{backfill.RegisterFlags, &backfill.server.opts.ClientMetrics},
+		{undo.RegisterFlags, &undo.server.opts.ClientMetrics},
+		{walk.RegisterFlags, &walk.server.opts.ClientMetrics},
+		{server.RegisterFlags, &server.gcpCmd.clientMetrics},
+	} {
+		fl := pflag.NewFlagSet("gc", pflag.ContinueOnError)
+		tt.register(fl)
+		require.NoError(t, fl.Parse(nil))
+		require.False(t, *tt.got)
+		require.NoError(t, fl.Parse([]string{"--gcp-client-metrics"}))
+		require.True(t, *tt.got)
+	}
+}
+
+// gc undo needs the first cycle and takes a range of cycles in order. Its
+// workers, lease and write deadline are fixed.
+func TestGCPGCUndoFlags(t *testing.T) {
+	tests := []struct {
+		args    []string
+		wantErr string
+	}{
+		{nil, "pass --cycle"},
+		{[]string{"--cycle=2"}, ""},
+		{[]string{"--cycle=2", "--through=4"}, ""},
+		{[]string{"--cycle=3", "--through=2"}, "the last cycle to undo, 2, is before the first, 3"},
+		{[]string{"--cycle=-1"}, "invalid cycle -1"},
+	}
+	for _, tt := range tests {
+		c := &gcpGCUndoCmd{RootCmd: root.NewRootCommand()}
+		fl := pflag.NewFlagSet("undo", pflag.ContinueOnError)
+		c.RegisterFlags(fl)
+		require.NoError(t, fl.Parse(tt.args))
+		err := c.checkOpts()
+		if tt.wantErr != "" {
+			require.ErrorContains(t, err, tt.wantErr, tt.args)
+			continue
+		}
+		require.NoError(t, err, tt.args)
+		require.Equal(t, collector.DefaultUndoWorkers, c.opts.Workers)
+		require.Equal(t, collector.DefaultLeaseDuration, c.opts.LeaseDuration)
+		require.Equal(t, collector.DefaultWriteDeadline, c.opts.WriteDeadline)
+	}
+}
+
+// Every GC command opens a read-only server whose caches hold one entry and
+// whose clients open small pools.
+func TestGCServer_Opts(t *testing.T) {
+	run := &gcpGCRunCmd{RootCmd: root.NewRootCommand()}
+	backfill := &gcpGCBackfillCmd{RootCmd: root.NewRootCommand()}
+	undo := &gcpGCUndoCmd{RootCmd: root.NewRootCommand()}
+	walk := &gcpGCWalkCmd{RootCmd: root.NewRootCommand()}
+	for _, tt := range []struct {
+		register func(*pflag.FlagSet)
+		server   *gcServer
+	}{
+		{run.RegisterFlags, &run.server},
+		{backfill.RegisterFlags, &backfill.server},
+		{undo.RegisterFlags, &undo.server},
+		{walk.RegisterFlags, &walk.server},
+	} {
+		fl := pflag.NewFlagSet("gc", pflag.ContinueOnError)
+		tt.register(fl)
+		require.NoError(t, fl.Parse([]string{"--project=p", "--instance=i", "--bucket=b"}))
+		require.NoError(t, tt.server.check())
+		tt.server.setOpts()
+		o := tt.server.opts
+		require.True(t, o.GC && o.GCReadOnly && o.SmallPools)
+		require.Equal(t, 1, o.MaxCachedHeaders)
+		require.Equal(t, 1, o.MaxCachedContents)
+	}
+}

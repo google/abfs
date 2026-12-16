@@ -43,6 +43,7 @@ func (c *gcpGCCmd) Spec() cmd.CmdSpec {
 		Subcommands: []cmd.ABFSCmd{
 			&gcpGCBackfillCmd{RootCmd: c.RootCmd},
 			&gcpGCRunCmd{RootCmd: c.RootCmd},
+			&gcpGCUndoCmd{RootCmd: c.RootCmd},
 			&gcpGCWalkCmd{RootCmd: c.RootCmd},
 		},
 	}

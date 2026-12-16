@@ -668,6 +668,81 @@ func TestDeleteGC_CycleOrder(t *testing.T) {
 	require.Equal(probes, f.checks.probes)
 }
 
+// A delete cycle whose time budget runs out stops its delete step without an
+// error and still condemns: it writes and completes its list, marks what
+// became unreachable since the last list, and reports the stop as its
+// outcome. The batch it was in when the budget ran out is sent in full, and
+// the keys of the batches it did not start keep their markers. An undo of the
+// cycle restores every key its record names. The next cycle, without a
+// deadline, deletes the rest.
+func TestDeleteGC_OutOfTime(t *testing.T) {
+	require := require.New(t)
+	f := newDeleteFixture(t)
+	// The depots of the server, which the undo reads the chunks from.
+	require.NoError(f.s.setMasterDepot(context.Background(), f.bucket, false))
+	t.Cleanup(func() { _ = f.s.storage.Close() })
+	var dead []entities.Hash
+	for i := range 6 {
+		dead = append(dead, f.blob(fmt.Sprintf("deleted %d", i), f.old))
+	}
+	f.delete(nil)
+	f.age()
+	newer := f.blob("unreachable since the list", f.old)
+
+	// One key range and one delete in flight: the clock of the budget passes
+	// its end during the first delete, and the step sends the rest of that
+	// batch of two and no other.
+	o := f.deleteOpts()
+	o.Shards, o.DeleteWorkers = 1, 1
+	o.Deadline = time.Now().Add(collector.DeadlineReserve + time.Hour)
+	var ahead atomic.Int64
+	o.Now = func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) }
+	var deletes atomic.Int32
+	bt := newInterceptedClient(t, condMutations(func(table, key string) error {
+		if table == "objects" && deletes.Add(1) == 1 {
+			ahead.Store(int64(2 * time.Hour))
+		}
+		return nil
+	}, nil))
+	res, err := f.deleteWith(bt, o)
+	require.NoError(err)
+	r := res.Report
+	require.Equal(collector.OutcomeDeleteOutOfTime, r.Outcome())
+	require.True(r.Delete.Budget.OutOfTime)
+	require.Empty(r.Delete.Step.Error)
+	require.Equal(int32(2), deletes.Load())
+	require.Equal(int64(2), r.Delete.Step.Deleted)
+	require.Equal(int64(len(dead)-2), r.Delete.Step.NotSent)
+	require.NotEmpty(r.Condemn.List)
+	require.True(f.listRecord(r.Cycle).Complete())
+	require.Equal(int64(1), r.Condemn.Condemned)
+	require.Equal(int64(len(dead)-2), r.Condemn.Kept)
+	require.Equal([][]byte{marker(byte(r.Cycle))}, f.markerCells(newer))
+	var deleted, left []entities.Hash
+	for _, k := range dead {
+		if len(f.row("objects", k)) == 0 {
+			deleted = append(deleted, k)
+			continue
+		}
+		left = append(left, k)
+		require.Equal([][]byte{marker(byte(r.Cycle - 1))}, f.markerCells(k))
+	}
+	require.Len(deleted, 2)
+
+	rep, _ := f.undo(r.Cycle, r.Cycle)
+	require.Equal(int64(2), rep.Restored)
+	require.Zero(rep.Present)
+	require.Zero(rep.NotRestored())
+	f.requirePresent(dead...)
+
+	res = f.deletes(nil)
+	require.Equal(collector.OutcomeOK, res.Report.Outcome())
+	require.Nil(res.Report.Delete.Budget)
+	require.Equal(int64(len(left)), res.Report.Delete.Step.Deleted)
+	f.requireGone(left...)
+	f.requirePresent(deleted...)
+}
+
 // mutateLog records whether each bulk write of the objects table clears
 // markers or sets them.
 type mutateLog struct {
