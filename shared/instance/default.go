@@ -22,6 +22,10 @@ import (
 
 const DefaultFetchTimeout = 2 * time.Minute
 
+// GCKeepAliveRefInterval is the interval at which a mount with gc-keepalive
+// rewrites its mount ref.
+const GCKeepAliveRefInterval = 15 * time.Minute
+
 var defaultConfig = &Config{
 	Class:               "default",
 	ManifestScheme:      "https",
@@ -30,6 +34,7 @@ var defaultConfig = &Config{
 	FetchTimeout:        DefaultFetchTimeout,
 	ManifestProjectName: "platform/manifest",
 	EnableIndex:         true,
+	IdleLocalGC:         true,
 	EvictThreshold:      uint64(1024 * 1024 * 1024 * 1024), // 1 TB
 	FsyncObjects:        true,
 	GitPrefetching:      true,
@@ -52,6 +57,9 @@ var defaultConfig = &Config{
 
 	GitPrefetchIndices:  true,
 	GitPrefetchSymlinks: true,
+
+	GCKeepAliveRefInterval:   GCKeepAliveRefInterval,
+	GCKeepAliveTouchInterval: 18 * time.Hour,
 
 	SetupOrderOnlyAsRegular: true,
 	SetupRemoteCC:           true,

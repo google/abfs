@@ -72,6 +72,7 @@ func (c *CacheMan) httpHandler() http.Handler {
 	r.HandleFunc("/remote-config", c.handleRemoteConfig).Methods("GET")
 	r.HandleFunc("/keep-alive", c.handleKeepAlive).Methods("POST")
 	r.HandleFunc("/is-object-remote", c.handleIsObjectRemote).Methods("POST")
+	r.HandleFunc("/remote-headers", c.handleRemoteHeaders).Methods("POST")
 	r.HandleFunc("/local-gc", c.handleLocalGC).Methods("POST")
 	r.HandleFunc("/prefetch", c.handlePrefetch).Methods("POST")
 	r.HandleFunc("/push-build-metrics", c.handlePushBuildMetrics).Methods("POST")
@@ -205,11 +206,13 @@ func (c *CacheMan) handleRemoteOk(w http.ResponseWriter, r *http.Request) {
 
 func (c *CacheMan) handleInterfaceVersion(w http.ResponseWriter, r *http.Request) {
 	c.WriteJSON(w, r, struct {
-		Implemented string `json:"implemented"`
-		Required    string `json:"required"`
+		Implemented string   `json:"implemented"`
+		Required    string   `json:"required"`
+		Features    []string `json:"features,omitempty"`
 	}{
 		Implemented: version.CachemanABFSImplementedVersion,
 		Required:    version.CachemanABFSRequiredVersion,
+		Features:    c.features(),
 	})
 }
 
@@ -666,7 +669,7 @@ func (c *CacheMan) handleIsObjectRemote(w http.ResponseWriter, r *http.Request) 
 		c.WriteJSON(w, r, true)
 		return
 	}
-	c.WriteJSON(w, r, entry.Remote)
+	c.WriteJSON(w, r, entry.Remote && !c.isParked(key))
 }
 
 func (c *CacheMan) handleLocalGC(w http.ResponseWriter, r *http.Request) {
