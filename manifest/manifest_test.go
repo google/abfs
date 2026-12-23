@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2024 Google LLC
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -105,12 +105,29 @@ func TestFlattenIncludes(t *testing.T) {
 
 	m, err := Parse([]byte(top))
 	require.NoError(t, err)
-	m.FlattenIncludes(context.Background(), manifestBytes)
+	err = m.FlattenIncludes(context.Background(), manifestBytes)
+	require.NoError(t, err)
 	require.NoError(t, m.Validate())
 
 	got, err := xml.MarshalIndent(m, "", " ")
 	require.NoError(t, err)
 	require.Equal(t, want, string(got))
+}
+
+func TestDefaultSyncSmartSync(t *testing.T) {
+	in := `<manifest>
+ <remote name="aosp" fetch=".."></remote>
+ <default remote="aosp" revision="main" sync-smartsync="true"></default>
+</manifest>`
+
+	m, err := Parse([]byte(in))
+	require.NoError(t, err)
+	require.NotNil(t, m.Default)
+	require.Equal(t, "true", m.Default.SyncSmartSync)
+
+	got, err := xml.MarshalIndent(m, "", " ")
+	require.NoError(t, err)
+	require.Equal(t, in, string(got))
 }
 
 func TestFilter(t *testing.T) {

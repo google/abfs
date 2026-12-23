@@ -102,15 +102,16 @@ type Remote struct {
 
 // Default holds default Project settings.
 type Default struct {
-	XMLName    xml.Name `xml:"default"`
-	Remote     string   `xml:"remote,attr,omitempty" json:"remote,omitempty"`
-	Revision   string   `xml:"revision,attr,omitempty" json:"revision,omitempty"`
-	DestBranch string   `xml:"dest-branch,attr,omitempty" json:"destBranch,omitempty"`
-	Upstream   string   `xml:"upstream,attr,omitempty" json:"upstream,omitempty"`
-	SyncJ      string   `xml:"sync-j,attr,omitempty" json:"syncJ,omitempty"`
-	SyncC      string   `xml:"sync-c,attr,omitempty" json:"syncC,omitempty"`
-	SyncS      string   `xml:"sync-s,attr,omitempty" json:"syncS,omitempty"`
-	SyncTags   string   `xml:"sync-tags,attr,omitempty" json:"syncTags,omitempty"`
+	XMLName       xml.Name `xml:"default"`
+	Remote        string   `xml:"remote,attr,omitempty" json:"remote,omitempty"`
+	Revision      string   `xml:"revision,attr,omitempty" json:"revision,omitempty"`
+	DestBranch    string   `xml:"dest-branch,attr,omitempty" json:"destBranch,omitempty"`
+	Upstream      string   `xml:"upstream,attr,omitempty" json:"upstream,omitempty"`
+	SyncJ         string   `xml:"sync-j,attr,omitempty" json:"syncJ,omitempty"`
+	SyncC         string   `xml:"sync-c,attr,omitempty" json:"syncC,omitempty"`
+	SyncS         string   `xml:"sync-s,attr,omitempty" json:"syncS,omitempty"`
+	SyncTags      string   `xml:"sync-tags,attr,omitempty" json:"syncTags,omitempty"`
+	SyncSmartSync string   `xml:"sync-smartsync,attr,omitempty" json:"syncSmartSync,omitempty"`
 }
 
 type ManifestServer struct {
