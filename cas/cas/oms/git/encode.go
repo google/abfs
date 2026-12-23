@@ -20,10 +20,10 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/go-git/go-git/v5/utils/ioutil"
 	"github.com/google/abfs/cas/cas"
 	"github.com/google/abfs/cas/hash"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/utils/ioutil"
 )
 
 // hash a directory list

@@ -14,7 +14,7 @@
 
 GOAPPS := cmd/cas cmd/fs/casfs
 
-.PHONY: $(GOAPPS) test
+.PHONY: $(GOAPPS) test fs_api_test fs_fuse_api_test setcap
 
 all: $(GOAPPS)
 
@@ -25,15 +25,20 @@ cmd/fs/casfs:
 	go -C cmd/fs build -o casfs
 
 
+setcap: cmd/fs/casfs
+	sudo setcap cap_sys_admin+ep cmd/fs/casfs
+
 # TODO: add coverage across both cas library and fs/api
 
 test:
-	go test ./cas/... --count=1
-	go test ./fs/gitindex/... --count=1
-	go test -c ./fs/tests
+	go test -v --count=1 ./...
+	go test -c -o /dev/null -tags=integration ./fs/tests
 
-fs_api_test: test
+
+fs_api_test: setcap
+	go test -c -tags=integration -o tests.test ./fs/tests
 	./tests/api_test.sh
 
-fs_fuse_api_test: test
+fs_fuse_api_test:
+	go test -c -tags=integration -o tests.test ./fs/tests
 	use_fuse_mount=1 ./tests/api_test.sh

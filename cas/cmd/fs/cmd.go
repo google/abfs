@@ -25,6 +25,7 @@ import (
 	"github.com/google/abfs/cas/cmd/fs/debug"
 	"github.com/google/abfs/cas/cmd/fs/deeptree"
 	"github.com/google/abfs/cas/cmd/fs/dirlist"
+	"github.com/google/abfs/cas/cmd/fs/dirscan"
 	"github.com/google/abfs/cas/cmd/fs/dirty"
 	"github.com/google/abfs/cas/cmd/fs/dumpindex"
 	"github.com/google/abfs/cas/cmd/fs/excluded"
@@ -35,10 +36,14 @@ import (
 	"github.com/google/abfs/cas/cmd/fs/hashsize"
 	"github.com/google/abfs/cas/cmd/fs/loaded"
 	"github.com/google/abfs/cas/cmd/fs/ls"
+	"github.com/google/abfs/cas/cmd/fs/mount"
+	"github.com/google/abfs/cas/cmd/fs/provision"
 	"github.com/google/abfs/cas/cmd/fs/root"
 	"github.com/google/abfs/cas/cmd/fs/stat"
 	"github.com/google/abfs/cas/cmd/fs/status"
+	"github.com/google/abfs/cas/cmd/fs/sweep"
 	"github.com/google/abfs/cas/cmd/fs/tap"
+	"github.com/google/abfs/cas/cmd/fs/unmount"
 )
 
 func main() {
@@ -51,6 +56,7 @@ func main() {
 		debug.NewCmd(r),
 		deeptree.NewCmd(r),
 		dirlist.NewCmd(r),
+		dirscan.NewCmd(r),
 		dirty.NewCmd(r),
 		dumpindex.NewCmd(r),
 		excluded.NewCmd(r),
@@ -59,11 +65,15 @@ func main() {
 		hashsize.NewCmd(r),
 		loaded.NewCmd(r),
 		ls.NewCmd(r),
+		mount.NewCmd(r),
+		provision.NewCmd(r),
 		tap.NewCmd(r),
 		git.NewCmd(r),
 		gitobj.NewCmd(r),
 		stat.NewCmd(r),
 		status.NewCmd(r),
+		sweep.NewCmd(r),
+		unmount.NewCmd(r),
 	}
 
 	cli.RunRoot(r)

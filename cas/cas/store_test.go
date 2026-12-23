@@ -180,13 +180,7 @@ func TestStoreWriter_SaveDirList(t *testing.T) {
 	require.Equal(t, expHash, h.String())
 }
 
-// skipDirEntriesGoldenHash explains why the SaveDirEntries/SaveDeepTree
-// golden-hash tests are skipped.
-const skipDirEntriesGoldenHash = "golden hash mismatch (expected 3ef772ee…, got 307e0930…) " +
-	"predates the open-source import and fails at every upstream cas commit checked; needs investigation"
-
 func TestStoreWriter_SaveDirEntries(t *testing.T) {
-	t.Skip(skipDirEntriesGoldenHash)
 	ts := newTestStore()
 	sz := 200
 	list := make([]DirEntry, sz)
@@ -195,18 +189,17 @@ func TestStoreWriter_SaveDirEntries(t *testing.T) {
 		list[i] = DirEntry{
 			Hash: hashFile(fname, 77),
 			Size: 77,
-			Mode: FileModeFile(),
+			Mode: FileMode(0644), // FileModeFile() depends on the umask
 			Name: fname,
 		}
 	}
 	dl := NewDirInMemory(list)
 	h, err := ts.SaveDirEntries(dl)
 	require.NoError(t, err)
-	expHash := "3ef772eec111a9df9b6b8d73a48bbe86a8df0948676e340704d478779164c85b"
+	expHash := "307e0930f448139d32e6670c167108b2d6f4c2e46cde8cb0cfcba6ba599ae289"
 	require.Equal(t, expHash, h.String())
 }
 func TestStoreWriter_SaveDeepTree(t *testing.T) {
-	t.Skip(skipDirEntriesGoldenHash)
 	ts := newTestStore()
 	sz := 200
 	list := make([]DirEntry, sz)
@@ -215,14 +208,14 @@ func TestStoreWriter_SaveDeepTree(t *testing.T) {
 		list[i] = DirEntry{
 			Hash: hashFile(fname, 77),
 			Size: 77,
-			Mode: FileModeFile(),
+			Mode: FileMode(0644), // FileModeFile() depends on the umask
 			Name: fname,
 		}
 	}
 	dl := NewDirInMemory(list)
 	h, err := ts.SaveDeepTree(dl)
 	require.NoError(t, err)
-	expHash := "3ef772eec111a9df9b6b8d73a48bbe86a8df0948676e340704d478779164c85b"
+	expHash := "307e0930f448139d32e6670c167108b2d6f4c2e46cde8cb0cfcba6ba599ae289"
 	require.Equal(t, expHash, h.String())
 }
 

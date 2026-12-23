@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -45,6 +46,42 @@ func calculateChannelCapacity() int {
 	return capacity
 }
 
+func consumeTapEvents(taps <-chan *fs.TapFSEntry, eventHandler func(t *fs.TapFSEntry)) error {
+	defer func() {
+		// Drain taps in case of panic
+		for range taps {
+		}
+	}()
+
+	var failures []fs.TapFetchFailure
+	seen := make(map[string]struct{})
+	for t := range taps {
+		if t.Type == fs.TapFSFetchFailure {
+			displayPath := strings.TrimPrefix(t.Path, "/")
+			if displayPath == "" {
+				displayPath = t.Path
+			}
+			f := fs.TapFetchFailure{
+				Path:  displayPath,
+				IsARI: t.IsARI,
+				ARI:   t.ARI,
+				Hash:  t.Hash,
+			}
+			key := f.String()
+			if _, exists := seen[key]; !exists {
+				seen[key] = struct{}{}
+				failures = append(failures, f)
+			}
+			continue
+		}
+		eventHandler(t)
+	}
+	if len(failures) > 0 {
+		return &fs.TapFetchFailureError{Failures: failures}
+	}
+	return nil
+}
+
 func RunTap(cmd *exec.Cmd, hasher fs.Hasher, tapPath string, pidInfo func(int), eventHandler func(t *fs.TapFSEntry)) (*fs.TapInfo, error) {
 	execStart := time.Now()
 
@@ -66,6 +103,7 @@ func RunTap(cmd *exec.Cmd, hasher fs.Hasher, tapPath string, pidInfo func(int), 
 	// Spawn reading of tap data
 	var wg sync.WaitGroup
 	var decodeErr error
+	var fetchErr error
 	wg.Add(2)
 
 	// Dynamically scale channel capacity matching production behavior
@@ -81,15 +119,7 @@ func RunTap(cmd *exec.Cmd, hasher fs.Hasher, tapPath string, pidInfo func(int), 
 
 	go func() {
 		defer wg.Done()
-		defer func() {
-			// Drain taps in case of panic
-			for range taps {
-			}
-		}()
-
-		for t := range taps {
-			eventHandler(t)
-		}
+		fetchErr = consumeTapEvents(taps, eventHandler)
 	}()
 
 	var exitErr *exec.ExitError
@@ -121,6 +151,9 @@ func RunTap(cmd *exec.Cmd, hasher fs.Hasher, tapPath string, pidInfo func(int), 
 	if decodeErr != nil {
 		return nil, decodeErr
 	}
+	if fetchErr != nil {
+		return nil, fetchErr
+	}
 
 	info.RunDuration = time.Since(execStart).Seconds()
 	return info, nil
@@ -141,75 +174,82 @@ func RunTapCmd(cmd *exec.Cmd, hasher fs.Hasher, tapPath string, pidInfo func(int
 	return tapResult, nil
 }
 
-func RunTapCmdResolved(cmd *exec.Cmd, casfs fs.FS, hasher fs.Hasher, tapPath string, pidInfo func(int)) (*fs.TapCmdResolvedResult, error) {
-	out := fs.NewTapCmdResolvedResult()
-	filterMap := make(map[string]struct{})
-	tracker := fs.NewTapTrack()
+type tapResolver struct {
+	out       *fs.TapCmdResolvedResult
+	filterMap map[string]struct{}
+	tracker   *fs.TapTrack
+}
 
-	updateRead := func(t *fs.TapFSEntry) {
-		// Check if path already exists as a write
-		if _, filter := filterMap[t.Path]; filter {
-			return
+func newTapResolver() *tapResolver {
+	return &tapResolver{
+		out:       fs.NewTapCmdResolvedResult(),
+		filterMap: make(map[string]struct{}),
+		tracker:   fs.NewTapTrack(),
+	}
+}
+
+func (r *tapResolver) updateReadAt(path string, t *fs.TapFSEntry) {
+	// Skip paths already modified or deleted earlier in this command.
+	if _, filter := r.filterMap[path]; filter {
+		return
+	}
+	r.out.Reads[path] = fs.BackendStat{
+		IsARI: t.IsARI,
+		ARI:   t.ARI,
+		Hash:  t.Hash,
+		Mode:  t.Mode,
+		Size:  t.Size,
+	}
+}
+
+func (r *tapResolver) updateWrite(path string, mode iofs.FileMode) {
+	r.filterMap[path] = struct{}{}
+	r.tracker.Add(path, mode)
+}
+
+func (r *tapResolver) updateDelete(path string) {
+	r.tracker.Remove(path)
+	r.filterMap[path] = struct{}{}
+	r.out.Deletes[path] = struct{}{}
+}
+
+func (r *tapResolver) handleEvent(t *fs.TapFSEntry) {
+	switch t.Type {
+	// Read events
+	case fs.TapFSOpenRead, fs.TapFSStat, fs.TapFSSymlinkRead, fs.TapFSReadDir:
+		r.updateReadAt(t.Path, t)
+	case fs.TapFSMkdir, fs.TapFSOpenWrite, fs.TapFSSymlink:
+		// Add write data
+		r.updateWrite(t.Path, t.Mode)
+	case fs.TapFSLink:
+		// Hardlink reads AuxPath (source) and creates Path (target)
+		r.updateReadAt(t.AuxPath, t)
+		r.updateWrite(t.Path, t.Mode)
+	case fs.TapFSUnlink:
+		// Remove any write record we have and add to delete
+		r.updateDelete(t.Path)
+	case fs.TapFSRename:
+		// Add delete and write record
+		r.tracker.Rename(t.AuxPath, t.Path, t.Mode)
+		r.filterMap[t.AuxPath] = struct{}{}
+		r.filterMap[t.Path] = struct{}{}
+		r.out.Deletes[t.AuxPath] = struct{}{}
+	case fs.TapFSAttrChange:
+		if t.Mode.IsDir() {
+			break
 		}
-		// Add to read path
-		out.Reads[t.Path] = fs.BackendStat{
-			IsARI: t.IsARI,
-			ARI:   t.ARI,
-			Hash:  t.Hash,
-			Mode:  t.Mode,
-			Size:  t.Size,
-		}
+		// Add a read record and a write record
+		r.updateReadAt(t.Path, t)
+		r.updateWrite(t.Path, t.Mode)
 	}
-	updateWrite := func(t *fs.TapFSEntry) {
-		filterMap[t.Path] = struct{}{}
-		tracker.Add(t.Path, t.Mode)
-	}
-	removeWrite := func(path string) {
-		tracker.Remove(path)
-	}
-	updateDelete := func(path string) {
-		tracker.Remove(path)
-		filterMap[path] = struct{}{}
-		out.Deletes[path] = struct{}{}
-	}
+}
 
-	eventHandler := func(t *fs.TapFSEntry) {
-		switch t.Type {
-		// Read events
-		case fs.TapFSOpenRead, fs.TapFSStat, fs.TapFSSymlinkRead, fs.TapFSReadDir:
-			updateRead(t)
-		case fs.TapFSMkdir, fs.TapFSOpenWrite, fs.TapFSSymlink:
-			// Add write data
-			updateWrite(t)
-		case fs.TapFSUnlink:
-			// Remove any write record we have and add to delete
-			removeWrite(t.Path)
-			updateDelete(t.Path)
-		case fs.TapFSRename:
-			// Add delete and write record
-			tracker.Rename(t.AuxPath, t.Path, t.Mode)
-			filterMap[t.AuxPath] = struct{}{}
-			filterMap[t.Path] = struct{}{}
-			out.Deletes[t.AuxPath] = struct{}{}
-
-		case fs.TapFSAttrChange:
-			// Add a read record and a write record
-			updateRead(t)
-			updateWrite(t)
-		}
-	}
-
-	info, err := RunTap(cmd, hasher, tapPath, pidInfo, eventHandler)
-	if err != nil {
-		return nil, err
-	}
-	hashStart := time.Now()
-
+func (r *tapResolver) finalize(casfs fs.FS, hasher fs.Hasher) (*fs.TapCmdResolvedResult, error) {
 	// Hash write data by walking the tree
 	walkFunc := func(path string, mode iofs.FileMode) error {
 		if mode.IsDir() {
 			// Don't hash directories, just add to write list
-			out.Writes[path] = fs.BackendStat{
+			r.out.Writes[path] = fs.BackendStat{
 				Mode: mode,
 				Hash: hasher.EmptyDirHash(),
 			}
@@ -222,12 +262,28 @@ func RunTapCmdResolved(cmd *exec.Cmd, casfs fs.FS, hasher fs.Hasher, tapPath str
 				}
 				return err
 			}
-			out.Writes[path] = *bs
+			r.out.Writes[path] = *bs
 		}
 		return nil
 	}
 
-	if err := tracker.Walk(walkFunc); err != nil {
+	if err := r.tracker.Walk(walkFunc); err != nil {
+		return nil, err
+	}
+	return r.out, nil
+}
+
+func RunTapCmdResolved(cmd *exec.Cmd, casfs fs.FS, hasher fs.Hasher, tapPath string, pidInfo func(int)) (*fs.TapCmdResolvedResult, error) {
+	resolver := newTapResolver()
+
+	info, err := RunTap(cmd, hasher, tapPath, pidInfo, resolver.handleEvent)
+	if err != nil {
+		return nil, err
+	}
+	hashStart := time.Now()
+
+	out, err := resolver.finalize(casfs, hasher)
+	if err != nil {
 		return nil, err
 	}
 	info.HashDuration = time.Since(hashStart).Seconds()

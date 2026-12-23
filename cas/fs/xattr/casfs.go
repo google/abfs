@@ -284,6 +284,9 @@ func (xfs *xattrFs) Dirty(path string) (bool, error) {
 func (xfs *xattrFs) DirList(path string) (fs.Hash, error) {
 	return xfs.readHash(path, dirListHashAttrName)
 }
+func (xfs *xattrFs) ReadDir(path string, opts ...fs.ReadDirOption) ([]*fs.DirEntry, error) {
+	return fs.ReadDir(path, opts...)
+}
 func (xfs *xattrFs) Diags(path string) (string, error) {
 	return xfs.readString(path, diagsAttrName)
 }

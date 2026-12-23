@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build integration
+
 package tests
 
 import (
@@ -266,5 +268,28 @@ func TestCAS_ARIWriteAndSnapshot_EmbeddedColons(t *testing.T) {
 
 	path := env.CasTestNextPath()
 	err := env.cas.ARIWriteAndSnapshotTest(path, ari, origPayload, newPayload)
+	require.NoError(t, err)
+}
+
+func TestCAS_ReadDir(t *testing.T) {
+	if !env.SupportsARI() {
+		t.Skip("Skipping ARI test in FUSE mode")
+	}
+
+	path := env.CasTestNextPath()
+	err := env.cas.ReadDirTest(path)
+	require.NoError(t, err)
+}
+
+func TestCAS_ReadDirARI(t *testing.T) {
+	if !env.SupportsARI() {
+		t.Skip("Skipping ARI test in FUSE mode")
+	}
+	ari := "urn:cas:test-ari:readdir:303"
+	payload := []byte("hello world payload for readdir ari integration test")
+	require.NoError(t, env.AddARIData(ari, payload))
+
+	path := env.CasTestNextPath()
+	err := env.cas.ReadDirARITest(path, ari, int64(len(payload)))
 	require.NoError(t, err)
 }

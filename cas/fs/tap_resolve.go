@@ -194,6 +194,11 @@ func (t *TapTrack) FindParent(path string) (*TapTrackNode, string) {
 }
 func (t *TapTrack) Add(path string, mode fs.FileMode) {
 	dir, name := t.FindParent(path)
+	if existing, exists := dir.Children[name]; exists && existing.Mode.IsDir() && mode.IsDir() {
+		existing.Mode = mode
+		existing.IsAuto = false
+		return
+	}
 	dir.Children[name] = NewTapTrackNode(name, mode, false)
 }
 func (t *TapTrack) Remove(path string) {

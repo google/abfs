@@ -1,5 +1,4 @@
 #! /usr/bin/env bash
-
 # Copyright 2025 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,6 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# The cas root is the parent of tests/. It isn't always the top of the git
+# repository, so don't ask git for it.
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+CASFS_BIN="$ROOT_DIR/cmd/fs/casfs"
+
+
 get_mnt_dir()
 {
   echo $(mktemp -d /tmp/casfs_test.XXXXXXXXXX)
@@ -22,13 +28,13 @@ get_cache_dir()
 {
   echo $(mktemp -d /tmp/casfs_test_cache.XXXXXXXXXX)
 }
+
+
 kmod_mount()
 {
   echo "Mounting $1 with cache $2"
 
-  mkdir -p "$MNT_DIR"
-
-  sudo mount -t casfs none "$1" -o cache="$2"  -o local -o scratch="test"
+  $CASFS_BIN mount --local --cache-dir "$2" "$1"
   if [ $? -ne 0 ]; then
     echo "Failed to mount $1 with cache $2"
     return 1

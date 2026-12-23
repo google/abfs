@@ -1,5 +1,4 @@
 #! /usr/bin/env bash
-
 # Copyright 2025 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -18,7 +17,6 @@ set -e
 
 source $(dirname "$0")/setup.sh
 
-ROOT_DIR=$(cd "$(dirname "$0")/.." && pwd)
 MNT_DIR=$(get_mnt_dir)
 CACHE_DIR=$(get_cache_dir)
 NON_CAS_DIR=$(mktemp -d /tmp/non-casfs_test.XXXXXXXXXX)
@@ -48,8 +46,7 @@ run_api_tests()
   if [[ ! -v use_fuse_mount ]]; then
     extra_args="-arisDir $CACHE_DIR/aris"
   fi
-  go test -C $ROOT_DIR/fs/tests/ -v  -args -root $MNT_DIR  -objectsDir $CACHE_DIR/objects $extra_args -nonCasDir $NON_CAS_DIR -cli $ROOT_DIR/cmd/fs/casfs --cacheDir $CACHE_DIR --scratchDir="test"
-
+  go test -C $ROOT_DIR/fs/tests/ -tags=integration -v -args -root $MNT_DIR -objectsDir $CACHE_DIR/objects $extra_args -nonCasDir $NON_CAS_DIR -cli $ROOT_DIR/cmd/fs/casfs --cacheDir $CACHE_DIR
 
 }
 

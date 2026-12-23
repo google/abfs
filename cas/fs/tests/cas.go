@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build integration
+
 package tests
 
 import (
@@ -24,6 +26,7 @@ import (
 	"syscall"
 
 	"github.com/google/abfs/cas/fs"
+	"github.com/google/abfs/cas/fs/ioctl"
 	"github.com/google/abfs/cas/hash"
 )
 
@@ -776,4 +779,172 @@ func (c *casTest) BackendStatDirtyARIFileTest(fpath, ari string, origPayload, ne
 	}
 
 	return nil
+}
+
+func (c *casTest) ReadDirTest(dir string) error {
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("failed to create readdir test dir: %w", err)
+	}
+
+	bPath := filepath.Join(dir, "b.txt")
+	bContent := "hello readdir"
+	if err := os.WriteFile(bPath, []byte(bContent), 0644); err != nil {
+		return fmt.Errorf("failed to write %s: %w", bPath, err)
+	}
+	aPath := filepath.Join(dir, "a.sh")
+	aContent := "#!/bin/sh\necho hi\n"
+	if err := os.WriteFile(aPath, []byte(aContent), 0755); err != nil {
+		return fmt.Errorf("failed to write %s: %w", aPath, err)
+	}
+	if err := os.Chmod(aPath, 0755); err != nil {
+		return fmt.Errorf("failed to chmod %s: %w", aPath, err)
+	}
+	subPath := filepath.Join(dir, "sub")
+	if err := os.Mkdir(subPath, 0755); err != nil {
+		return fmt.Errorf("failed to mkdir %s: %w", subPath, err)
+	}
+	linkPath := filepath.Join(dir, "link")
+	if err := os.Symlink("b.txt", linkPath); err != nil {
+		return fmt.Errorf("failed to symlink %s: %w", linkPath, err)
+	}
+
+	aHash, err := c.fs.Hash(aPath)
+	if err != nil {
+		return fmt.Errorf("Hash(%s) failed: %w", aPath, err)
+	}
+	bHash, err := c.fs.Hash(bPath)
+	if err != nil {
+		return fmt.Errorf("Hash(%s) failed: %w", bPath, err)
+	}
+
+	check := func(label string, entries []*fs.DirEntry) error {
+		expectedNames := []string{"a.sh", "b.txt", "link", "sub"}
+		if len(entries) != len(expectedNames) {
+			return fmt.Errorf("%s: expected %d entries, got %d", label, len(expectedNames), len(entries))
+		}
+		for i, want := range expectedNames {
+			if entries[i].Name() != want {
+				return fmt.Errorf("%s: entry %d: expected name %q, got %q", label, i, want, entries[i].Name())
+			}
+		}
+
+		if entries[0].IsDir() || entries[0].IsARI() ||
+			entries[0].Mode().Perm() != 0755 || entries[0].EntryType() != ioctl.CASFS_TYPE_REG_EXEC ||
+			entries[0].Size() != int64(len(aContent)) ||
+			entries[0].Hash() == nil || !entries[0].Hash().Equals(aHash) {
+			return fmt.Errorf("%s: unexpected metadata for a.sh: dir=%v ari=%v mode=%o type=%d size=%d hash=%v wantHash=%v",
+				label, entries[0].IsDir(), entries[0].IsARI(), entries[0].Mode().Perm(), entries[0].EntryType(),
+				entries[0].Size(), entries[0].Hash(), aHash)
+		}
+		if entries[1].IsDir() || entries[1].IsARI() ||
+			entries[1].Mode().Perm() != 0644 || entries[1].EntryType() != ioctl.CASFS_TYPE_REG ||
+			entries[1].Size() != int64(len(bContent)) ||
+			entries[1].Hash() == nil || !entries[1].Hash().Equals(bHash) {
+			return fmt.Errorf("%s: unexpected metadata for b.txt: dir=%v ari=%v mode=%o type=%d size=%d hash=%v wantHash=%v",
+				label, entries[1].IsDir(), entries[1].IsARI(), entries[1].Mode().Perm(), entries[1].EntryType(),
+				entries[1].Size(), entries[1].Hash(), bHash)
+		}
+		if entries[2].Type()&iofs.ModeSymlink == 0 || entries[2].EntryType() != ioctl.CASFS_TYPE_SYMLINK {
+			return fmt.Errorf("%s: expected link to be symlink, got mode=%v type=%d", label, entries[2].Mode(), entries[2].EntryType())
+		}
+		if !entries[3].IsDir() || entries[3].EntryType() != ioctl.CASFS_TYPE_DIR {
+			return fmt.Errorf("%s: expected sub to be directory, got mode=%v type=%d", label, entries[3].Mode(), entries[3].EntryType())
+		}
+		return nil
+	}
+
+	entries, err := c.fs.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("ReadDir(%s) failed: %w", dir, err)
+	}
+	if err := check("default", entries); err != nil {
+		return err
+	}
+
+	// Verify multi-batch pagination with a small buffer size.
+	paged, err := c.fs.ReadDir(dir, fs.WithReadDirBufferSize(300))
+	if err != nil {
+		return fmt.Errorf("paginated ReadDir(%s) failed: %w", dir, err)
+	}
+	return check("paginated", paged)
+}
+
+func (c *casTest) ReadDirARITest(dir, ari string, size int64) error {
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("failed to create readdir ARI test dir: %w", err)
+	}
+
+	ariPath := filepath.Join(dir, "a.bin")
+	f, err := os.OpenFile(ariPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
+	if err != nil {
+		return fmt.Errorf("failed to create ARI test file %s: %w", ariPath, err)
+	}
+	f.Close()
+	if err := c.fs.SetARISize(ariPath, ari, size); err != nil {
+		return fmt.Errorf("SetARISize(%s) failed: %w", ariPath, err)
+	}
+
+	bPath := filepath.Join(dir, "b.txt")
+	bContent := "regular file alongside ARI"
+	if err := os.WriteFile(bPath, []byte(bContent), 0644); err != nil {
+		return fmt.Errorf("failed to write %s: %w", bPath, err)
+	}
+	bHash, err := c.fs.Hash(bPath)
+	if err != nil {
+		return fmt.Errorf("Hash(%s) failed: %w", bPath, err)
+	}
+
+	cPath := filepath.Join(dir, "c.txt")
+	cContent := "second regular file for pagination"
+	if err := os.WriteFile(cPath, []byte(cContent), 0644); err != nil {
+		return fmt.Errorf("failed to write %s: %w", cPath, err)
+	}
+	cHash, err := c.fs.Hash(cPath)
+	if err != nil {
+		return fmt.Errorf("Hash(%s) failed: %w", cPath, err)
+	}
+
+	check := func(label string, entries []*fs.DirEntry) error {
+		expectedNames := []string{"a.bin", "b.txt", "c.txt"}
+		if len(entries) != len(expectedNames) {
+			return fmt.Errorf("%s: expected %d entries, got %d", label, len(expectedNames), len(entries))
+		}
+		for i, want := range expectedNames {
+			if entries[i].Name() != want {
+				return fmt.Errorf("%s: entry %d: expected name %q, got %q", label, i, want, entries[i].Name())
+			}
+		}
+
+		ariEntry := entries[0]
+		if !ariEntry.IsARI() || ariEntry.ARI() != ari || ariEntry.Hash() != nil ||
+			ariEntry.Size() != size || ariEntry.IsDir() || ariEntry.Mode().Perm() != 0644 {
+			return fmt.Errorf("%s: unexpected ARI entry metadata: isARI=%v ari=%q hash=%v size=%d dir=%v mode=%o",
+				label, ariEntry.IsARI(), ariEntry.ARI(), ariEntry.Hash(), ariEntry.Size(), ariEntry.IsDir(), ariEntry.Mode().Perm())
+		}
+		if entries[1].IsARI() || entries[1].ARI() != "" || entries[1].Hash() == nil ||
+			!entries[1].Hash().Equals(bHash) || entries[1].Size() != int64(len(bContent)) {
+			return fmt.Errorf("%s: unexpected b.txt metadata: isARI=%v ari=%q hash=%v size=%d",
+				label, entries[1].IsARI(), entries[1].ARI(), entries[1].Hash(), entries[1].Size())
+		}
+		if entries[2].IsARI() || entries[2].ARI() != "" || entries[2].Hash() == nil ||
+			!entries[2].Hash().Equals(cHash) || entries[2].Size() != int64(len(cContent)) {
+			return fmt.Errorf("%s: unexpected c.txt metadata: isARI=%v ari=%q hash=%v size=%d",
+				label, entries[2].IsARI(), entries[2].ARI(), entries[2].Hash(), entries[2].Size())
+		}
+		return nil
+	}
+
+	entries, err := c.fs.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("ReadDir(%s) failed: %w", dir, err)
+	}
+	if err := check("default", entries); err != nil {
+		return err
+	}
+
+	paged, err := c.fs.ReadDir(dir, fs.WithReadDirBufferSize(300))
+	if err != nil {
+		return fmt.Errorf("paginated ReadDir(%s) failed: %w", dir, err)
+	}
+	return check("paginated", paged)
 }

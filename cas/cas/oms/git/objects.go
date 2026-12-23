@@ -24,9 +24,9 @@ import (
 	"io/fs"
 	"strconv"
 
-	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/google/abfs/cas/cas"
 	"github.com/google/abfs/cas/hash"
+	"github.com/go-git/go-git/v5/plumbing"
 )
 
 var (

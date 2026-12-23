@@ -12,19 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build integration
+
 package tests
 
 import (
 	"flag"
 	"fmt"
 	"os"
-	"path"
 	"testing"
 )
 
 var rootDir string
 var cacheDir string
-var scratchDir string
+
 var nonCasDir string
 var objectsDir string
 var arisDir string
@@ -38,17 +39,10 @@ func init() {
 	flag.StringVar(&arisDir, "arisDir", "", "where ARIs are written to")
 	flag.StringVar(&cli, "cli", "", "path to casfsapi cli")
 	flag.StringVar(&cacheDir, "cacheDir", "", "casfs cache directory")
-	flag.StringVar(&scratchDir, "scratchDir", "", "casfs cache scratch directory")
 }
 
 func TestMain(m *testing.M) {
 	flag.Parse()
-	if rootDir == "" && nonCasDir == "" && objectsDir == "" {
-		// These tests need a mounted casfs and are driven by
-		// cas/tests/api_test.sh. Skip them in a plain `go test ./...`.
-		fmt.Println("SKIP: no -root/-nonCasDir/-objectsDir given; run cas/tests/api_test.sh to run these tests")
-		os.Exit(0)
-	}
 	if rootDir == "" || nonCasDir == "" || objectsDir == "" {
 		panic(fmt.Sprintf("Missing required input <rootDir:%s> <nonCasDir:%s> <objectsDir:%s>", rootDir, nonCasDir, objectsDir))
 
@@ -66,12 +60,6 @@ func TestMain(m *testing.M) {
 		if _, err := os.Stat(arisDir); err != nil {
 			panic(fmt.Sprintf("ARIs directory %s does not exist", arisDir))
 		}
-	}
-	// Check that the scratch dir is found at $cacheDir/scratch/$scratchDir to validate
-	// all cas[fs|fuse] operate the same
-	expScratch := path.Join(cacheDir, "scratch", scratchDir)
-	if _, err := os.Stat(expScratch); err != nil {
-		panic(fmt.Sprintf("Scratch directory %s does not exists", expScratch))
 	}
 	var err error
 	env, err = AllTestSetup(rootDir, nonCasDir, cli)

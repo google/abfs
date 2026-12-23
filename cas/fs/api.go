@@ -55,6 +55,11 @@ type FS interface {
 	// Read the directory list hash at the given path, directory list contains only the
 	// names of the entries within a directory.
 	DirList(path string) (Hash, error)
+	// ReadDir reads the named directory via CASFS_IOC_READ_DIR_ENTRIES,
+	// returning entries sorted by filename.
+	// Note: ReadDir will not include any special casfs control directories
+	// (the kernel ioctl only walks its rb-tree, which excludes control dirs).
+	ReadDir(path string, opts ...ReadDirOption) ([]*DirEntry, error)
 	// Loaded checks it contents at the directory have been fetched locally to the filesystem.
 	Loaded(path string) (bool, error)
 	// Excluded checks if path is configured to be excluded from parent's hash calculation
