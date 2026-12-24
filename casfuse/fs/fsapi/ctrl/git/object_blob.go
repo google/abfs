@@ -21,8 +21,8 @@ import (
 	"io"
 	"os"
 
-	"github.com/go-git/go-git/plumbing"
 	"github.com/google/abfs/casfuse"
+	"github.com/go-git/go-git/plumbing"
 )
 
 // Can be a git object or git blob

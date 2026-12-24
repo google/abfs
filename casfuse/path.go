@@ -343,6 +343,10 @@ func (f *fsapi) DirList(path string) (hash.Hash, error) {
 	return f.api.DirList(f.context(), inode)
 }
 
+func (f *fsapi) ReadDir(path string, opts ...fs.ReadDirOption) ([]*fs.DirEntry, error) {
+	return nil, ErrNotSupported
+}
+
 // Loaded checks it contents at the directory have been fetched locally to the filesystem.
 func (f *fsapi) Loaded(path string) (bool, error) {
 	inode, err := f.resolve(path)

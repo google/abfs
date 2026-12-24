@@ -13,5 +13,5 @@
 # limitations under the License.
 
 test:
-	umask 0; go test ./... --count=1
+	umask 0; go test -tags=integration ./... --count=1
 
