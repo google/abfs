@@ -231,6 +231,7 @@ abfs purge
 * [Changelog](CHANGELOG.md)
 * [Architecture](doc/ARCHITECTURE.md)
 * [System Admin](doc/sysadmin/README.md)
+  * [Versions and Upgrades](doc/sysadmin/VERSIONS.md)
 * [ABFS Expert / Build Hygienist](doc/abfs-expert/README.md)
 * [Android Developer](doc/android-dev/README.md)
   * [Workspaces](doc/android-dev/WORKSPACES.md)
