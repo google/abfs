@@ -47,7 +47,7 @@ type BaseDirRef struct {
 }
 
 func ResolveBase(ctx context.Context, store entities.CASStore, hp *HashPath, defaultServer, defaultProject string) (BaseDirRef, error) {
-	base, ref, err := baseHash(store, hp, defaultServer, defaultProject)
+	base, ref, err := baseHash(ctx, store, hp, defaultServer, defaultProject)
 	if err != nil {
 		return BaseDirRef{}, err
 	}
@@ -133,7 +133,7 @@ func resolveToDir(ctx context.Context, store entities.CASStore, hash entities.Ha
 	}
 }
 
-func baseHash(store entities.CASStore, hp *HashPath, defaultServer, defaultProject string) (entities.Hash, string, error) {
+func baseHash(ctx context.Context, store entities.CASStore, hp *HashPath, defaultServer, defaultProject string) (entities.Hash, string, error) {
 	if !hp.Hash.IsZero() {
 		return hp.Hash, "", nil
 	}
@@ -153,12 +153,12 @@ func baseHash(store entities.CASStore, hp *HashPath, defaultServer, defaultProje
 		}
 		project = defaultProject
 	}
-	return resolveRef(store, hp.Ref, server, project)
+	return resolveRef(ctx, store, hp.Ref, server, project)
 }
 
-func resolveRef(store entities.CASStore, ref, server, project string) (entities.Hash, string, error) {
+func resolveRef(ctx context.Context, store entities.CASStore, ref, server, project string) (entities.Hash, string, error) {
 	lookupOrder := []string{ref, "refs/heads/" + ref, "refs/tags/" + ref, "refs/remotes/" + ref}
-	hashes, err := store.GetRefs(server, project, lookupOrder)
+	hashes, err := store.GetRefs(ctx, server, project, lookupOrder)
 	if err != nil {
 		return entities.Hash{}, "", nil
 	}

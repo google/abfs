@@ -33,8 +33,8 @@ import (
 	"github.com/google/abfs/shared/entities"
 )
 
-// getDashboardURL returns the build dashboard URL for the given hash, or "" if
-// no build-dashboard-url is configured.
+// getDashboardURL returns the build-dashboard-url link for the build, or "" if
+// no dashboard is configured.
 func (c *listBuildsCmd) getDashboardURL(hashStr string) string {
 	if c.Config == nil || c.Config.BuildDashboardURL == "" {
 		return ""

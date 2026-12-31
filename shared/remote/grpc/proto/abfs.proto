@@ -14,13 +14,10 @@
 
 syntax = "proto3";
 
-option go_package = "github.com/google/abfs/shared/remote/grpc/proto";
-
 package abfs;
 
 service ABFS {
   rpc Headers (HeadersRequest) returns (HeadersReply) {}
-  rpc SHA256 (SHA256Request) returns (SHA256Reply) {}
 
   rpc GetObject(GetObjectRequest) returns (stream GetObjectReply) {}
   rpc PutObject(stream PutObjectRequest) returns (PutObjectReply) {}
@@ -31,6 +28,11 @@ service ABFS {
   rpc GetRefs(GetRefsRequest) returns (GetRefsReply) {}
   rpc SearchRefs(SearchRefsRequest) returns (SearchRefsReply) {}
   rpc PutRefs(PutRefsRequest) returns (PutRefsReply) {}
+  rpc XchgRef(XchgRefRequest) returns (XchgRefReply) {}
+  rpc XchgRefs(XchgRefsRequest) returns (XchgRefsReply) {}
+
+  rpc SHA256 (SHA256Request) returns (SHA256Reply) {}
+  rpc DeepTree(DeepTreeRequest) returns (DeepTreeReply) {}
 
   rpc GetVersion(GetVersionRequest) returns (GetVersionReply) {}
 
@@ -112,9 +114,23 @@ message AddMapResultRequest {
 message AddMapResultReply {
 }
 
+message DeepTreeRequest {
+  bytes tree = 1;
+}
+
+message DeepTreeReply {
+  bytes deeptree = 1;
+}
+
 message RefHash {
   string ref = 1;
   bytes hash = 2;
+}
+
+message RefXchg {
+  string ref = 1;
+  bytes current = 2;
+  bytes desired = 3;
 }
 
 message ProjectRefHash {
@@ -151,6 +167,32 @@ message PutRefsRequest {
 }
 
 message PutRefsReply {
+}
+
+message XchgRefRequest {
+  string server = 1;
+  string project = 2;
+  string ref = 3;
+  bytes current = 4;
+  bytes desired = 5;
+}
+
+message XchgRefReply {
+}
+
+message XchgRefsRequest {
+  string server = 1;
+  string project = 2;
+  repeated RefXchg refs = 3;
+}
+
+message XchgRefsReply {
+}
+
+message RefMismatch {
+  string ref = 1;
+  bytes current = 2;
+  bytes actual = 3;
 }
 
 message ObjectLink {

@@ -197,14 +197,18 @@ func writeBuildInfo(info *binding.BuildInfo) error {
 }
 
 func (c *BuildFinishedCmd) putBuildInfo(ctx context.Context, info *binding.BuildInfo) error {
-	if err := c.store.PutObject(ctx, info.Hash, info.Encoded); err != nil {
+	encoded, err := info.EncodeBytes()
+	if err != nil {
+		return fmt.Errorf("failed to encode BuildInfo: %w", err)
+	}
+	if err := c.store.PutObject(ctx, info.Hash, encoded); err != nil {
 		return fmt.Errorf("failed to put BuildInfo with hash %s: %w", info.Hash, err)
 	}
 
 	defer log.Printf("Saved BuildInfo for %s with hash %s", info.BuildID, info.Hash)
 	ref := fmt.Sprintf("refs/abfs/build/%s/%s", c.mntDetails.MetaRefPrefix, info.BuildID)
 	refs := []entities.RefHash{{Ref: ref, Hash: info.Hash}}
-	return c.store.PutRefs(c.mntDetails.Config.ManifestServer, entities.ABFSMetaProject, refs)
+	return c.store.PutRefs(ctx, c.mntDetails.Config.ManifestServer, entities.ABFSMetaProject, refs)
 }
 
 func (c *BuildFinishedCmd) newBuildInfo() (*binding.BuildInfo, error) {

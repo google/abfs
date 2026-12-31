@@ -41,6 +41,7 @@ func NewGoogleUserTokenSource() (*GoogleUserTokenSource, error) {
 	return &GoogleUserTokenSource{oauth2.ReuseTokenSource(nil, tokenSource)}, nil
 }
 
+// b/180136088
 // Sending an ADC token isn't supported out-of-the-box like it is with service accounts
 func (g *GoogleUserTokenSource) Token() (*oauth2.Token, error) {
 	token, err := g.ts.Token()
@@ -78,6 +79,10 @@ func (g *GoogleSATokenSource) Token() (*oauth2.Token, error) {
 	return g.ts.Token()
 }
 
+// tokenSourceFactories creates token sources for auth types registered with
+// instance.RegisterAuthType. Set entries from init().
+var tokenSourceFactories = map[instance.AuthType]func(instance.AuthInfo) (TokenSource, error){}
+
 func GenerateTokenSource(authInfo instance.AuthInfo) (TokenSource, error) {
 	switch authInfo.Type {
 	case instance.AuthTypeNone:
@@ -87,6 +92,9 @@ func GenerateTokenSource(authInfo instance.AuthInfo) (TokenSource, error) {
 	case instance.AuthTypeGCPSA:
 		return NewGoogleSATokenSource(authInfo.Audience)
 	default:
+		if f, ok := tokenSourceFactories[authInfo.Type]; ok {
+			return f(authInfo)
+		}
 		return nil, fmt.Errorf("invalid auth type: %v", authInfo.Type)
 	}
 }

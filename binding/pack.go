@@ -84,6 +84,11 @@ func init() {
 	})
 }
 
+func (p *PackFiles) EncodeBytes() ([]byte, error) {
+	p.Hash = Hash{}
+	return ObjectJSONEncodeBytes(p, ObjectTypePackFiles)
+}
+
 func (p *PackFiles) Encode() error {
 	return ObjectJSONEncode(p, ObjectTypePackFiles)
 }
@@ -101,7 +106,7 @@ func (p *PackFiles) Links() []Hash {
 }
 
 func FetchPacksFromStore(ctx context.Context, server, project string, store entities.CASStore) (*PackFiles, error) {
-	results, err := store.GetRefs(server, project, []string{PacksRefs})
+	results, err := store.GetRefs(ctx, server, project, []string{PacksRefs})
 	if entities.IsNotExist(err) || err == nil && results[0].IsZero() {
 		return &PackFiles{
 			Version: CurrentPackFilesVersion,

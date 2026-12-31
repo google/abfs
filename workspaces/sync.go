@@ -28,7 +28,7 @@ import (
 	"github.com/google/abfs/store"
 )
 
-//nolint:unused // Not used yet.
+//nolint:unused // b/528070741
 func fetchTree(ctx context.Context, store entities.CASStore, targetHash entities.Hash) (map[string]entities.FileEntry, error) {
 	content, meta, err := store.GetTree(ctx, targetHash)
 	if err != nil {
@@ -45,7 +45,7 @@ func fetchTree(ctx context.Context, store entities.CASStore, targetHash entities
 	return fileEntries, nil
 }
 
-//nolint:unused // Not used yet.
+//nolint:unused // b/528070741
 func syncItem(ctx context.Context, store entities.CASStore, dir string, action DiffAction) error {
 	p := filepath.Join(dir, action.Path)
 
@@ -76,7 +76,7 @@ func syncItem(ctx context.Context, store entities.CASStore, dir string, action D
 	return nil
 }
 
-//nolint:unused // Not used yet.
+//nolint:unused // b/528070741
 func syncTree(ctx context.Context, store entities.CASStore, dir string, curHash, targetHash entities.Hash) error {
 	if curHash == targetHash {
 		return nil
@@ -99,7 +99,7 @@ func syncTree(ctx context.Context, store entities.CASStore, dir string, curHash,
 	return grp.Wait()
 }
 
-//nolint:unused // Not used yet.
+//nolint:unused // b/528070741
 func removeLocal(path string, mode entities.FileMode) error {
 	if mode.IsDir() {
 		if err := os.RemoveAll(path); err != nil {
@@ -113,7 +113,7 @@ func removeLocal(path string, mode entities.FileMode) error {
 	return nil
 }
 
-//nolint:unused // Not used yet.
+//nolint:unused // b/528070741
 func addEntry(ctx context.Context, casStore entities.CASStore, path string, hash entities.Hash, mode entities.FileMode, size int64) error {
 	switch mode {
 	case entities.FileModeDir:

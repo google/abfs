@@ -17,6 +17,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/remote"
@@ -45,15 +46,14 @@ func (l *localOnlyClient) Headers(ctx context.Context, keys []remote.Hash) ([]en
 	return nil, errors.New("Headers unsupported with local only client")
 }
 
-func (l *localOnlyClient) SHA256(ctx context.Context, keys []remote.Hash) ([]entities.SHA256, error) {
-	return nil, errors.New("SHA256 unsupported with local only client")
-}
-
 func (l *localOnlyClient) MapResults(ctx context.Context, id entities.Hash) ([]entities.Hash, error) {
 	return nil, errors.New("MapResults unsupported with local only client")
 }
 
 func (l *localOnlyClient) PutObject(ctx context.Context, key remote.Hash, reader remote.ContentReadCloser) error {
+	if reader != nil {
+		_ = reader.Close()
+	}
 	return errors.New("PutObject unsupported with local only client")
 }
 
@@ -61,8 +61,24 @@ func (l *localOnlyClient) PutRefs(ctx context.Context, server string, project st
 	return errors.New("PutRefs unsupported with local only client")
 }
 
+func (l *localOnlyClient) XchgRef(ctx context.Context, server string, project string, ref string, desired entities.Hash, current entities.Hash) error {
+	return errors.New("XchgRef unsupported with local only client")
+}
+
+func (l *localOnlyClient) XchgRefs(ctx context.Context, server string, project string, refs []entities.RefXchg) error {
+	return errors.New("XchgRefs unsupported with local only client")
+}
+
 func (l *localOnlyClient) SearchRefs(ctx context.Context, server string, project string, refPrefix string, limit int) ([]entities.ProjectRefHash, error) {
 	return nil, errors.New("SearchRefs unsupported with local only client")
+}
+
+func (l *localOnlyClient) SHA256(ctx context.Context, keys []remote.Hash) ([]entities.SHA256, error) {
+	return nil, errors.New("SHA256 unsupported with local only client")
+}
+
+func (l *localOnlyClient) DeepTree(ctx context.Context, tree entities.Hash) (entities.Hash, error) {
+	return entities.ZeroHash, fmt.Errorf("%w: DeepTree unsupported with local only client", remote.ErrUnimplemented)
 }
 
 func (l *localOnlyClient) Mark(ctx context.Context, hash entities.Hash, key string, value string) (int64, error) {

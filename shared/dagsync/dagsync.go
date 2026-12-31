@@ -25,12 +25,20 @@ import (
 	"sync/atomic"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/google/abfs/shared/cacheman/protocol"
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/objects/gitobjects"
 	"github.com/google/abfs/shared/remote"
 )
 
 var Debug = false
+
+// ErrLinkBuildFailed marks a terminal failure after a node exhausts link-build
+// retries (wrapping the underlying error).
+var ErrLinkBuildFailed = errors.New("link build failed")
 
 func debugLog(logger *log.Logger, format string, v ...any) {
 	if Debug {
@@ -39,12 +47,15 @@ func debugLog(logger *log.Logger, format string, v ...any) {
 }
 
 const (
-	maintenanceRunInterval = 5 * time.Second
-	placeholderNodeTimeout = 1 * time.Hour
-	maxFailCooldown        = 10 * time.Minute
-	failCooldown           = 5 * time.Second
-	waitTickerCooldown     = 10 * time.Millisecond
-	maxSkipSetSize         = 1000
+	maintenanceRunInterval  = 5 * time.Second
+	placeholderNodeTimeout  = 1 * time.Hour
+	holdDeniedDuration      = 1 * time.Hour
+	holdMissingLinkDuration = 5 * time.Minute
+	maxLinkBuildRetries     = 5
+	maxFailCooldown         = 10 * time.Minute
+	failCooldown            = 5 * time.Second
+	waitTickerCooldown      = 10 * time.Millisecond
+	maxSkipSetSize          = 1000
 )
 
 type NodeState int
@@ -84,9 +95,11 @@ func (s NodeState) String() string {
 	}
 }
 
-func (s NodeState) IsLinked() bool {
+// blocksParents reports whether a node in state s counts toward its reverse
+// dependencies' degree (blocking them from executing until s completes).
+func (s NodeState) blocksParents() bool {
 	switch s {
-	case HolderState, InitialLinkBuildingState, FailedLinkBuildState:
+	case HolderState, InitialLinkBuildingState:
 		return false
 	default:
 		return true
@@ -99,13 +112,38 @@ type node struct {
 	retries int
 	state   NodeState
 	// each object can potentially have multiple links to another object (imagine a dir with two files with the same content)
-	deps      map[*node]int
-	revDeps   map[*node]int
+	deps    map[*node]int
+	revDeps map[*node]int
+	// direct same-ref predecessor per ref key, tracked during linking and updated on bridging
+	refPrevs  map[string]*node
 	degree    int
 	queuedRef int
 	request   Request
 	priority  QueuePriority
 	callbacks []Callback
+
+	// capture error to quickly relay to callbacks and to bubble up
+	// to revdeps
+	err error
+	// cache if the error is permission denied or an exhausted missing link
+	permissionDenied bool
+	missingLink      bool
+	// serialize linkRequest per node so wake-ups cannot race on objType or overlap an in-flight probe
+	linking       bool
+	relinkPending bool
+}
+
+func (n *node) isTerminal() bool {
+	return n.permissionDenied || n.missingLink
+}
+
+func hasMissingLinkDep(n *node) bool {
+	for dep := range n.deps {
+		if dep.missingLink {
+			return true
+		}
+	}
+	return false
 }
 
 func (n *node) String() string {
@@ -113,25 +151,32 @@ func (n *node) String() string {
 }
 
 type DAGSync struct {
-	lock                   sync.Mutex
-	stopC                  chan struct{}
-	stopped                atomic.Bool
-	mailbox                *Mailbox
-	mailboxLen             atomic.Int32
-	updater                ABFSUpdater
-	accessor               ObjectAccessor
-	onPush                 func(entities.Hash, string)
-	workersCount           int
-	runningCount           int
-	nodes                  map[string]*node
-	stateCounts            []map[string]int64
-	brokenLinks            int64
-	missingObjects         int64
-	queue                  *PriorityQueue
-	MaintenanceRunInterval time.Duration
-	FailCooldown           time.Duration
-	PlaceholderNodeTimeout time.Duration
-	logger                 *log.Logger
+	lock           sync.Mutex
+	runCtx         context.Context
+	stopC          chan struct{}
+	stopped        atomic.Bool
+	headerProbeSem chan struct{}
+	mailbox        *Mailbox
+	mailboxLen     atomic.Int32
+	updater        ABFSUpdater
+	accessor       ObjectAccessor
+	onPush         func(entities.Hash, string)
+	workersCount   int
+	runningCount   int
+	nodes          map[string]*node
+	// Tracks the latest in-flight node per ref so chained updates to the same ref execute in order.
+	lastRefNode             map[string]*node
+	stateCounts             []map[string]int64
+	brokenLinks             int64
+	missingObjects          int64
+	queue                   *PriorityQueue
+	MaintenanceRunInterval  time.Duration
+	FailCooldown            time.Duration
+	PlaceholderNodeTimeout  time.Duration
+	HoldDeniedDuration      time.Duration
+	HoldMissingLinkDuration time.Duration
+	MaxLinkBuildRetries     int
+	logger                  *log.Logger
 
 	skipMu           sync.Mutex
 	skipSet          map[entities.Hash]bool
@@ -146,9 +191,12 @@ type DAGSync struct {
 
 type ABFSUpdater interface {
 	Headers(ctx context.Context, keys []remote.Hash) ([]entities.ObjectHeader, error)
+	// PutObject uploads an object and closes reader before returning.
 	PutObject(ctx context.Context, key entities.Hash, reader remote.ContentReadCloser) error
 	AddMapResult(ctx context.Context, from, to entities.Hash) error
 	PutRefs(ctx context.Context, server string, project string, refs []entities.RefHash) error
+	XchgRef(ctx context.Context, server string, project string, ref string, desired entities.Hash, current entities.Hash) error
+	XchgRefs(ctx context.Context, server string, project string, refs []entities.RefXchg) error
 }
 
 type ReadSizeCloser interface {
@@ -202,19 +250,29 @@ func New(opts *DagSyncOpts) *DAGSync {
 		logger = log.Default()
 	}
 
+	probeLimit := opts.WorkersCount
+	if probeLimit < 1 {
+		probeLimit = 1
+	}
+
 	return &DAGSync{
-		mailbox:                NewMailbox(),
-		updater:                opts.Updater,
-		accessor:               opts.Accessor,
-		onPush:                 opts.OnPush,
-		nodes:                  make(map[string]*node),
-		queue:                  NewPriorityQueue(),
-		stateCounts:            counts,
-		workersCount:           opts.WorkersCount,
-		FailCooldown:           failCooldown,
-		MaintenanceRunInterval: maintenanceRunInterval,
-		PlaceholderNodeTimeout: placeholderNodeTimeout,
-		logger:                 logger,
+		headerProbeSem:          make(chan struct{}, probeLimit),
+		mailbox:                 NewMailbox(),
+		updater:                 opts.Updater,
+		accessor:                opts.Accessor,
+		onPush:                  opts.OnPush,
+		nodes:                   make(map[string]*node),
+		lastRefNode:             make(map[string]*node),
+		queue:                   NewPriorityQueue(),
+		stateCounts:             counts,
+		workersCount:            opts.WorkersCount,
+		FailCooldown:            failCooldown,
+		MaintenanceRunInterval:  maintenanceRunInterval,
+		PlaceholderNodeTimeout:  placeholderNodeTimeout,
+		HoldDeniedDuration:      holdDeniedDuration,
+		HoldMissingLinkDuration: holdMissingLinkDuration,
+		MaxLinkBuildRetries:     maxLinkBuildRetries,
+		logger:                  logger,
 
 		skipSet:          make(map[entities.Hash]bool),
 		offlineThreshold: opts.OfflineThreshold,
@@ -313,7 +371,8 @@ func (d *DAGSync) Validate(ctx context.Context, w io.Writer, nodeStaleTimeout ti
 				writeErr("Building links for %s took too long (%s)", n, time.Since(n.touch))
 			}
 		case FailedLinkBuildState:
-			if time.Since(n.touch) > d.failedNodeCooldown(n) {
+			// Allow nodeStaleTimeout past cooldown for disk I/O and the final Headers probe.
+			if time.Since(n.touch) > d.failedNodeCooldown(n)+nodeStaleTimeout {
 				writeErr("%s in %s for too long (%s)", n, n.state, time.Since(n.touch))
 			}
 		case FixingLinkValidationState:
@@ -321,7 +380,13 @@ func (d *DAGSync) Validate(ctx context.Context, w io.Writer, nodeStaleTimeout ti
 				writeErr("Fixing link validating for %s takes too long (%s)", n, time.Since(n.touch))
 			}
 		case FailedState:
-			if time.Since(n.touch) > d.failedNodeCooldown(n) {
+			var timeout time.Duration
+			if n.isTerminal() {
+				timeout = d.terminalHoldDuration(n)
+			} else {
+				timeout = d.failedNodeCooldown(n)
+			}
+			if time.Since(n.touch) > timeout {
 				writeErr("%s in Failed for too long (%s)", n, time.Since(n.touch))
 			}
 		default:
@@ -335,7 +400,7 @@ func (d *DAGSync) Validate(ctx context.Context, w io.Writer, nodeStaleTimeout ti
 			if m.deps[n] != c {
 				writeErr("%s has a deps link to %s but revs do not match (%d != %d)", m, n, m.deps[n], c)
 			}
-			if n.state.IsLinked() {
+			if n.state.blocksParents() {
 				degrees[m] += c
 			}
 		}
@@ -382,6 +447,46 @@ func (d *DAGSync) Stats() Stats {
 	}
 }
 
+// PendingHashes returns the deduplicated set of object hashes referenced by
+// active (non-orphaned, non-terminal) nodes in DAGSync.
+func (d *DAGSync) PendingHashes() []entities.Hash {
+	if d.stopped.Load() {
+		return nil
+	}
+
+	d.lock.Lock()
+	defer d.lock.Unlock()
+
+	seen := make(map[entities.Hash]struct{}, len(d.nodes))
+	for _, n := range d.nodes {
+		if n.isTerminal() {
+			continue
+		}
+		if n.state == HolderState && !hasActiveRevDep(n) {
+			continue
+		}
+		collectRequestHashes(n.request, seen)
+	}
+
+	if len(seen) == 0 {
+		return nil
+	}
+	res := make([]entities.Hash, 0, len(seen))
+	for h := range seen {
+		res = append(res, h)
+	}
+	return res
+}
+
+func hasActiveRevDep(n *node) bool {
+	for rev := range n.revDeps {
+		if !rev.isTerminal() {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *DAGSync) Send(m Message) {
 	debugLog(d.logger, "Sending message %T %+v", m, m)
 	d.mailboxLen.Add(1)
@@ -402,6 +507,7 @@ func (d *DAGSync) transit(n *node, state NodeState) {
 		if n.state != QueuedState {
 			d.logger.Printf("BUG: dagsync changing state to running for %s from %s", n, n.state)
 		}
+		n.relinkPending = false
 		d.runningCount++
 	case InitialLinkBuildingState:
 		if n.state != HolderState {
@@ -504,13 +610,25 @@ func (d *DAGSync) runNext(ctx context.Context) bool {
 
 	n := d.queue.Peek()
 
+	// Every return of true below must change the queue: run() calls runNext in a
+	// tight loop on the goroutine that drains the mailbox, so an unchanged head
+	// spins at 100% CPU and blocks all other dagsync work and shutdown.
 	if n.state != QueuedState {
-		d.logger.Printf("BUG: runNext %q - node is at head of queue but isn't in queued state", n)
+		d.logger.Printf("BUG: runNext %q - node is at head of queue but isn't in queued state (%s); dropping it from the queue", n, n.state)
+		d.queue.Pop()
 		return true
 	}
-	if n.degree != 0 {
-		d.logger.Printf("BUG: runNext %q - expected %s to have zero deps but has %d", n, n, n.degree)
+	if n.degree > 0 {
+		d.logger.Printf("BUG: runNext %q - expected %s to have zero deps but has %d; blocking it", n, n, n.degree)
+		d.transit(n, BlockedState)
 		return true
+	}
+	if n.degree < 0 {
+		// The count is already wrong (maintain() resets it the same way). Run the
+		// node: if a dependency is still missing, the server rejects the upload
+		// with ErrObjectLinkValidation and handleMissingLinks re-links it.
+		d.logger.Printf("BUG: runNext %q - expected %s to have zero deps but has %d; resetting to 0", n, n, n.degree)
+		n.degree = 0
 	}
 
 	d.transit(n, RunningState)
@@ -526,10 +644,31 @@ func (d *DAGSync) execute(ctx context.Context, n *node) {
 	if !skipped {
 		err = try(func() error { return n.request.Execute(ctx, d.updater, d.accessor) })
 	}
-	d.Send(&executed{node: n, skipped: skipped, err: err})
+	var alreadyRemote bool
+	var probeErr error
+	var localMiss *localMissingError
+	if errors.As(err, &localMiss) && d.updater != nil {
+		if putObj, ok := n.request.(*PutObjectRequest); ok {
+			d.lock.Lock()
+			shouldProbe := d.MaxLinkBuildRetries <= 0 || n.retries >= d.MaxLinkBuildRetries
+			d.lock.Unlock()
+			if shouldProbe {
+				exists, pErr := d.probeRemoteExists(putObj.Key())
+				if exists {
+					alreadyRemote = true
+					err = nil
+				} else {
+					probeErr = pErr
+				}
+			}
+		}
+	}
+	d.Send(&executed{node: n, skipped: skipped, err: err, alreadyRemote: alreadyRemote, probeErr: probeErr})
 }
 
-// maintain iterates over the nodes and removes stale holder nodes or retry failed jobs
+// maintain iterates over the nodes and does:
+// * removes stale placeholder nodes
+// * removes nodes failed due to permission denied
 func (d *DAGSync) maintain() {
 	for _, n := range d.nodes {
 		switch n.state {
@@ -538,6 +677,28 @@ func (d *DAGSync) maintain() {
 				// moved to debug log because we haven't seen missing node issues recently, and this is now a frequent case with blobs
 				// successfully uploading and then having placeholders created when they are later referenced
 				debugLog(d.logger, "maintain %q - deleting node because it's a placeholder and has no deps or rev deps and is untouched longer than placeholder node timeout, %s", n, d.PlaceholderNodeTimeout)
+				d.delete(n)
+			}
+		case FailedState:
+			if n.isTerminal() && time.Since(n.touch) > d.terminalHoldDuration(n) {
+				debugLog(d.logger, "maintain %q - deleting terminal failed node in FailedState untouched longer than hold duration, %s", n, d.terminalHoldDuration(n))
+
+				// Clean up rev deps and also transition them to Failed.
+				for m, c := range n.revDeps {
+					m.degree -= c
+					// paranoia/defensive code: this shouldn't happen but ensuring invariants aren't nonsense
+					if m.degree < 0 {
+						debugLog(d.logger, "maintain %q - degree became negative (%d) when removing revDep on %q", m, m.degree, n)
+						m.degree = 0
+					}
+					delete(m.deps, n)
+					if m.state != FailedState {
+						d.failNodeTerminal(m, n.err, n.permissionDenied, make(map[*node]bool))
+					}
+				}
+				for m := range n.deps {
+					delete(m.revDeps, n)
+				}
 				d.delete(n)
 			}
 		}
@@ -549,6 +710,11 @@ func (d *DAGSync) delete(n *node) {
 	d.stateCounts[n.state][n.request.Type()]--
 	if n.state == RunningState {
 		d.runningCount--
+	}
+	for _, rk := range refKeys(n.request) {
+		if d.lastRefNode[rk] == n {
+			delete(d.lastRefNode, rk)
+		}
 	}
 	delete(d.nodes, n.tag)
 }
@@ -572,9 +738,14 @@ func (d *DAGSync) schedule(delay time.Duration, n *node, f func()) {
 			return
 		}
 
+		d.lock.Lock()
+		touched := initTouch != n.touch
+		currentState := n.state
+		d.lock.Unlock()
+
 		// The node's state has changed since it was scheduled, skip the task...
-		if initTouch != n.touch {
-			d.logger.Printf("Scheduled task for %s will be ignored because it is touched since it was scheduled (current-state=%s, init-state=%s)", n, n.state, initState)
+		if touched {
+			d.logger.Printf("Scheduled task for %s will be ignored because it is touched since it was scheduled (current-state=%s, init-state=%s)", n, currentState, initState)
 			return
 		}
 
@@ -648,12 +819,57 @@ func (d *DAGSync) setPriorities(n *node, priority RequestPriority) {
 func (d *DAGSync) handleNewRequest(r *newRequest) {
 	n := d.node(r.request)
 	d.setPriorities(n, r.priority)
+
+	// short-circuit if we know the request has failed terminally
+	if n.permissionDenied || (n.missingLink && hasMissingLinkDep(n)) {
+		for _, cb := range r.callbacks {
+			go cb(n.err)
+		}
+		return
+	}
+
+	// If a missing-link node is explicitly re-requested (and none of its deps are
+	// still missing), clear the terminal flag and retry immediately.
+	if n.missingLink {
+		n.missingLink = false
+		n.err = nil
+		n.retries = 0
+		n.callbacks = append([]Callback(nil), r.callbacks...)
+		if len(n.deps) == 0 {
+			// Stay in a blocking state so revDeps' degrees remain consistent.
+			d.transit(n, FailedLinkBuildState)
+			d.schedule(0, n, func() { d.linkRequest(n, false) })
+		} else {
+			d.activate(n)
+		}
+		return
+	}
+
 	n.callbacks = append(n.callbacks, r.callbacks...)
 
 	switch n.state {
 	case FailedState:
 		n.retries = 0
 		d.activate(n)
+		return
+	case FailedLinkBuildState:
+		n.retries = 0
+		n.touch = time.Now() // invalidate any pending retry timer in schedule()
+		if n.linking {
+			n.relinkPending = true
+			return
+		}
+		d.schedule(0, n, func() { d.linkRequest(n, false) })
+		return
+	case InitialLinkBuildingState:
+		if n.linking {
+			n.relinkPending = true
+		}
+		return
+	case RunningState:
+		// If a blob/object is restored while Execute is running (or probing Headers
+		// after a local read miss), record a wake-up so the stale miss does not terminate it.
+		n.relinkPending = true
 		return
 	case HolderState:
 		// continue linking
@@ -666,7 +882,7 @@ func (d *DAGSync) handleNewRequest(r *newRequest) {
 
 	if putObj, ok := n.request.(*PutObjectRequest); ok && !putObj.IsBlob() {
 		// only schedule links for objects that need I/O to calculate their links
-		d.schedule(0, n, func() { d.linkRequest(n) })
+		d.schedule(0, n, func() { d.linkRequest(n, false) })
 	} else {
 		// Shortcut links if the request does not do I/O in Links()
 		oldType := n.request.Type()
@@ -675,29 +891,148 @@ func (d *DAGSync) handleNewRequest(r *newRequest) {
 	}
 }
 
-func (d *DAGSync) linkRequest(n *node) {
+func (d *DAGSync) probeRemoteExists(key entities.Hash) (bool, error) {
+	d.lock.Lock()
+	baseCtx := d.runCtx
+	stopC := d.stopC
+	d.lock.Unlock()
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if err := baseCtx.Err(); err != nil {
+		return false, err
+	}
+	if d.stopped.Load() {
+		return false, context.Canceled
+	}
+	select {
+	case d.headerProbeSem <- struct{}{}:
+		defer func() { <-d.headerProbeSem }()
+	case <-baseCtx.Done():
+		return false, baseCtx.Err()
+	case <-stopC:
+		return false, context.Canceled
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
+	defer cancel()
+	hdrs, err := d.updater.Headers(ctx, []remote.Hash{key})
+	if err != nil {
+		return false, err
+	}
+	if len(hdrs) != 1 {
+		return false, fmt.Errorf("unexpected header count %d for %s", len(hdrs), key)
+	}
+	return !hdrs[0].IsEmpty(), nil
+}
+
+func (d *DAGSync) linkRequest(n *node, checkRemote bool) {
+	d.lock.Lock()
+	if d.nodes[n.tag] != n || n.isTerminal() || (n.state != HolderState && n.state != InitialLinkBuildingState && n.state != FailedLinkBuildState) {
+		d.lock.Unlock()
+		return
+	}
+	if n.linking {
+		n.relinkPending = true
+		d.lock.Unlock()
+		return
+	}
+	n.linking = true
 	oldType := n.request.Type()
+	d.lock.Unlock()
+
 	links, err := n.request.Links(d.accessor)
-	d.Send(&requestLinked{node: n, links: links, err: err, oldType: oldType})
+	alreadyRemote := false
+	var probeErr error
+	if checkRemote && entities.IsNotExist(err) && d.updater != nil {
+		if putObj, ok := n.request.(*PutObjectRequest); ok {
+			exists, pErr := d.probeRemoteExists(putObj.Key())
+			if exists {
+				alreadyRemote = true
+				err = nil
+			} else {
+				probeErr = pErr
+			}
+		}
+	}
+	d.Send(&requestLinked{node: n, links: links, err: err, oldType: oldType, alreadyRemote: alreadyRemote, probeErr: probeErr})
 }
 
 func (d *DAGSync) handleRequestLinked(r *requestLinked) {
 	n, links, err := r.node, r.links, r.err
 
-	if err != nil {
-		d.logger.Printf("failed to load links node %q, request %s (retried=%d), err: %s", n, n.request, n.retries, err)
-		n.retries++
-		d.transit(n, FailedLinkBuildState)
-		d.schedule(d.failedNodeCooldown(n), n, func() { d.linkRequest(n) })
+	relink := n.relinkPending
+	n.linking = false
+	n.relinkPending = false
+
+	if d.nodes[n.tag] != n || n.isTerminal() || (n.state != HolderState && n.state != InitialLinkBuildingState && n.state != FailedLinkBuildState) {
 		return
 	}
 
-	// If the type changed during link resolution, update the metrics for the current state.
+	// Update type metrics after the stale-state guard so late messages cannot skew stateCounts.
 	oldType := r.oldType
 	newType := n.request.Type()
 	if newType != oldType {
 		d.stateCounts[n.state][oldType]--
 		d.stateCounts[n.state][newType]++
+	}
+
+	if r.alreadyRemote {
+		d.detachNodeEdges(n, true)
+		d.delete(n)
+		d.executedCallback(n, nil)
+		return
+	}
+
+	wasBlocking := n.state.blocksParents()
+
+	if err != nil {
+		if isPermissionDenied(err) {
+			d.failNodePermissionDenied(n, err, make(map[*node]bool))
+			return
+		}
+		if relink {
+			// A wake-up arrived while this attempt was in flight; ignore the stale failure and retry once.
+			n.retries = 0
+			if !wasBlocking {
+				d.linkRevDeps(n)
+			}
+			d.transit(n, FailedLinkBuildState)
+			d.schedule(0, n, func() { d.linkRequest(n, false) })
+			return
+		}
+		if r.probeErr != nil {
+			if isPermissionDenied(r.probeErr) {
+				d.failNodePermissionDenied(n, r.probeErr, make(map[*node]bool))
+				return
+			}
+			// Remote reachability could not be confirmed; keep blocking parents and
+			// retry the probe with backoff instead of expiring or discarding refs.
+			d.logger.Printf("failed to probe remote headers for node %q, request %s (retried=%d), err: %s", n, n.request, n.retries, r.probeErr)
+			n.retries++
+			if !wasBlocking {
+				d.linkRevDeps(n)
+			}
+			d.transit(n, FailedLinkBuildState)
+			d.schedule(d.failedNodeCooldown(n), n, func() { d.linkRequest(n, true) })
+			return
+		}
+		d.logger.Printf("failed to load links node %q, request %s (retried=%d), err: %s", n, n.request, n.retries, err)
+		n.retries++
+		// Non-ErrNotExist errors (e.g. corrupt decode or local I/O) are also bounded
+		// and expired here so they cannot hold parents in BlockedState forever; the
+		// original err is preserved and remote Headers is only probed on ErrNotExist.
+		if d.MaxLinkBuildRetries > 0 && n.retries > d.MaxLinkBuildRetries {
+			d.failNodeMissingLink(n, err, make(map[*node]bool))
+			return
+		}
+		if !wasBlocking {
+			d.linkRevDeps(n)
+		}
+		d.transit(n, FailedLinkBuildState)
+		// Probe remote once the retry cap is reached (or every retry if unbounded) to avoid redundant RPCs.
+		checkRemote := d.MaxLinkBuildRetries <= 0 || n.retries >= d.MaxLinkBuildRetries
+		d.schedule(d.failedNodeCooldown(n), n, func() { d.linkRequest(n, checkRemote) })
+		return
 	}
 
 	n.retries = 0
@@ -711,14 +1046,65 @@ func (d *DAGSync) handleRequestLinked(r *requestLinked) {
 		}
 		m := d.node(NewObjectRequest(link))
 		d.addDependency(n, m)
-	}
-	for m, c := range n.revDeps {
-		m.degree += c
-		if m.degree == c && (m.state == QueuedState || m.state == FixingLinkValidationState) {
-			d.transit(m, BlockedState)
+		if d.nodes[n.tag] != n || n.isTerminal() {
+			return
 		}
 	}
+	// Serialize updates to the same ref so a newer update cannot execute before an older one.
+	for _, rk := range refKeys(n.request) {
+		if prev := d.lastRefNode[rk]; prev != nil && prev != n && d.nodes[prev.tag] == prev {
+			if n.refPrevs == nil {
+				n.refPrevs = make(map[string]*node)
+			}
+			n.refPrevs[rk] = prev
+			d.addDependency(n, prev)
+			if d.nodes[n.tag] != n || n.isTerminal() {
+				return
+			}
+		}
+		d.lastRefNode[rk] = n
+	}
+
+	if !wasBlocking {
+		d.linkRevDeps(n)
+	}
 	d.activate(n)
+}
+
+func (d *DAGSync) cleanupNodeEdges(n *node, wakeMissingLink bool) {
+	debugLog(d.logger, "execute for %q, going to lower degree of rev deps", n)
+	for m, c := range n.revDeps {
+		if m.deps[n] != c {
+			d.logger.Printf("BUG: execute - %s has a deps link to %s but revs do not match (%d != %d)", m, n, m.deps[n], c)
+		}
+		m.degree -= c
+		debugLog(d.logger, "execute lowering %q degree by %d because %q executed. degree after: %d", m, c, n, m.degree)
+		m.deps[n] -= c
+		if m.deps[n] == 0 {
+			delete(m.deps, n)
+		}
+		if m.degree == 0 && m.state == BlockedState {
+			d.transit(m, QueuedState)
+		} else if wakeMissingLink && m.state == FailedState && m.missingLink && !m.permissionDenied && !hasMissingLinkDep(m) {
+			// A missing child succeeded before this parent expired; reactivate the parent
+			// (dropping already-fired callbacks) so recovery cascades up the DAG.
+			m.missingLink = false
+			m.err = nil
+			m.retries = 0
+			m.callbacks = nil
+			d.activate(m)
+		}
+	}
+	for m, c := range n.deps {
+		if m.revDeps[n] != c {
+			d.logger.Printf("BUG: execute - %s has a revDeps link to %s but revs do not match (%d != %d)", m, n, m.revDeps[n], c)
+		}
+		m.revDeps[n] -= c
+		debugLog(d.logger, "execute lowering (%s).revDeps[%s] by %d because %q executed. m.revDeps[n] after: %d", m, n, c, n, m.revDeps[n])
+		if m.revDeps[n] == 0 {
+			delete(m.revDeps, n)
+		}
+	}
 }
 
 func (d *DAGSync) handleExecuted(e *executed) {
@@ -737,8 +1123,18 @@ func (d *DAGSync) handleExecuted(e *executed) {
 		return
 	}
 
+	relink := n.relinkPending
+	n.relinkPending = false
+
+	if e.alreadyRemote {
+		d.cleanupNodeEdges(n, true)
+		d.delete(n)
+		d.executedCallback(n, nil)
+		return
+	}
+
 	if err != nil {
-		d.handleFailedExec(n, err)
+		d.handleFailedExec(n, err, e.probeErr, relink)
 		return
 	}
 
@@ -749,40 +1145,180 @@ func (d *DAGSync) handleExecuted(e *executed) {
 		}
 	}
 
-	debugLog(d.logger, "execute for %q, going to lower degree of rev deps", n)
-	for m, c := range n.revDeps {
-		if m.deps[n] != c {
-			d.logger.Printf("BUG: execute - %s has a deps link to %s but revs do not match (%d != %d)", m, n, m.deps[n], c)
-		}
-		m.degree -= c
-		debugLog(d.logger, "execute lowering %q degree by %d because %q executed. degree after: %d", m, c, n, m.degree)
-		m.deps[n] -= c
-		if m.deps[n] == 0 {
-			delete(m.deps, n)
-		}
-		if m.degree == 0 && m.state == BlockedState {
-			d.transit(m, QueuedState)
-		}
-	}
-	for m, c := range n.deps {
-		if m.revDeps[n] != c {
-			d.logger.Printf("BUG: execute - %s has a revDeps link to %s but revs do not match (%d != %d)", m, n, m.revDeps[n], c)
-		}
-		m.revDeps[n] -= c
-		debugLog(d.logger, "execute lowering (%s).revDeps[%s] by %d because %q executed. m.revDeps[n] after: %d", m, n, c, n, m.revDeps[n])
-		if m.revDeps[n] == 0 {
-			delete(m.revDeps, n)
-		}
-	}
+	d.cleanupNodeEdges(n, !skipped)
 	d.delete(n)
 	d.executedCallback(n, nil)
 }
 
-func (d *DAGSync) handleFailedExec(n *node, err error) {
+func isPermissionDenied(err error) bool {
+	if err == nil {
+		return false
+	}
+	if s, ok := status.FromError(err); ok && s.Code() == codes.PermissionDenied {
+		return true
+	}
+	var permErr *remote.ErrPermissionDenied
+	return errors.As(err, &permErr)
+}
+
+func (d *DAGSync) terminalHoldDuration(n *node) time.Duration {
+	if n.permissionDenied {
+		return d.HoldDeniedDuration
+	}
+	return d.HoldMissingLinkDuration
+}
+
+func (d *DAGSync) linkRevDeps(n *node) {
+	for m, c := range n.revDeps {
+		m.degree += c
+		if m.degree == c && (m.state == QueuedState || m.state == FixingLinkValidationState) {
+			d.transit(m, BlockedState)
+		}
+	}
+}
+
+func (d *DAGSync) failNodePermissionDenied(n *node, err error, visited map[*node]bool) {
+	d.failNodeTerminal(n, err, true, visited)
+}
+
+func (d *DAGSync) failNodeMissingLink(n *node, err error, visited map[*node]bool) {
+	if err != nil && !errors.Is(err, ErrLinkBuildFailed) {
+		err = fmt.Errorf("%w: %w", ErrLinkBuildFailed, err)
+	}
+	d.failNodeTerminal(n, err, false, visited)
+}
+
+// detachNodeEdges drops edges for n, decrementing parent degrees only if n was counted in them.
+func (d *DAGSync) detachNodeEdges(n *node, wakeMissingLink bool) {
+	if n.state.blocksParents() {
+		d.cleanupNodeEdges(n, wakeMissingLink)
+		return
+	}
+	for m, c := range n.revDeps {
+		m.deps[n] -= c
+		if m.deps[n] == 0 {
+			delete(m.deps, n)
+		}
+	}
+	for m, c := range n.deps {
+		m.revDeps[n] -= c
+		if m.revDeps[n] == 0 {
+			delete(m.revDeps, n)
+		}
+	}
+}
+
+// bridgeRefChain reconnects same-ref predecessors to successors and restores
+// lastRefNode when a failed ref node is removed while earlier updates for the
+// same ref are still in flight.
+func (d *DAGSync) bridgeRefChain(n *node) {
+	for rk, prev := range n.refPrevs {
+		if prev == nil || d.nodes[prev.tag] != prev {
+			delete(n.refPrevs, rk)
+		}
+	}
+	for rev := range n.revDeps {
+		if d.nodes[rev.tag] != rev {
+			continue
+		}
+		for rk, rp := range rev.refPrevs {
+			if rp != n {
+				continue
+			}
+			if prev := n.refPrevs[rk]; prev != nil {
+				rev.refPrevs[rk] = prev
+				if rev.deps[prev] == 0 {
+					d.addDependency(rev, prev)
+				}
+			} else {
+				delete(rev.refPrevs, rk)
+			}
+		}
+	}
+	for rk, prev := range n.refPrevs {
+		if d.lastRefNode[rk] == n {
+			d.lastRefNode[rk] = prev
+		}
+	}
+}
+
+func (d *DAGSync) failNodeTerminal(n *node, err error, permissionDenied bool, visited map[*node]bool) {
+	if visited[n] || n.permissionDenied || (!permissionDenied && n.missingLink) {
+		return
+	}
+	visited[n] = true
+	debugLog(d.logger, "stopping retry of %s and its revdeps (permissionDenied=%t): %v", n, permissionDenied, err)
+
+	if permissionDenied {
+		n.permissionDenied = true
+	} else {
+		n.missingLink = true
+	}
+	n.err = err
+
+	if !permissionDenied && len(refKeys(n.request)) > 0 {
+		// Ref updates do not need to be retained in FailedState on a missing link:
+		// holding or propagating them would poison newer healthy updates on the same ref.
+		d.bridgeRefChain(n)
+		d.detachNodeEdges(n, false)
+		d.transit(n, FailedState)
+		d.delete(n)
+		d.executedCallback(n, err)
+		return
+	}
+
+	// If the node was not previously counted in revDeps degrees, increment them
+	// so they match n transitioning to FailedState (where blocksParents() == true).
+	if !n.state.blocksParents() {
+		d.linkRevDeps(n)
+	}
+
+	for m := range n.revDeps {
+		d.failNodeTerminal(m, err, permissionDenied, visited)
+	}
+
+	d.transit(n, FailedState)
+	d.executedCallback(n, err)
+}
+
+func (d *DAGSync) handleFailedExec(n *node, err error, probeErr error, relink bool) {
+	if isPermissionDenied(err) {
+		d.failNodePermissionDenied(n, err, make(map[*node]bool))
+		return
+	}
 	n.retries++
 	var linkErr *remote.ErrObjectLinkValidation
+	var mismatchErr *remote.ErrRefMismatch
+	var tooLargeErr *remote.ErrMessageTooLarge
+	var localMiss *localMissingError
 	if errors.As(err, &linkErr) && len(linkErr.MissingLinks) > 0 {
 		d.handleMissingLinks(n, linkErr)
+		if d.nodes[n.tag] != n || n.isTerminal() {
+			return
+		}
+	} else if errors.As(err, &mismatchErr) || errors.As(err, &tooLargeErr) {
+		d.cleanupNodeEdges(n, false)
+		d.delete(n)
+	} else if errors.As(err, &localMiss) {
+		if relink {
+			n.retries = 0
+			d.transit(n, FailedState)
+			d.activate(n)
+			return
+		}
+		if isPermissionDenied(probeErr) {
+			d.failNodePermissionDenied(n, probeErr, make(map[*node]bool))
+			return
+		}
+		if probeErr != nil {
+			d.logger.Printf("failed to probe remote headers for node %q, request %s (retried=%d), err: %s", n, n.request, n.retries-1, probeErr)
+		} else if d.MaxLinkBuildRetries > 0 && n.retries > d.MaxLinkBuildRetries {
+			d.failNodeMissingLink(n, localMiss.err, make(map[*node]bool))
+			return
+		}
+		err = localMiss.err
+		d.transit(n, FailedState)
+		d.schedule(d.failedNodeCooldown(n), n, func() { d.Send(&retryFailedNode{n}) })
 	} else {
 		d.transit(n, FailedState)
 		d.schedule(d.failedNodeCooldown(n), n, func() { d.Send(&retryFailedNode{n}) })
@@ -792,6 +1328,13 @@ func (d *DAGSync) handleFailedExec(n *node, err error) {
 
 func (d *DAGSync) handleRetryFailedNode(r *retryFailedNode) {
 	n := r.node
+	// The retry was scheduled when n failed. A newRequest for the same object
+	// may have re-activated n since then, or n may have been deleted. Activating
+	// it again would run it twice and lower its parents' degree twice.
+	if d.nodes[n.tag] != n || n.state != FailedState {
+		debugLog(d.logger, "ignoring stale retry for %q in %s state", n, n.state)
+		return
+	}
 	d.activate(n)
 }
 
@@ -800,6 +1343,11 @@ func (d *DAGSync) handleRetryFailedNode(r *retryFailedNode) {
 // It's ok for nodes to be linked multiple times because we count links. Sometimes this is
 // a real use case like a dir containing 2 files with the same content.
 func (d *DAGSync) addDependency(n, m *node) {
+	if m.permissionDenied {
+		d.failNodePermissionDenied(n, m.err, make(map[*node]bool))
+		return
+	}
+
 	d.setPriorities(m, n.priority.priority)
 
 	if n.deps == nil {
@@ -810,11 +1358,15 @@ func (d *DAGSync) addDependency(n, m *node) {
 	}
 	m.revDeps[n]++
 	n.deps[m]++
-	if m.state.IsLinked() {
+	if m.state.blocksParents() {
 		n.degree++
 		if n.degree > 0 && n.state == QueuedState {
 			d.transit(n, BlockedState)
 		}
+	}
+	// Propagate after inserting the edge so hasMissingLinkDep sees m while it is held in FailedState.
+	if m.missingLink {
+		d.failNodeMissingLink(n, m.err, make(map[*node]bool))
 	}
 }
 
@@ -827,6 +1379,9 @@ func (d *DAGSync) handleMissingLinks(n *node, linkErr *remote.ErrObjectLinkValid
 		m := d.node(newReq)
 		// it's ok to call this even if there is already a dependency link between the nodes
 		d.addDependency(n, m)
+		if d.nodes[n.tag] != n || n.isTerminal() {
+			return
+		}
 
 		// if node m isn't in holder state, it is already in the graph but probably just wasn't properly
 		// linked to the current node
@@ -841,7 +1396,10 @@ func (d *DAGSync) handleMissingLinks(n *node, linkErr *remote.ErrObjectLinkValid
 
 func (d *DAGSync) Start(ctx context.Context) {
 	d.stopped.Store(false)
+	d.lock.Lock()
+	d.runCtx = ctx
 	d.stopC = make(chan struct{})
+	d.lock.Unlock()
 
 	d.pendingJobs.Add(1)
 	go func() {
@@ -875,6 +1433,9 @@ func (d *DAGSync) Start(ctx context.Context) {
 //
 // The lock should be acquired before this function is called.
 func (d *DAGSync) activate(n *node) {
+	if n.isTerminal() {
+		return
+	}
 	if n.degree == 0 {
 		debugLog(d.logger, "activate sending node %q to queued state becuase it has degree 0", n)
 		d.transit(n, QueuedState)
@@ -914,17 +1475,33 @@ func (d *DAGSync) PutRefs(server string, project string, refs []entities.RefHash
 	return r
 }
 
+func (d *DAGSync) XchgRef(server string, project string, ref string, desired, current entities.Hash, callbacks ...Callback) fmt.Stringer {
+	return d.XchgRefs(server, project, []entities.RefXchg{
+		{
+			Ref:     ref,
+			Current: current,
+			Desired: desired,
+		},
+	}, callbacks...)
+}
+
+func (d *DAGSync) XchgRefs(server string, project string, refs []entities.RefXchg, callbacks ...Callback) fmt.Stringer {
+	r := &XchgRefsRequest{server: server, project: project, refs: refs}
+	d.Send(&newRequest{request: r, callbacks: callbacks})
+	return r
+}
+
 func (d *DAGSync) Phony(priority RequestPriority, objects []entities.Hash, callback Callback) fmt.Stringer {
 	r := &PhonyRequest{links: objects}
 	d.Send(&newRequest{request: r, priority: priority, callbacks: []Callback{callback}})
 	return r
 }
 
-// idle() returns true iff every node is in a placeholder
-func (d *DAGSync) idle() bool {
-	d.lock.Lock()
-	defer d.lock.Unlock()
+type WaitResult = protocol.WaitResult
 
+// idleLocked returns true iff dagsync has no active work in flight.
+// d.lock must be held by caller.
+func (d *DAGSync) idleLocked() bool {
 	if d.stopped.Load() {
 		return true
 	}
@@ -950,27 +1527,22 @@ func (d *DAGSync) countNodesInState(s NodeState) int64 {
 	return sum
 }
 
-// Wait() returns when dagsync is idle or the timeoutDuration is reached.
-// It returns error if there are any broken entries after the dagsync is idle.
-func (d *DAGSync) Wait(timeoutDuration time.Duration) error {
-	if err := d.waitForIdle(timeoutDuration); err != nil {
-		return err
-	}
-
+func (d *DAGSync) snapshotWaitResult() WaitResult {
 	d.lock.Lock()
-	fails := d.countNodesInState(FailedState)
-	blockeds := d.countNodesInState(BlockedState)
-	d.lock.Unlock()
+	defer d.lock.Unlock()
 
-	if fails > 0 || blockeds > 0 {
-		return fmt.Errorf("dagsync is idle but there are %d failed and %d blocked nodes", fails, blockeds)
+	return WaitResult{
+		Idle:    d.idleLocked(),
+		Blocked: d.countNodesInState(BlockedState),
+		Failed:  d.countNodesInState(FailedState),
 	}
-	return nil
 }
 
-func (d *DAGSync) waitForIdle(timeoutDuration time.Duration) error {
-	if d.idle() {
-		return nil
+// Wait() returns when dagsync is idle or the timeoutDuration is reached,
+// reporting whether dagsync is idle along with the number of blocked and failed nodes.
+func (d *DAGSync) Wait(timeoutDuration time.Duration) WaitResult {
+	if res := d.snapshotWaitResult(); res.Idle {
+		return res
 	}
 
 	timeoutTime := time.Now().Add(timeoutDuration)
@@ -980,12 +1552,9 @@ func (d *DAGSync) waitForIdle(timeoutDuration time.Duration) error {
 	for {
 		t := <-ticker.C
 
-		if d.idle() {
-			return nil
-		}
-
-		if t.After(timeoutTime) {
-			return errors.New("timeout waiting for dagsync to be idle")
+		res := d.snapshotWaitResult()
+		if res.Idle || t.After(timeoutTime) {
+			return res
 		}
 	}
 }

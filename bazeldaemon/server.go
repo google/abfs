@@ -501,7 +501,7 @@ func (s *Server) actionToBuild(actionDigest string) (*BuildExec, error) {
 		RSP:        "",
 		EnvVars:    binding.Hash{}, //FIXME implement
 	}
-	if err := evalReq.Encode(); err != nil {
+	if err := evalReq.ComputeHash(); err != nil {
 		return nil, err
 	}
 	return &BuildExec{
@@ -641,7 +641,7 @@ func (s *Server) execution(root string, build *BuildExec) (*binding.EvalResponse
 		// FIXME add Deletes
 	}
 	resp.RunInfo.RunDuration = time.Since(start).Seconds()
-	if err := resp.Encode(); err != nil {
+	if _, err := resp.EncodeBytes(); err != nil {
 		return nil, err
 	}
 
@@ -731,7 +731,7 @@ func (s *Server) actionResultToEvalResp(build *BuildExec, actionResult *re.Actio
 		Stderr:      string(actionResult.StderrRaw),
 		WritePatch:  writePatch,
 	}
-	if err := evalResp.Encode(); err != nil {
+	if _, err := evalResp.EncodeBytes(); err != nil {
 		return nil, err
 	}
 	return evalResp, nil
@@ -829,10 +829,10 @@ func (s *Server) evalToActionResult(evalResp *binding.EvalResponse, build *Build
 		StdoutRaw:               []byte(stdoutInline),
 		StderrRaw:               []byte(stderrInline),
 		OutputFiles:             outputFiles,
-		OutputFileSymlinks:      []*re.OutputSymlink{},
+		OutputFileSymlinks:      []*re.OutputSymlink{}, //nolint:staticcheck // REAPI v2.0 compat
 		OutputSymlinks:          outputSyms,
 		OutputDirectories:       outputDirectories,
-		OutputDirectorySymlinks: []*re.OutputSymlink{},
+		OutputDirectorySymlinks: []*re.OutputSymlink{}, //nolint:staticcheck // REAPI v2.0 compat
 	}
 	if !stdoutHash.IsZero() {
 		result.StdoutDigest = &re.Digest{
@@ -918,8 +918,10 @@ func (s *Server) handleExecution(ctx context.Context, build *BuildExec) (*longru
 	evalResp, err := s.execution(execRoot, build)
 	if err != nil {
 		// Temporarily persist for debugging.
-		if err := s.store.PutObject(ctx, build.evalReq.Hash, build.evalReq.Encoded); err != nil {
-			log.Printf("failed to persist eval-req=%s: %v", build.evalReq.Hash, err)
+		if encoded, encErr := build.evalReq.EncodeBytes(); encErr == nil {
+			if err := s.store.PutObject(ctx, build.evalReq.Hash, encoded); err != nil {
+				log.Printf("failed to persist eval-req=%s: %v", build.evalReq.Hash, err)
+			}
 		}
 		return nil, err
 	}
@@ -952,10 +954,18 @@ func (s *Server) handleExecution(ctx context.Context, build *BuildExec) (*longru
 
 func (s *Server) addCacheEntry(ctx context.Context, evalReq *binding.EvalRequest, evalResp *binding.EvalResponse) error {
 	targets := strings.Join(evalReq.Targets, ",")
-	if err := s.store.PutObject(ctx, evalReq.Hash, evalReq.Encoded); err != nil {
+	evalReqBytes, err := evalReq.EncodeBytes()
+	if err != nil {
 		return err
 	}
-	if err := s.store.PutObject(ctx, evalResp.Hash, evalResp.Encoded); err != nil {
+	if err := s.store.PutObject(ctx, evalReq.Hash, evalReqBytes); err != nil {
+		return err
+	}
+	evalRespBytes, err := evalResp.EncodeBytes()
+	if err != nil {
+		return err
+	}
+	if err := s.store.PutObject(ctx, evalResp.Hash, evalRespBytes); err != nil {
 		return err
 	}
 	if evalResp.ExitCode != 0 {

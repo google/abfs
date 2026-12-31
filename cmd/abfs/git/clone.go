@@ -21,6 +21,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/pflag"
 
@@ -71,7 +72,7 @@ func (c *cloneCmd) checkArgs(fl *pflag.FlagSet) error {
 		return clierr.CLIErr("You must specify a repository to clone.")
 	case 1:
 		c.RemoteRepo = fl.Arg(0)
-		c.Directory = filepath.Base(c.RemoteRepo)
+		c.Directory = gitURLBasename(c.RemoteRepo)
 	case 2:
 		c.RemoteRepo = fl.Arg(0)
 		c.Directory = fl.Arg(1)
@@ -197,4 +198,16 @@ func normalizePath(p string) (string, error) {
 		return filepath.Rel(pwd, p)
 	}
 	return p, nil
+}
+
+// gitUrlBasename derives the target directory name from a repository URL
+// when omitted by the user. We attempt to match the behaviour of upstream git:
+// https://github.com/git/git/blob/v2.56.0/dir.c#L3277-L3389
+//
+// e.g. abfs git clone https://chromium.googlesource.com/chromium/src.git => clone to src
+func gitURLBasename(repo string) string {
+	repo = strings.TrimSuffix(repo, "/")
+	repo = strings.TrimSuffix(repo, ".git")
+	repo = strings.TrimSuffix(repo, "/")
+	return filepath.Base(repo)
 }

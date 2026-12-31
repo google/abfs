@@ -83,3 +83,39 @@ func TestBool(t *testing.T) {
 		require.True(t, *o1.feature2)
 	})
 }
+
+func TestBoolNegated(t *testing.T) {
+	newFS := func() (*pflag.FlagSet, **bool) {
+		feature := new(*bool)
+		fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+		OptBool(fs, feature, "feature", "f", "Use feature")
+		OptBoolNegated(fs, feature, "no-feature", "", "Do not use feature")
+		return fs, feature
+	}
+
+	tests := []struct {
+		name string
+		args []string
+		want *bool
+	}{
+		{name: "empty", args: nil, want: nil},
+		{name: "negated", args: []string{"--no-feature"}, want: ptr(false)},
+		{name: "negated equal true", args: []string{"--no-feature=true"}, want: ptr(false)},
+		{name: "negated equal false", args: []string{"--no-feature=false"}, want: ptr(true)},
+		{name: "last wins positive", args: []string{"--no-feature", "-f"}, want: ptr(true)},
+		{name: "last wins negated", args: []string{"-f", "--no-feature"}, want: ptr(false)},
+		{name: "unset with empty text", args: []string{"--no-feature", "--no-feature="}, want: nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, feature := newFS()
+			require.NoError(t, fs.Parse(tc.args))
+			require.Empty(t, fs.Args())
+			require.Equal(t, tc.want, *feature)
+		})
+	}
+}
+
+func ptr[T any](v T) *T {
+	return &v
+}

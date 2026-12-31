@@ -16,8 +16,12 @@ package workspaces
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/google/abfs/binding"
 	"github.com/google/abfs/shared/cacheman/client"
@@ -26,10 +30,16 @@ import (
 	"github.com/google/abfs/shared/user"
 )
 
+var (
+	ErrWorkspaceUUIDMismatch    = errors.New("workspace UUID mismatch")
+	ErrWorkspaceHasActiveMounts = errors.New("workspace has active mounts")
+)
+
 type Workspaces struct {
 	User     string
 	Store    entities.CASStore
 	Cacheman *client.Client
+	XchgRef  func(ctx context.Context, wsName string, hash, prevHash entities.Hash) error
 }
 
 func userName() string {
@@ -63,7 +73,7 @@ func (s *Workspaces) wsRef(wsName string) string {
 
 func (s *Workspaces) List() (map[string]entities.Hash, error) {
 	prefix := s.wsRef("")
-	refs, err := s.Store.SearchRefs(entities.ABFSMetaServer, entities.ABFSMetaProject, prefix, 0)
+	refs, err := s.Store.SearchRefs(context.Background(), entities.ABFSMetaServer, entities.ABFSMetaProject, prefix, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -76,9 +86,12 @@ func (s *Workspaces) List() (map[string]entities.Hash, error) {
 	return result, nil
 }
 
-func (s *Workspaces) SnapshotHash(wsName string) (entities.Hash, error) {
+func (s *Workspaces) SnapshotHash(ctx context.Context, wsName string) (entities.Hash, error) {
+	if err := ctx.Err(); err != nil {
+		return entities.Hash{}, err
+	}
 	ref := s.wsRef(wsName)
-	refs, err := s.Store.GetRefs(entities.ABFSMetaServer, entities.ABFSMetaProject, []string{ref})
+	refs, err := s.Store.GetRefs(ctx, entities.ABFSMetaServer, entities.ABFSMetaProject, []string{ref})
 	if err != nil {
 		return entities.Hash{}, fmt.Errorf("failed to get workspace %s: %w", wsName, err)
 	}
@@ -88,40 +101,38 @@ func (s *Workspaces) SnapshotHash(wsName string) (entities.Hash, error) {
 	return refs[0], nil
 }
 
-func (s *Workspaces) PutSnapshotHash(wsName string, hash, prevHash entities.Hash) error {
-	if !hash.IsZero() {
-		if err := s.Cacheman.WaitFor(0, 1.0, []entities.Hash{hash}); err != nil {
-			return err
-		}
+func (s *Workspaces) PutSnapshotHash(ctx context.Context, wsName string, hash, prevHash entities.Hash) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-
-	if !prevHash.IsZero() {
-		refs, err := s.Cacheman.GetRefs(entities.ABFSMetaServer, entities.ABFSMetaProject, []string{s.wsRef(wsName)})
-		if err != nil {
-			return err
-		}
-		if refs[0] != prevHash {
-			return fmt.Errorf("cannot update workspace %s to %s, because it has been updated to %s while processing", wsName, hash, refs[0])
-		}
+	if s.XchgRef != nil {
+		return s.XchgRef(ctx, wsName, hash, prevHash)
 	}
-	return s.Cacheman.PutRefs(entities.ABFSMetaServer, entities.ABFSMetaProject, []entities.RefHash{
-		{
-			Ref:  s.wsRef(wsName),
-			Hash: hash,
-		},
-	}, true)
+	return s.Cacheman.XchgRef(ctx, entities.ABFSMetaServer, entities.ABFSMetaProject, s.wsRef(wsName), hash, prevHash, true)
 }
 
 func (s *Workspaces) PutWSSnapshot(ctx context.Context, wsName string, wsSnap *binding.WSSnapshot, prevHash entities.Hash) error {
-	if err := wsSnap.Encode(); err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	encoded, err := wsSnap.EncodeBytes()
+	if err != nil {
 		return err
 	}
 
-	if err := s.Store.PutObject(ctx, wsSnap.Hash, wsSnap.Encoded); err != nil {
+	return s.putEncodedWSSnapshot(ctx, wsName, wsSnap.Hash, encoded, prevHash)
+}
+
+func (s *Workspaces) putEncodedWSSnapshot(ctx context.Context, wsName string, hash entities.Hash, encoded []byte, prevHash entities.Hash) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	if err := s.PutSnapshotHash(wsName, wsSnap.Hash, prevHash); err != nil {
+	if err := s.Store.PutObject(ctx, hash, encoded); err != nil {
+		return err
+	}
+
+	if err := s.PutSnapshotHash(ctx, wsName, hash, prevHash); err != nil {
 		return err
 	}
 
@@ -129,35 +140,86 @@ func (s *Workspaces) PutWSSnapshot(ctx context.Context, wsName string, wsSnap *b
 }
 
 func (s *Workspaces) FetchWSSnapshot(ctx context.Context, wsName string) (*binding.WSSnapshot, error) {
-	hash, err := s.SnapshotHash(wsName)
+	hash, err := s.SnapshotHash(ctx, wsName)
 	if err != nil {
 		return nil, err
 	}
-	return s.FetchSnapshotByHash(ctx, hash)
+	snap, err := s.FetchSnapshotByHash(ctx, hash)
+	if err != nil {
+		return nil, fmt.Errorf("workspace %q: %w", wsName, err)
+	}
+	return snap, nil
 }
 
 func (s *Workspaces) FetchSnapshotByHash(ctx context.Context, hash entities.Hash) (*binding.WSSnapshot, error) {
-	return binding.FetchObject[binding.WSSnapshot](ctx, s.Store, hash)
+	snap, err := binding.FetchObject[binding.WSSnapshot](ctx, s.Store, hash)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch snapshot %s: %w", hash, err)
+	}
+	return snap, nil
 }
 
-func (s *Workspaces) Remove(wsName string, prevHash entities.Hash) error {
-	return s.PutSnapshotHash(wsName, entities.ZeroHash, prevHash)
+func FormatActiveMountsError(wsName string, mounts []binding.WSMount) error {
+	desc := make([]string, 0, len(mounts))
+	for _, m := range mounts {
+		desc = append(desc, m.HostPath())
+	}
+	return fmt.Errorf("%w: workspace %s is currently mounted at %s", ErrWorkspaceHasActiveMounts, wsName, strings.Join(desc, ", "))
+}
+
+func (s *Workspaces) Remove(ctx context.Context, wsName string, prevHash entities.Hash, force bool) error {
+	return s.RemoveWithUUID(ctx, wsName, "", prevHash, force)
+}
+
+func (s *Workspaces) RemoveWithUUID(ctx context.Context, wsName, expectedUUID string, prevHash entities.Hash, force bool) error {
+	if prevHash.IsZero() {
+		h, err := s.SnapshotHash(ctx, wsName)
+		if err != nil {
+			if entities.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		prevHash = h
+	}
+	if !force || expectedUUID != "" {
+		wsSnap, err := s.FetchSnapshotByHash(ctx, prevHash)
+		if err != nil {
+			if !force || !entities.IsNotExist(err) {
+				return err
+			}
+		} else {
+			if expectedUUID != "" && wsSnap.UUID != "" && wsSnap.UUID != expectedUUID {
+				return fmt.Errorf("%w: workspace %s mount has %q, remote has %q", ErrWorkspaceUUIDMismatch, wsName, expectedUUID, wsSnap.UUID)
+			}
+			if !force {
+				if active := wsSnap.ActiveMounts(time.Now()); len(active) > 0 {
+					return FormatActiveMountsError(wsName, active)
+				}
+			}
+		}
+	}
+	return s.PutSnapshotHash(ctx, wsName, entities.ZeroHash, prevHash)
 }
 
 func (s *Workspaces) Resolve(paths []string) error {
 	panic("unimplemented")
 }
 
-func (s *Workspaces) Clone(name string, newWS string) error {
-	hash, err := s.SnapshotHash(name)
+func (s *Workspaces) Clone(ctx context.Context, name string, newWS string) error {
+	hash, err := s.SnapshotHash(ctx, name)
 	if err != nil {
 		if entities.IsNotExist(err) {
 			return clierr.CLIErr("Workspace %s does not exist.", name)
 		}
 		return err
 	}
+	wsSnap, err := s.FetchSnapshotByHash(ctx, hash)
+	if err != nil {
+		return fmt.Errorf("workspace %q: %w", name, err)
+	}
 
-	if _, err := s.SnapshotHash(newWS); err != nil {
+	if _, err := s.SnapshotHash(ctx, newWS); err != nil {
 		if !entities.IsNotExist(err) {
 			return err
 		}
@@ -165,5 +227,16 @@ func (s *Workspaces) Clone(name string, newWS string) error {
 		return clierr.CLIErr("Workspace %s already exists.", newWS)
 	}
 
-	return s.PutSnapshotHash(newWS, hash, entities.ZeroHash)
+	version := wsSnap.Version
+	if version == "" {
+		version = binding.CurrentWSSnapshotVersion
+	}
+	clonedSnap := &binding.WSSnapshot{
+		Version:    version,
+		UUID:       uuid.NewString(),
+		ClonedFrom: wsSnap.Hash,
+		Time:       time.Now(),
+		Snapshot:   wsSnap.Snapshot,
+	}
+	return s.PutWSSnapshot(ctx, newWS, clonedSnap, entities.ZeroHash)
 }

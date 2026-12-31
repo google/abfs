@@ -224,10 +224,11 @@ func (p *PackPusher) addPacks(ctx context.Context, commits []entities.Hash, pack
 
 func (p *PackPusher) putPacksObject(ctx context.Context) error {
 	p.packs.LastUpdateTime = time.Now()
-	if err := p.packs.Encode(); err != nil {
+	encoded, err := p.packs.EncodeBytes()
+	if err != nil {
 		return err
 	}
-	if err := p.client.PutObject(ctx, p.packs.Hash, remote.NewReaderFromBytes(p.packs.Encoded)); err != nil {
+	if err := p.client.PutObject(ctx, p.packs.Hash, remote.NewReaderFromBytes(encoded)); err != nil {
 		return err
 	}
 	return p.client.PutRefs(ctx, p.server, p.project, []remote.RefHash{

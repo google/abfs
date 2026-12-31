@@ -16,6 +16,8 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -48,7 +50,6 @@ const (
 )
 
 type GlobalParams struct {
-	MaxMounts     int64 `json:"casfs_max_mounts"`
 	MaxGitPools   int64 `json:"casfs_max_git_pools"`
 	MaxTapEntries int64 `json:"casfs_max_tap_entries"`
 }
@@ -72,25 +73,62 @@ type CacheStorageProfile struct {
 }
 
 type MountProfile struct {
-	InstanceID   int         `json:"instance_id"`
-	MountPoint   string      `json:"mount_point"`
-	CacheDir     string      `json:"cache_directory"`
-	CacheID      int         `json:"cache_id"`
-	ScratchDir   string      `json:"scratch_directory"`
-	ScratchFiles int64       `json:"scratch_file_count"`
-	NodeMetrics  SlabMetrics `json:"node_slab_metrics"`
-	TapMetrics   SlabMetrics `json:"tap_slab_metrics"`
-	NotifySlab   SlabMetrics `json:"notify_slab_metrics"`
+	InstanceID        int         `json:"instance_id"`
+	MountPoint        string      `json:"mount_point"`
+	CacheDir          string      `json:"cache_directory"`
+	CacheID           int         `json:"cache_id"`
+	ScratchDir        string      `json:"scratch_directory"`
+	ScratchFiles      int64       `json:"scratch_file_count"`
+	InodesInUse       int64       `json:"inodes_in_use"`
+	DirInodes         int64       `json:"dir_inodes"`
+	LeafInodes        int64       `json:"leaf_inodes"`
+	DentrySize        int64       `json:"dentry_size_bytes"`
+	RBNodesTotal      int64       `json:"rb_nodes_total"`
+	RBNodesLazy       int64       `json:"rb_nodes_lazy"`
+	RBNodesBytes      int64       `json:"rb_nodes_bytes"`
+	ActiveBlobPaths   int64       `json:"active_blob_paths"`
+	NodeMetrics       SlabMetrics `json:"node_slab_metrics"`
+	TapMetrics        SlabMetrics `json:"tap_slab_metrics"`
+	NotifySlab        SlabMetrics `json:"notify_slab_metrics"`
+	ActiveNodeBytes   int64       `json:"active_node_bytes"`
+	DirNodeBytes      int64       `json:"dir_node_bytes"`
+	LeafNodeBytes     int64       `json:"leaf_node_bytes"`
+	DirDentryBytes    int64       `json:"dir_dentry_bytes"`
+	LeafDentryBytes   int64       `json:"leaf_dentry_bytes"`
+	TotalVfsDentryMem int64       `json:"vfs_dentry_bytes"`
+	TotalCasfsKmem    int64       `json:"total_casfs_kmem_bytes"`
 }
 
-func (p *MountProfile) TotalMemory() int64 {
-	baseNodeMem := p.NodeMetrics.Total * p.NodeMetrics.Size
-	baseTapMem := p.TapMetrics.Total * p.TapMetrics.Size
-	baseNotifyMem := p.NotifySlab.Total * p.NotifySlab.Size
+func (p *MountProfile) recomputeDerivedMetrics() {
+	dentrySize := p.DentrySize
+
+	activeInodes := p.InodesInUse
+	if activeInodes <= 0 {
+		activeInodes = p.NodeMetrics.Active
+	}
+	p.InodesInUse = activeInodes
+
+	nodeSize := p.NodeMetrics.Size
+	p.ActiveNodeBytes = activeInodes * nodeSize
+
+	p.DirNodeBytes = p.DirInodes * nodeSize
+	p.LeafNodeBytes = p.LeafInodes * nodeSize
+	p.DirDentryBytes = p.DirInodes * dentrySize
+	p.LeafDentryBytes = p.LeafInodes * dentrySize
+	p.TotalVfsDentryMem = activeInodes * dentrySize
+
+	baseTapMem := p.TapMetrics.Active * p.TapMetrics.Size
+	baseNotifyMem := p.NotifySlab.Active * p.NotifySlab.Size
 	primaryPathOverhead := p.TapMetrics.Active * 512
 	estimatedRenameCount := int64(float64(p.TapMetrics.Active) * 0.05)
 	auxPathOverhead := estimatedRenameCount * 512
-	return baseNodeMem + baseTapMem + primaryPathOverhead + auxPathOverhead + baseNotifyMem
+
+	p.TotalCasfsKmem = p.ActiveNodeBytes + p.TotalVfsDentryMem + p.RBNodesBytes +
+		baseTapMem + primaryPathOverhead + auxPathOverhead + baseNotifyMem
+}
+
+func (p *MountProfile) TotalMemory() int64 {
+	return p.TotalCasfsKmem
 }
 
 type SystemSnapshot struct {
@@ -146,9 +184,71 @@ var (
 	originalTerminalState *term.State
 	isPaused              = false
 	isVerbose             = false
+	syncCacheScan         = false
+	bgCacheScan           = true
 )
 
 func main() {
+	onceFlag := flag.Bool("once", false, "Capture a single resource snapshot, print to stdout, and exit")
+	jsonFlag := flag.Bool("json", false, "Emit resource snapshot (or diff when combined with --diff) as JSON and exit")
+	diffFlag := flag.String("diff", "", "Compare a baseline JSON snapshot file against a second JSON file (or live system)")
+	afterFlag := flag.String("after", "", "Optional second JSON snapshot file to compare against --diff")
+	scanCacheFlag := flag.Bool("scan-cache", false, "Synchronously scan sharded cache objects/blobs in --once or --json mode")
+	verboseFlag := flag.Bool("v", false, "Enable verbose DebugFS telemetry")
+	layoutFlag := flag.String("layout", "card", "Display layout: 'card' or 'table'")
+	flag.Parse()
+
+	isVerbose = *verboseFlag
+	syncCacheScan = *scanCacheFlag
+	if *onceFlag || *jsonFlag || *diffFlag != "" {
+		bgCacheScan = false
+	}
+	if strings.EqualFold(*layoutFlag, "table") {
+		currentLayout = LayoutTable
+	}
+
+	if *diffFlag != "" {
+		afterPath := *afterFlag
+		if afterPath == "" && flag.NArg() > 0 {
+			afterPath = flag.Arg(0)
+		}
+		if err := runDiffMode(*diffFlag, afterPath, *jsonFlag); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if *jsonFlag {
+		snapshot, err := captureSnapshot()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(snapshot); err != nil {
+			fmt.Fprintf(os.Stderr, "Error encoding JSON: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if *onceFlag {
+		snapshot, err := captureSnapshot()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		printGlobalParametersBlock(&snapshot.Params)
+		if len(snapshot.Mounts) == 0 {
+			fmt.Println("No active casfs mount points or slab caches detected.")
+		} else {
+			renderLayout(snapshot, snapshot, snapshot, ModeAbsolute)
+		}
+		return
+	}
+
 	disableInputBuffering()
 	defer enableInputBuffering()
 
@@ -416,13 +516,14 @@ func printCardView(current, first, last *SystemSnapshot, mode DisplayMode) {
 		fmt.Printf("  VFS Mount Point : %s\r\n", mountLocation)
 		fmt.Printf("  Mapped Backend  : Cache #%d\r\n", p.CacheID)
 
-		var nodeStat, tapStat, notifyStat, scratchStat, memStr string
+		var nodeStat, tapStat, notifyStat, scratchStat, backingStat, memStr string
 
 		if mode == ModeAbsolute {
 			nodeStat = fmt.Sprintf("%d / %d", p.NodeMetrics.Active, p.NodeMetrics.Total)
 			tapStat = fmt.Sprintf("%d / %d", p.TapMetrics.Active, p.TapMetrics.Total)
 			notifyStat = fmt.Sprintf("%d / %d", p.NotifySlab.Active, p.NotifySlab.Total)
 			scratchStat = fmt.Sprintf("%d files", p.ScratchFiles)
+			backingStat = fmt.Sprintf("%d open files", p.ActiveBlobPaths)
 			memStr = formatBytes(p.TotalMemory())
 		} else {
 			var ref *MountProfile
@@ -437,21 +538,41 @@ func printCardView(current, first, last *SystemSnapshot, mode DisplayMode) {
 				tapStat = fmt.Sprintf("%d (%s) / %d", p.TapMetrics.Active, formatDiff(p.TapMetrics.Active, ref.TapMetrics.Active), p.TapMetrics.Total)
 				notifyStat = fmt.Sprintf("%d (%s) / %d", p.NotifySlab.Active, formatDiff(p.NotifySlab.Active, ref.NotifySlab.Active), p.NotifySlab.Total)
 				scratchStat = fmt.Sprintf("%d (%s)", p.ScratchFiles, formatDiff(p.ScratchFiles, ref.ScratchFiles))
+				backingStat = fmt.Sprintf("%d (%s)", p.ActiveBlobPaths, formatDiff(p.ActiveBlobPaths, ref.ActiveBlobPaths))
 				memStr = fmt.Sprintf("%s (%s)", formatBytes(p.TotalMemory()), formatDiffBytes(p.TotalMemory()-ref.TotalMemory()))
 			} else {
 				nodeStat = fmt.Sprintf("%d / %d", p.NodeMetrics.Active, p.NodeMetrics.Total)
 				tapStat = fmt.Sprintf("%d / %d", p.TapMetrics.Active, p.TapMetrics.Total)
 				notifyStat = fmt.Sprintf("%d / %d", p.NotifySlab.Active, p.NotifySlab.Total)
 				scratchStat = fmt.Sprintf("%d files", p.ScratchFiles)
+				backingStat = fmt.Sprintf("%d open files", p.ActiveBlobPaths)
 				memStr = formatBytes(p.TotalMemory())
 			}
 		}
 
-		fmt.Printf("  Node Metrics    : %s (ACT/TOT)\r\n", nodeStat)
+		fmt.Printf("  Node Metrics    : %s (ACT/TOT) [Dirs: %d (%s) | Leafs: %d (%s) | Size: %d B]\r\n",
+			nodeStat, p.DirInodes, formatBytes(p.DirNodeBytes), p.LeafInodes, formatBytes(p.LeafNodeBytes), p.NodeMetrics.Size)
+		fmt.Printf("  VFS Dentries    : %d pinned (%s) [Dirs: %s | Leafs: %s | Size: %d B]\r\n",
+			p.InodesInUse, formatBytes(p.TotalVfsDentryMem), formatBytes(p.DirDentryBytes), formatBytes(p.LeafDentryBytes), p.DentrySize)
+		if p.RBNodesTotal > 0 {
+			avgRB := float64(p.RBNodesBytes) / float64(p.RBNodesTotal)
+			if p.RBNodesLazy > 0 {
+				realizedRB := p.RBNodesTotal - p.RBNodesLazy
+				fmt.Printf("  Dir RB-Tree     : %d entries (%d lazy / %d realized) | %s (avg %.1f B/entry)\r\n",
+					p.RBNodesTotal, p.RBNodesLazy, realizedRB, formatBytes(p.RBNodesBytes), avgRB)
+			} else {
+				fmt.Printf("  Dir RB-Tree     : %d entries | %s (avg %.1f B/entry)\r\n",
+					p.RBNodesTotal, formatBytes(p.RBNodesBytes), avgRB)
+			}
+		} else {
+			fmt.Printf("  Dir RB-Tree     : 0 entries (0 B)\r\n")
+		}
+		fmt.Printf("  Backing Files   : %s\r\n", backingStat)
 		fmt.Printf("  Tap Metrics     : %s (ACT/TOT)\r\n", tapStat)
 		fmt.Printf("  Provider Notify : %s (ACT/TOT)\r\n", notifyStat)
 		fmt.Printf("  Scratch Space   : %s active\r\n", scratchStat)
-		fmt.Printf("  Slab Overhead   : %s\r\n", memStr)
+		fmt.Printf("  Kernel Overhead : %s (Nodes: %s | Dentries: %s | RB-Tree: %s)\r\n",
+			memStr, formatBytes(p.ActiveNodeBytes), formatBytes(p.TotalVfsDentryMem), formatBytes(p.RBNodesBytes))
 		if isVerbose {
 			printDebugFSMountDetails(p.InstanceID)
 		}
@@ -483,7 +604,7 @@ func printDebugFSMountDetails(instanceID int) {
 		readU64File("tap/paths_slow_heap"), readU64File("provider/socket_retries"))
 
 	// Extract and read the new session_overflows tracking file
-	overflowCount := readU64File("session_overflows")
+	overflowCount := readU64File("tap/session_overflows")
 	if overflowCount != "0" {
 		fmt.Printf("       \033[1;31mGuardrail Drops    : %-10s (ENOSPC Memory ceiling alerts)\033[0m\r\n", overflowCount)
 	} else {
@@ -580,18 +701,17 @@ func printSystemGlobalMetrics(totalClusterMem int64) {
 func printCompactCacheBlock(current *SystemSnapshot) {
 	// Compact view condenses backing target paths utilizing shorthand homedir tildes
 	for _, c := range current.SharedCaches {
+		scanned := !c.LastUpdated.IsZero()
 		fmt.Printf("--- Cache Storage Properties [Cache #%d] ---------------------------\r\n", c.ID)
 		fmt.Printf("  Version Anchor : %s\r\n", c.Version)
 
-		displayPath := c.Path
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			if rel, ok := strings.CutPrefix(displayPath, home+"/"); ok {
-				displayPath = "~/" + rel
-			}
+		fmt.Printf("  Backing Path   : %s\r\n", c.Path)
+		if scanned {
+			fmt.Printf("  Stored Objects : %d (%s)\r\n", c.ObjectCount, formatBytes(c.ObjectBytes))
+			fmt.Printf("  Stored Blobs   : %d (%s)\r\n", c.BlobCount, formatBytes(c.BlobBytes))
+		} else if c.IsScanning {
+			fmt.Printf("  Cache Scan     : indexing objects and blobs...\r\n")
 		}
-		fmt.Printf("  Backing Path   : %s\r\n", displayPath)
-		fmt.Printf("  Stored Objects : %d (%s)\r\n", c.ObjectCount, formatBytes(c.ObjectBytes))
-		fmt.Printf("  Stored Blobs   : %d (%s)\r\n", c.BlobCount, formatBytes(c.BlobBytes))
 
 		diskInfo, err := readUnderlyingDiskSpace(c.Path)
 		if err == nil {
@@ -600,10 +720,12 @@ func printCompactCacheBlock(current *SystemSnapshot) {
 				formatBytes(diskInfo.TotalSizeBytes),
 				diskInfo.PercentFull)
 
-			cachePercentage := (float64(c.ObjectBytes+c.BlobBytes) / float64(diskInfo.TotalSizeBytes)) * 100.0
-			fmt.Printf("  Cache Footprint: %s (%.1f%% of underlying device)\r\n",
-				formatBytes(c.ObjectBytes+c.BlobBytes),
-				cachePercentage)
+			if scanned {
+				cachePercentage := (float64(c.ObjectBytes+c.BlobBytes) / float64(diskInfo.TotalSizeBytes)) * 100.0
+				fmt.Printf("  Cache Footprint: %s (%.1f%% of underlying device)\r\n",
+					formatBytes(c.ObjectBytes+c.BlobBytes),
+					cachePercentage)
+			}
 		}
 	}
 	fmt.Printf("------------------------------------------------------------------------\r\n")
@@ -620,20 +742,35 @@ func printCacheStorageBlock(current *SystemSnapshot) error {
 	}
 
 	for _, c := range current.SharedCaches {
+		scanned := !c.LastUpdated.IsZero()
 		cacheRef := fmt.Sprintf("Cache #%d", c.ID)
-		objStr := fmt.Sprintf("%d (%s)", c.ObjectCount, formatBytes(c.ObjectBytes))
-		blobStr := fmt.Sprintf("%d (%s)", c.BlobCount, formatBytes(c.BlobBytes))
+		objStr := "not scanned"
+		blobStr := "not scanned"
+		if scanned {
+			objStr = fmt.Sprintf("%d (%s)", c.ObjectCount, formatBytes(c.ObjectBytes))
+			blobStr = fmt.Sprintf("%d (%s)", c.BlobCount, formatBytes(c.BlobBytes))
+		} else if c.IsScanning {
+			objStr = "scanning..."
+			blobStr = "scanning..."
+		}
 
 		diskStr := "unknown"
 		diskInfo, err := readUnderlyingDiskSpace(c.Path)
 		if err == nil {
-			cachePercentage := (float64(c.ObjectBytes+c.BlobBytes) / float64(diskInfo.TotalSizeBytes)) * 100.0
-			diskStr = fmt.Sprintf("%s/%s Full (%.1f%%) | Cache: %s (%.1f%%)",
-				formatBytes(diskInfo.UsedSizeBytes),
-				formatBytes(diskInfo.TotalSizeBytes),
-				diskInfo.PercentFull,
-				formatBytes(c.ObjectBytes+c.BlobBytes),
-				cachePercentage)
+			if scanned {
+				cachePercentage := (float64(c.ObjectBytes+c.BlobBytes) / float64(diskInfo.TotalSizeBytes)) * 100.0
+				diskStr = fmt.Sprintf("%s/%s Full (%.1f%%) | Cache: %s (%.1f%%)",
+					formatBytes(diskInfo.UsedSizeBytes),
+					formatBytes(diskInfo.TotalSizeBytes),
+					diskInfo.PercentFull,
+					formatBytes(c.ObjectBytes+c.BlobBytes),
+					cachePercentage)
+			} else {
+				diskStr = fmt.Sprintf("%s/%s Full (%.1f%%)",
+					formatBytes(diskInfo.UsedSizeBytes),
+					formatBytes(diskInfo.TotalSizeBytes),
+					diskInfo.PercentFull)
+			}
 		}
 
 		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\r\n", cacheRef, c.Path, c.Version, objStr, blobStr, diskStr); err != nil {
@@ -719,12 +856,11 @@ func captureSnapshot() (*SystemSnapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	slabProfiles, err := profileSlabCaches()
+	slabProfiles, err := profileSlabCaches(mountMap)
 	if err != nil {
 		return nil, err
 	}
 
-	snapshot.Params.MaxMounts, _ = readSysfsInt("/sys/module/casfs/parameters/casfs_max_mounts")
 	snapshot.Params.MaxGitPools, _ = readSysfsInt("/sys/module/casfs/parameters/casfs_max_git_pools")
 	snapshot.Params.MaxTapEntries, _ = readSysfsInt("/sys/module/casfs/parameters/casfs_max_tap_entries")
 
@@ -739,10 +875,14 @@ func captureSnapshot() (*SystemSnapshot, error) {
 
 			if profile.CacheDir != "" {
 				if _, exists := storageRegistry[profile.CacheDir]; !exists {
+					version := "unknown"
+					if vBytes, err := os.ReadFile(filepath.Join(profile.CacheDir, "version")); err == nil {
+						version = strings.TrimSpace(string(vBytes))
+					}
 					storageRegistry[profile.CacheDir] = &CacheStorageProfile{
 						ID:            nextCacheID,
 						Path:          profile.CacheDir,
-						Version:       "",
+						Version:       version,
 						ScratchCounts: make(map[int]int64),
 					}
 					nextCacheID++
@@ -751,11 +891,12 @@ func captureSnapshot() (*SystemSnapshot, error) {
 				cProfile := storageRegistry[profile.CacheDir]
 				profile.CacheID = cProfile.ID
 
+				if _, hasScratch := cProfile.ScratchCounts[profile.InstanceID]; !hasScratch && profile.ScratchDir != "" {
+					cProfile.ScratchCounts[profile.InstanceID] = countDirectoryFiles(profile.ScratchDir)
+				}
 				profile.ScratchFiles = cProfile.ScratchCounts[profile.InstanceID]
 
-				if !cProfile.IsScanning && time.Since(cProfile.LastUpdated) > 30*time.Second {
-					cProfile.IsScanning = true
-
+				if (syncCacheScan || bgCacheScan) && !cProfile.IsScanning && time.Since(cProfile.LastUpdated) > 30*time.Second {
 					type scanTarget struct {
 						instanceID int
 						scratchDir string
@@ -767,33 +908,48 @@ func captureSnapshot() (*SystemSnapshot, error) {
 						}
 					}
 
-					go func(cPath string, tList []scanTarget) {
-						version := "unknown"
-						if vBytes, err := os.ReadFile(filepath.Join(cPath, "version")); err == nil {
-							version = strings.TrimSpace(string(vBytes))
+					if syncCacheScan {
+						objCount, objBytes := walkShardedStore(filepath.Join(profile.CacheDir, "objects"))
+						blobCount, blobBytes := walkShardedStore(filepath.Join(profile.CacheDir, "blobs"))
+						for _, t := range targets {
+							cProfile.ScratchCounts[t.instanceID] = countDirectoryFiles(t.scratchDir)
 						}
+						cProfile.ObjectCount = objCount
+						cProfile.ObjectBytes = objBytes
+						cProfile.BlobCount = blobCount
+						cProfile.BlobBytes = blobBytes
+						cProfile.LastUpdated = time.Now()
+						profile.ScratchFiles = cProfile.ScratchCounts[profile.InstanceID]
+					} else if bgCacheScan {
+						cProfile.IsScanning = true
+						go func(cPath string, tList []scanTarget) {
+							version := "unknown"
+							if vBytes, err := os.ReadFile(filepath.Join(cPath, "version")); err == nil {
+								version = strings.TrimSpace(string(vBytes))
+							}
 
-						objCount, objBytes := walkShardedStore(filepath.Join(cPath, "objects"))
-						blobCount, blobBytes := walkShardedStore(filepath.Join(cPath, "blobs"))
+							objCount, objBytes := walkShardedStore(filepath.Join(cPath, "objects"))
+							blobCount, blobBytes := walkShardedStore(filepath.Join(cPath, "blobs"))
 
-						localScratchMap := make(map[int]int64)
-						for _, t := range tList {
-							localScratchMap[t.instanceID] = countDirectoryFiles(t.scratchDir)
-						}
+							localScratchMap := make(map[int]int64)
+							for _, t := range tList {
+								localScratchMap[t.instanceID] = countDirectoryFiles(t.scratchDir)
+							}
 
-						registryMutex.Lock()
-						if p, exists := storageRegistry[cPath]; exists {
-							p.Version = version
-							p.ObjectCount = objCount
-							p.ObjectBytes = objBytes
-							p.BlobCount = blobCount
-							p.BlobBytes = blobBytes
-							p.ScratchCounts = localScratchMap
-							p.IsScanning = false
-							p.LastUpdated = time.Now()
-						}
-						registryMutex.Unlock()
-					}(profile.CacheDir, targets)
+							registryMutex.Lock()
+							if p, exists := storageRegistry[cPath]; exists {
+								p.Version = version
+								p.ObjectCount = objCount
+								p.ObjectBytes = objBytes
+								p.BlobCount = blobCount
+								p.BlobBytes = blobBytes
+								p.ScratchCounts = localScratchMap
+								p.IsScanning = false
+								p.LastUpdated = time.Now()
+							}
+							registryMutex.Unlock()
+						}(profile.CacheDir, targets)
+					}
 				}
 
 				snapshot.SharedCaches[profile.CacheDir] = &CacheStorageProfile{
@@ -810,8 +966,12 @@ func captureSnapshot() (*SystemSnapshot, error) {
 				}
 			}
 		}
+		profile.recomputeDerivedMetrics()
 		snapshot.Mounts = append(snapshot.Mounts, profile)
 	}
+	sort.Slice(snapshot.Mounts, func(i, j int) bool {
+		return snapshot.Mounts[i].InstanceID < snapshot.Mounts[j].InstanceID
+	})
 	snapshot.KernelLogs = globalLogRing.Get()
 	return snapshot, nil
 }
@@ -845,15 +1005,20 @@ func walkShardedStore(basePath string) (int64, int64) {
 	return totalFiles, totalBytes
 }
 
-type vfsMountInfo struct{ MountPoint, CacheDir, ScratchDir string }
+type vfsMountInfo struct {
+	MountPoint string
+	CacheDir   string
+	ScratchDir string
+}
 
 func parseCasfsMounts() (map[int]*vfsMountInfo, error) {
 	mountsContent, err := os.ReadFile("/proc/mounts")
 	if err != nil {
 		return nil, err
 	}
+	lines := strings.Split(string(mountsContent), "\n")
 	mountMap := make(map[int]*vfsMountInfo)
-	for _, line := range strings.Split(string(mountsContent), "\n") {
+	for _, line := range lines {
 		fields := strings.Fields(line)
 		if len(fields) < 4 || fields[2] != "casfs" {
 			continue
@@ -888,7 +1053,10 @@ func parseCasfsMounts() (map[int]*vfsMountInfo, error) {
 			}
 		}
 		if foundInstance {
-			info := &vfsMountInfo{MountPoint: mountPoint, CacheDir: cacheDir}
+			info := &vfsMountInfo{
+				MountPoint: mountPoint,
+				CacheDir:   cacheDir,
+			}
 			if cacheDir != "" && scratchVal != "" {
 				info.ScratchDir = filepath.Join(cacheDir, "scratch", scratchVal)
 			}
@@ -898,44 +1066,126 @@ func parseCasfsMounts() (map[int]*vfsMountInfo, error) {
 	return mountMap, nil
 }
 
-func profileSlabCaches() (map[int]*MountProfile, error) {
-	basePath := "/sys/kernel/slab"
-	files, err := os.ReadDir(basePath)
-	if err != nil {
-		return nil, err
-	}
+func profileSlabCaches(mountMap map[int]*vfsMountInfo) (map[int]*MountProfile, error) {
 	profiles := make(map[int]*MountProfile)
-	for _, file := range files {
-		name := file.Name()
-		if !strings.HasPrefix(name, "casfs_") {
-			continue
-		}
-		parts := strings.Split(name, "_")
-		if len(parts) != 3 {
-			continue
-		}
-		id, err := strconv.Atoi(parts[2])
-		if err != nil {
-			continue
-		}
+	ensureProfile := func(id int) *MountProfile {
 		if _, exists := profiles[id]; !exists {
 			profiles[id] = &MountProfile{InstanceID: id}
 		}
-		p := profiles[id]
-		slabDir := filepath.Join(basePath, name)
-		objsActive, _ := readSysfsInt(filepath.Join(slabDir, "objects"))
-		objsTotal, _ := readSysfsInt(filepath.Join(slabDir, "total_objects"))
-		objSize, _ := readSysfsInt(filepath.Join(slabDir, "object_size"))
-		switch parts[1] {
-		case "node":
-			p.NodeMetrics = SlabMetrics{Active: objsActive, Total: objsTotal, Size: objSize}
-		case "tap":
-			p.TapMetrics = SlabMetrics{Active: objsActive, Total: objsTotal, Size: objSize}
-		case "notify":
-			p.NotifySlab = SlabMetrics{Active: objsActive, Total: objsTotal, Size: objSize}
+		return profiles[id]
+	}
+
+	for id := range mountMap {
+		ensureProfile(id)
+	}
+
+	if sysfsEntries, err := os.ReadDir("/sys/fs/casfs"); err == nil {
+		for _, entry := range sysfsEntries {
+			if !entry.IsDir() {
+				continue
+			}
+			if id, err := strconv.Atoi(entry.Name()); err == nil {
+				ensureProfile(id)
+			}
+		}
+	}
+
+	basePath := "/sys/kernel/slab"
+	if files, err := os.ReadDir(basePath); err == nil {
+		for _, file := range files {
+			name := file.Name()
+			if !strings.HasPrefix(name, "casfs_") {
+				continue
+			}
+			parts := strings.Split(name, "_")
+			if len(parts) != 3 {
+				continue
+			}
+			id, err := strconv.Atoi(parts[2])
+			if err != nil {
+				continue
+			}
+			p := ensureProfile(id)
+			slabDir := filepath.Join(basePath, name)
+			objsActive, _ := readSysfsInt(filepath.Join(slabDir, "objects"))
+			objsTotal, _ := readSysfsInt(filepath.Join(slabDir, "total_objects"))
+			objSize, _ := readSysfsInt(filepath.Join(slabDir, "object_size"))
+			switch parts[1] {
+			case "node":
+				p.NodeMetrics = SlabMetrics{Active: objsActive, Total: objsTotal, Size: objSize}
+			case "tap":
+				p.TapMetrics = SlabMetrics{Active: objsActive, Total: objsTotal, Size: objSize}
+			case "notify":
+				p.NotifySlab = SlabMetrics{Active: objsActive, Total: objsTotal, Size: objSize}
+			}
+		}
+	}
+
+	for id, p := range profiles {
+		sysfsDir := fmt.Sprintf("/sys/fs/casfs/%d", id)
+		if v, err := readSysfsInt(filepath.Join(sysfsDir, "inodes_in_use")); err == nil {
+			p.InodesInUse = v
+			if p.NodeMetrics.Active == 0 {
+				p.NodeMetrics.Active = v
+			}
+			if p.NodeMetrics.Total == 0 {
+				p.NodeMetrics.Total = v
+			}
+		}
+		if v, err := readSysfsInt(filepath.Join(sysfsDir, "dir_inodes")); err == nil {
+			p.DirInodes = v
+		}
+		if v, err := readSysfsInt(filepath.Join(sysfsDir, "leaf_inodes")); err == nil {
+			p.LeafInodes = v
+		}
+		if v, err := readSysfsInt(filepath.Join(sysfsDir, "node_size")); err == nil && v > 0 {
+			p.NodeMetrics.Size = v
+		}
+		if v, err := readSysfsInt(filepath.Join(sysfsDir, "dentry_size")); err == nil && v > 0 {
+			p.DentrySize = v
+		} else if p.DentrySize == 0 {
+			if sz, err := readSysfsInt("/sys/kernel/slab/dentry/object_size"); err == nil && sz > 0 {
+				p.DentrySize = sz
+			}
+		}
+		if v, err := readSysfsInt(filepath.Join(sysfsDir, "rb_nodes_total")); err == nil {
+			p.RBNodesTotal = v
+		}
+		if v, err := readSysfsInt(filepath.Join(sysfsDir, "rb_nodes_lazy")); err == nil {
+			p.RBNodesLazy = v
+		}
+		if v, err := readSysfsInt(filepath.Join(sysfsDir, "rb_nodes_bytes")); err == nil {
+			p.RBNodesBytes = v
+		}
+		if v, err := readSysfsInt(filepath.Join(sysfsDir, "active_blob_paths")); err == nil {
+			p.ActiveBlobPaths = v
 		}
 
+		debugfsTapActive := fmt.Sprintf("/sys/kernel/debug/casfs_%d/tap/active_entries", id)
+		if v, err := readSysfsInt(debugfsTapActive); err == nil && p.TapMetrics.Active == 0 {
+			p.TapMetrics.Active = v
+			if p.TapMetrics.Total == 0 {
+				p.TapMetrics.Total = v
+			}
+		}
+
+		// Fallback for older casfs modules when running without CAP_DAC_OVERRIDE:
+		// cas_statfs reports f_ffree = f_files - inodes_in_use.
+		if p.InodesInUse == 0 && p.NodeMetrics.Active == 0 {
+			if mInfo, ok := mountMap[id]; ok && mInfo.MountPoint != "" {
+				var st syscall.Statfs_t
+				if err := syscall.Statfs(mInfo.MountPoint, &st); err == nil && st.Files > st.Ffree {
+					inodes := int64(st.Files - st.Ffree)
+					p.InodesInUse = inodes
+					p.NodeMetrics.Active = inodes
+					if p.NodeMetrics.Total == 0 {
+						p.NodeMetrics.Total = inodes
+					}
+				}
+			}
+		}
 	}
+
 	return profiles, nil
 }
 func countDirectoryFiles(dirPath string) int64 {
@@ -1135,7 +1385,199 @@ func printKernelLogsBlock(current *SystemSnapshot) {
 
 func printGlobalParametersBlock(p *GlobalParams) {
 	fmt.Printf("=== Kernel Module Global Initialization Parameters =====================\r\n")
-	fmt.Printf("  casfs_max_mounts     : %-8d | casfs_max_git_pools : %-8d\r\n", p.MaxMounts, p.MaxGitPools)
-	fmt.Printf("  casfs_max_tap_entries: %-8d (Memory Guardrail Cap ceiling)\r\n", p.MaxTapEntries)
+	fmt.Printf("  casfs_max_git_pools   : %-8d\r\n", p.MaxGitPools)
+	fmt.Printf("  casfs_max_tap_entries : %-8d (Memory Guardrail Cap ceiling)\r\n", p.MaxTapEntries)
 	fmt.Printf("========================================================================\r\n\r\n")
+}
+
+func loadSnapshotFile(path string) (*SystemSnapshot, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var snap SystemSnapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return nil, err
+	}
+	for _, m := range snap.Mounts {
+		m.recomputeDerivedMetrics()
+	}
+	return &snap, nil
+}
+
+func formatDiffBytesPct(diff int64, before int64) string {
+	if before > 0 {
+		pct := (float64(diff) / float64(before)) * 100.0
+		return fmt.Sprintf("%s (%+.1f%%)", formatDiffBytes(diff), pct)
+	}
+	return formatDiffBytes(diff)
+}
+
+type MountDiffSummary struct {
+	InstanceID         int          `json:"instance_id"`
+	MountPoint         string       `json:"mount_point"`
+	Before             MountProfile `json:"before"`
+	After              MountProfile `json:"after"`
+	DeltaInodes        int64        `json:"delta_inodes"`
+	DeltaDirInodes     int64        `json:"delta_dir_inodes"`
+	DeltaLeafInodes    int64        `json:"delta_leaf_inodes"`
+	DeltaDirNodeBytes  int64        `json:"delta_dir_node_bytes"`
+	DeltaLeafNodeBytes int64        `json:"delta_leaf_node_bytes"`
+	DeltaDirDentryMem  int64        `json:"delta_dir_dentry_bytes"`
+	DeltaLeafDentryMem int64        `json:"delta_leaf_dentry_bytes"`
+	DeltaRBNodesTotal  int64        `json:"delta_rb_nodes_total"`
+	DeltaRBNodesLazy   int64        `json:"delta_rb_nodes_lazy"`
+	DeltaRBNodesBytes  int64        `json:"delta_rb_nodes_bytes"`
+	DeltaBlobPaths     int64        `json:"delta_active_blob_paths"`
+	DeltaTotalKmem     int64        `json:"delta_total_casfs_kmem_bytes"`
+	DeltaTotalKmemPct  float64      `json:"delta_total_casfs_kmem_pct"`
+}
+
+func runDiffMode(beforePath, afterPath string, emitJSON bool) error {
+	beforeSnap, err := loadSnapshotFile(beforePath)
+	if err != nil {
+		return fmt.Errorf("failed to load baseline snapshot %q: %w", beforePath, err)
+	}
+
+	var afterSnap *SystemSnapshot
+	if afterPath != "" {
+		afterSnap, err = loadSnapshotFile(afterPath)
+		if err != nil {
+			return fmt.Errorf("failed to load comparison snapshot %q: %w", afterPath, err)
+		}
+	} else {
+		afterSnap, err = captureSnapshot()
+		if err != nil {
+			return fmt.Errorf("failed to capture live comparison snapshot: %w", err)
+		}
+	}
+
+	beforeMap := mapMounts(beforeSnap)
+	afterMap := mapMounts(afterSnap)
+
+	idSet := make(map[int]bool)
+	for id := range beforeMap {
+		idSet[id] = true
+	}
+	for id := range afterMap {
+		idSet[id] = true
+	}
+	var ids []int
+	for id := range idSet {
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+
+	var summaries []MountDiffSummary
+	for _, id := range ids {
+		b := beforeMap[id]
+		a := afterMap[id]
+		if b == nil {
+			b = &MountProfile{InstanceID: id}
+		}
+		if a == nil {
+			a = &MountProfile{InstanceID: id}
+		}
+
+		mnt := a.MountPoint
+		if mnt == "" {
+			mnt = b.MountPoint
+		}
+		var pct float64
+		if b.TotalCasfsKmem > 0 {
+			pct = (float64(a.TotalCasfsKmem-b.TotalCasfsKmem) / float64(b.TotalCasfsKmem)) * 100.0
+		}
+		summaries = append(summaries, MountDiffSummary{
+			InstanceID:         id,
+			MountPoint:         mnt,
+			Before:             *b,
+			After:              *a,
+			DeltaInodes:        a.InodesInUse - b.InodesInUse,
+			DeltaDirInodes:     a.DirInodes - b.DirInodes,
+			DeltaLeafInodes:    a.LeafInodes - b.LeafInodes,
+			DeltaDirNodeBytes:  a.DirNodeBytes - b.DirNodeBytes,
+			DeltaLeafNodeBytes: a.LeafNodeBytes - b.LeafNodeBytes,
+			DeltaDirDentryMem:  a.DirDentryBytes - b.DirDentryBytes,
+			DeltaLeafDentryMem: a.LeafDentryBytes - b.LeafDentryBytes,
+			DeltaRBNodesTotal:  a.RBNodesTotal - b.RBNodesTotal,
+			DeltaRBNodesLazy:   a.RBNodesLazy - b.RBNodesLazy,
+			DeltaRBNodesBytes:  a.RBNodesBytes - b.RBNodesBytes,
+			DeltaBlobPaths:     a.ActiveBlobPaths - b.ActiveBlobPaths,
+			DeltaTotalKmem:     a.TotalCasfsKmem - b.TotalCasfsKmem,
+			DeltaTotalKmemPct:  pct,
+		})
+	}
+
+	if emitJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(summaries)
+	}
+
+	afterLabel := afterPath
+	if afterLabel == "" {
+		afterLabel = "live system"
+	}
+	fmt.Printf("=== ABFS Resource Profiler Comparison ===\n")
+	fmt.Printf("Baseline   : %s (%s)\n", beforePath, beforeSnap.Timestamp.Format(time.RFC3339))
+	fmt.Printf("Comparison : %s (%s)\n\n", afterLabel, afterSnap.Timestamp.Format(time.RFC3339))
+
+	for _, s := range summaries {
+		b := s.Before
+		a := s.After
+		fmt.Printf("--- Mount Instance #%d (%s) ---\n", s.InstanceID, s.MountPoint)
+		w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
+		_, _ = fmt.Fprintln(w, "KERNEL ALLOCATION COMPONENT\tBASELINE\tCOMPARISON\tDELTA")
+		_, _ = fmt.Fprintln(w, "---------------------------\t--------\t----------\t-----")
+
+		_, _ = fmt.Fprintf(w, "Directory cas_nodes\t%s (%d @ %d B)\t%s (%d @ %d B)\t%s\n",
+			formatBytes(b.DirNodeBytes), b.DirInodes, b.NodeMetrics.Size,
+			formatBytes(a.DirNodeBytes), a.DirInodes, a.NodeMetrics.Size,
+			formatDiffBytesPct(s.DeltaDirNodeBytes, b.DirNodeBytes))
+
+		_, _ = fmt.Fprintf(w, "Directory dentries\t%s (%d @ %d B)\t%s (%d @ %d B)\t%s\n",
+			formatBytes(b.DirDentryBytes), b.DirInodes, b.DentrySize,
+			formatBytes(a.DirDentryBytes), a.DirInodes, a.DentrySize,
+			formatDiffBytesPct(s.DeltaDirDentryMem, b.DirDentryBytes))
+
+		_, _ = fmt.Fprintf(w, "Leaf cas_nodes\t%s (%d @ %d B)\t%s (%d @ %d B)\t%s\n",
+			formatBytes(b.LeafNodeBytes), b.LeafInodes, b.NodeMetrics.Size,
+			formatBytes(a.LeafNodeBytes), a.LeafInodes, a.NodeMetrics.Size,
+			formatDiffBytesPct(s.DeltaLeafNodeBytes, b.LeafNodeBytes))
+
+		_, _ = fmt.Fprintf(w, "Leaf dentries\t%s (%d @ %d B)\t%s (%d @ %d B)\t%s\n",
+			formatBytes(b.LeafDentryBytes), b.LeafInodes, b.DentrySize,
+			formatBytes(a.LeafDentryBytes), a.LeafInodes, a.DentrySize,
+			formatDiffBytesPct(s.DeltaLeafDentryMem, b.LeafDentryBytes))
+
+		var bAvgRB, aAvgRB float64
+		if b.RBNodesTotal > 0 {
+			bAvgRB = float64(b.RBNodesBytes) / float64(b.RBNodesTotal)
+		}
+		if a.RBNodesTotal > 0 {
+			aAvgRB = float64(a.RBNodesBytes) / float64(a.RBNodesTotal)
+		}
+		_, _ = fmt.Fprintf(w, "Directory RB-Tree (cas_rb_node)\t%s (%d, %.1f B avg)\t%s (%d, %.1f B avg)\t%s\n",
+			formatBytes(b.RBNodesBytes), b.RBNodesTotal, bAvgRB,
+			formatBytes(a.RBNodesBytes), a.RBNodesTotal, aAvgRB,
+			formatDiffBytesPct(s.DeltaRBNodesBytes, b.RBNodesBytes))
+
+		if b.RBNodesLazy > 0 || a.RBNodesLazy > 0 {
+			_, _ = fmt.Fprintf(w, "  └─ Lazy RB-Tree Leaf Entries\t%d\t%d\t%s\n",
+				b.RBNodesLazy, a.RBNodesLazy, formatDiff(a.RBNodesLazy, b.RBNodesLazy))
+		}
+
+		_, _ = fmt.Fprintf(w, "Total CASFS + VFS Kernel Memory\t%s\t%s\t%s\n",
+			formatBytes(b.TotalCasfsKmem),
+			formatBytes(a.TotalCasfsKmem),
+			formatDiffBytesPct(s.DeltaTotalKmem, b.TotalCasfsKmem))
+
+		_, _ = fmt.Fprintf(w, "Open Backing Files\t%d\t%d\t%s\n",
+			b.ActiveBlobPaths, a.ActiveBlobPaths,
+			formatDiff(a.ActiveBlobPaths, b.ActiveBlobPaths))
+
+		_ = w.Flush()
+		fmt.Println()
+	}
+	return nil
 }

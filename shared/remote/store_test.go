@@ -48,9 +48,6 @@ func (m *mockRemoteCloser) PutObject(ctx context.Context, key Hash, reader Conte
 func (m *mockRemoteCloser) Headers(ctx context.Context, keys []Hash) ([]entities.ObjectHeader, error) {
 	return nil, nil
 }
-func (m *mockRemoteCloser) SHA256(ctx context.Context, keys []Hash) ([]entities.SHA256, error) {
-	return nil, nil
-}
 func (m *mockRemoteCloser) MapResults(ctx context.Context, from Hash) ([]Hash, error) {
 	return nil, nil
 }
@@ -63,6 +60,18 @@ func (m *mockRemoteCloser) SearchRefs(ctx context.Context, server string, projec
 }
 func (m *mockRemoteCloser) PutRefs(ctx context.Context, server string, project string, refs []RefHash) error {
 	return nil
+}
+func (m *mockRemoteCloser) XchgRef(ctx context.Context, server string, project string, ref string, desired Hash, current Hash) error {
+	return nil
+}
+func (m *mockRemoteCloser) XchgRefs(ctx context.Context, server string, project string, refs []RefXchg) error {
+	return nil
+}
+func (m *mockRemoteCloser) SHA256(ctx context.Context, keys []Hash) ([]entities.SHA256, error) {
+	return nil, nil
+}
+func (m *mockRemoteCloser) DeepTree(ctx context.Context, tree Hash) (Hash, error) {
+	return entities.ZeroHash, ErrUnimplemented
 }
 func (m *mockRemoteCloser) Mark(ctx context.Context, hash Hash, key, value string) (int64, error) {
 	return 0, nil

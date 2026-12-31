@@ -38,14 +38,19 @@ type HttpClient struct {
 func NewHTTPClient(cacheDir string) *HttpClient {
 	httpClient := &http.Client{
 		Transport: &http.Transport{
-			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
-				return net.Dial("unix", path.Join(cacheDir, "http.socket"))
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", path.Join(cacheDir, "http.socket"))
 			},
 		},
 	}
 	return &HttpClient{
 		http: httpClient,
 	}
+}
+
+func (c *HttpClient) CloseIdleConnections() {
+	c.http.CloseIdleConnections()
 }
 
 // NewHTTPClientWithTimeout is like NewHTTPClient, but every request fails if
@@ -83,6 +88,14 @@ func (c *HttpClient) FetchMapRequest(key entities.Hash) error {
 	return c.postJSON("/fetch-map", key, nil)
 }
 
+func (c *HttpClient) DeepTree(ctx context.Context, tree entities.Hash) (entities.Hash, error) {
+	var dtHash entities.Hash
+	if err := c.postJSONContext(ctx, "/deeptree", tree, &dtHash); err != nil {
+		return entities.ZeroHash, err
+	}
+	return dtHash, nil
+}
+
 func (c *HttpClient) putJSON(path string, req any) error {
 	return c.doRequest("PUT", path, req, nil)
 }
@@ -91,13 +104,21 @@ func (c *HttpClient) postJSON(path string, req any, result any) error {
 	return c.doRequest("POST", path, req, result)
 }
 
+func (c *HttpClient) postJSONContext(ctx context.Context, path string, req any, result any) error {
+	return c.doRequestContext(ctx, "POST", path, req, result)
+}
+
 func (c *HttpClient) doRequest(method, path string, req any, result any) error {
+	return c.doRequestContext(context.Background(), method, path, req, result)
+}
+
+func (c *HttpClient) doRequestContext(ctx context.Context, method, path string, req any, result any) error {
 	buf := new(bytes.Buffer)
 	if err := json.NewEncoder(buf).Encode(req); err != nil {
 		return err
 	}
 
-	httpReq, err := http.NewRequest(method, "http://localhost"+path, buf)
+	httpReq, err := http.NewRequestWithContext(ctx, method, "http://localhost"+path, buf)
 	if err != nil {
 		return err
 	}
@@ -107,15 +128,31 @@ func (c *HttpClient) doRequest(method, path string, req any, result any) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		var errString string
-		if err := json.Unmarshal(body, &errString); err == nil && errString != "" {
-			return fmt.Errorf("failed %s %s: %d %s %s", method, path, resp.StatusCode, resp.Status, errString)
+		if resp.StatusCode == http.StatusConflict {
+			var mismatchErr entities.ErrRefMismatch
+			if err := json.Unmarshal(body, &mismatchErr); err == nil && mismatchErr.Ref != "" {
+				return fmt.Errorf("failed %s %s: %w", method, path, &mismatchErr)
+			}
 		}
-		return fmt.Errorf("failed %s %s: %d %s %s", method, path, resp.StatusCode, resp.Status, string(body))
+		var errString string
+		msg := string(body)
+		if err := json.Unmarshal(body, &errString); err == nil && errString != "" {
+			msg = errString
+		}
+		switch resp.StatusCode {
+		case http.StatusNotImplemented:
+			return fmt.Errorf("failed %s %s: %d %s %s: %w", method, path, resp.StatusCode, resp.Status, msg, errors.ErrUnsupported)
+		case http.StatusNotFound:
+			return fmt.Errorf("failed %s %s: %d %s %s: %w", method, path, resp.StatusCode, resp.Status, msg, entities.ErrNotExist)
+		}
+		return fmt.Errorf("failed %s %s: %d %s %s", method, path, resp.StatusCode, resp.Status, msg)
 	}
 
 	if result != nil {
@@ -129,7 +166,10 @@ func (c *HttpClient) getJSON(path string, result any) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
@@ -146,14 +186,14 @@ func (c *HttpClient) getJSON(path string, result any) error {
 	return nil
 }
 
-func (c *HttpClient) GetRefs(server string, project string, refs []string) ([]entities.Hash, error) {
+func (c *HttpClient) GetRefs(ctx context.Context, server string, project string, refs []string) ([]entities.Hash, error) {
 	req := protocol.GetRefsReq{
 		Server:  server,
 		Project: project,
 		Refs:    refs,
 	}
 	var hashes []string
-	if err := c.postJSON("/get-refs", req, &hashes); err != nil {
+	if err := c.postJSONContext(ctx, "/get-refs", req, &hashes); err != nil {
 		return nil, err
 	}
 
@@ -164,7 +204,7 @@ func (c *HttpClient) GetRefs(server string, project string, refs []string) ([]en
 	return result, nil
 }
 
-func (c *HttpClient) PutRefs(server string, project string, refs []entities.RefHash, blocking bool) error {
+func (c *HttpClient) PutRefs(ctx context.Context, server string, project string, refs []entities.RefHash, blocking bool) error {
 	reqRefs := make([]protocol.RefHash, len(refs))
 	for i, ref := range refs {
 		reqRefs[i].Ref = ref.Ref
@@ -178,11 +218,54 @@ func (c *HttpClient) PutRefs(server string, project string, refs []entities.RefH
 		Blocking: blocking,
 	}
 	var resp bool
-	if err := c.postJSON("/put-refs", req, &resp); err != nil {
+	if err := c.postJSONContext(ctx, "/put-refs", req, &resp); err != nil {
 		return err
 	}
 	if !resp {
 		return fmt.Errorf("expected true for put-refs request %+v", reqRefs)
+	}
+	return nil
+}
+
+func (c *HttpClient) XchgRef(ctx context.Context, server string, project string, ref string, desired entities.Hash, current entities.Hash, blocking bool) error {
+	req := protocol.XchgRefReq{
+		Server:   server,
+		Project:  project,
+		Ref:      ref,
+		Current:  current.String(),
+		Desired:  desired.String(),
+		Blocking: blocking,
+	}
+	var resp bool
+	if err := c.postJSONContext(ctx, "/xchg-ref", req, &resp); err != nil {
+		return err
+	}
+	if !resp {
+		return fmt.Errorf("expected true for xchg-ref request %+v", req)
+	}
+	return nil
+}
+
+func (c *HttpClient) XchgRefs(ctx context.Context, server string, project string, refs []entities.RefXchg, blocking bool) error {
+	reqRefs := make([]protocol.RefXchg, len(refs))
+	for i, ref := range refs {
+		reqRefs[i].Ref = ref.Ref
+		reqRefs[i].Current = ref.Current.String()
+		reqRefs[i].Desired = ref.Desired.String()
+	}
+
+	req := protocol.XchgRefsReq{
+		Server:   server,
+		Project:  project,
+		Refs:     reqRefs,
+		Blocking: blocking,
+	}
+	var resp bool
+	if err := c.postJSONContext(ctx, "/xchg-refs", req, &resp); err != nil {
+		return err
+	}
+	if !resp {
+		return fmt.Errorf("expected true for xchg-refs request %+v", reqRefs)
 	}
 	return nil
 }
@@ -198,7 +281,7 @@ func (c *HttpClient) UseMany(hashes []entities.Hash) error {
 	return nil
 }
 
-func (c *HttpClient) SearchRefs(server string, project string, refPrefix string, limit int) ([]entities.ProjectRefHash, error) {
+func (c *HttpClient) SearchRefs(ctx context.Context, server string, project string, refPrefix string, limit int) ([]entities.ProjectRefHash, error) {
 	req := protocol.SearchRefsReq{
 		Server:    server,
 		Project:   project,
@@ -206,7 +289,7 @@ func (c *HttpClient) SearchRefs(server string, project string, refPrefix string,
 		Limit:     limit,
 	}
 	var refs []protocol.ProjectRefHash
-	if err := c.postJSON("/search-refs", req, &refs); err != nil {
+	if err := c.postJSONContext(ctx, "/search-refs", req, &refs); err != nil {
 		return nil, err
 	}
 
@@ -219,10 +302,10 @@ func (c *HttpClient) SearchRefs(server string, project string, refPrefix string,
 	return result, nil
 }
 
-func (c *HttpClient) WaitIdle(timeout time.Duration) error {
+func (c *HttpClient) WaitIdle(timeout time.Duration) (protocol.WaitResult, error) {
 	req, err := http.NewRequest("GET", "http://localhost/sync/wait", nil)
 	if err != nil {
-		return err
+		return protocol.WaitResult{}, err
 	}
 
 	q := req.URL.Query()
@@ -231,20 +314,25 @@ func (c *HttpClient) WaitIdle(timeout time.Duration) error {
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return protocol.WaitResult{}, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		b, err := io.ReadAll(resp.Body)
 		if err != nil {
-			return err
+			return protocol.WaitResult{}, err
 		}
 
-		return errors.New(string(b))
+		return protocol.WaitResult{}, errors.New(string(b))
 	}
 
-	return nil
+	var res protocol.WaitResult
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return protocol.WaitResult{}, err
+	}
+
+	return res, nil
 }
 
 func (c *HttpClient) Clean(req protocol.CleanReq) error {
@@ -375,9 +463,70 @@ func (c *HttpClient) KeepAlive(key entities.Hash) error {
 	return nil
 }
 
-func (c *HttpClient) IsObjectRemote(key entities.Hash) (bool, error) {
+func (c *HttpClient) KeepAliveMany(leaseID uint64, keys []entities.Hash) error {
+	if len(keys) == 0 && leaseID == 0 {
+		return nil
+	}
 	var resp bool
-	if err := c.postJSON("/is-object-remote", key, &resp); err != nil {
+	req := protocol.KeepAliveManyReq{
+		LeaseID: leaseID,
+		Hashes:  keys,
+	}
+	if err := c.postJSON("/keep-alive-many", req, &resp); err != nil {
+		return err
+	}
+	if !resp {
+		return fmt.Errorf("expected true for keep alive many request")
+	}
+	return nil
+}
+
+func (c *HttpClient) AcquireScanLeaseForMount(ctx context.Context, mountID string) (uint64, error) {
+	var resp protocol.ScanLeaseResp
+	req := protocol.ScanLeaseReq{MountID: mountID}
+	if err := c.postJSONContext(ctx, "/local-gc/acquire-lease", req, &resp); err != nil {
+		return 0, err
+	}
+	return resp.LeaseID, nil
+}
+
+func (c *HttpClient) ReleaseScanLeaseWithError(leaseID uint64, scanErr error) error {
+	var resp bool
+	req := protocol.ScanLeaseReq{LeaseID: leaseID}
+	if scanErr != nil {
+		if errors.Is(scanErr, context.Canceled) {
+			req.Canceled = true
+		} else {
+			req.ScanError = scanErr.Error()
+		}
+	}
+	if err := c.postJSON("/local-gc/release-lease", req, &resp); err != nil {
+		return err
+	}
+	if !resp {
+		return fmt.Errorf("expected true for release scan lease request")
+	}
+	return nil
+}
+
+func (c *HttpClient) UnregisterScanMount(mountID string) error {
+	if mountID == "" {
+		return nil
+	}
+	var resp bool
+	req := protocol.ScanLeaseReq{MountID: mountID}
+	if err := c.postJSON("/local-gc/unregister-mount", req, &resp); err != nil {
+		return err
+	}
+	if !resp {
+		return fmt.Errorf("expected true for unregister scan mount request")
+	}
+	return nil
+}
+
+func (c *HttpClient) IsObjectLocalOnly(key entities.Hash) (bool, error) {
+	var resp bool
+	if err := c.postJSON("/is-object-local-only", key, &resp); err != nil {
 		return false, err
 	}
 	return resp, nil
@@ -392,6 +541,16 @@ func (c *HttpClient) StartGC() error {
 		return fmt.Errorf("expected true for local gc request")
 	}
 	return nil
+}
+
+func (c *HttpClient) GetLocalGCSweep() (bool, error) {
+	var enabled bool
+	err := c.getJSON("/local-gc/sweep", &enabled)
+	return enabled, err
+}
+
+func (c *HttpClient) SetLocalGCSweep(enabled bool) error {
+	return c.putJSON("/local-gc/sweep", enabled)
 }
 
 func (c *HttpClient) Prefetch(blobs, objects []entities.Hash, priority float64) error {

@@ -80,6 +80,18 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if err := validateCachemanRemoteConnsPerServer(c.CachemanRemoteConnsPerServer); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func validateCachemanRemoteConnsPerServer(n int) error {
+	// Zero means "let ABFS decide"; see EffectiveCachemanRemoteConnsPerServer.
+	if n < 0 || n > MaxCachemanRemoteConnsPerServer {
+		return fmt.Errorf("cacheman.remote-conns-per-server must be between 0 (auto) and %d, got %d", MaxCachemanRemoteConnsPerServer, n)
+	}
 	return nil
 }
 
@@ -100,7 +112,7 @@ func (c *Config) NonZeroToOverride() *ConfigOptional {
 
 		isZero := false
 		switch fieldC.Kind() {
-		case reflect.Slice:
+		case reflect.Slice, reflect.Map:
 			isZero = fieldC.Len() == 0
 		default:
 			isZero = fieldC.IsZero()
@@ -181,6 +193,11 @@ func (c *ConfigOptional) Validate() error {
 		s := MaybeRemoveScheme(*c.ManifestServer)
 		c.ManifestServer = &s
 	}
+	if c.CachemanRemoteConnsPerServer != nil {
+		if err := validateCachemanRemoteConnsPerServer(*c.CachemanRemoteConnsPerServer); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -188,6 +205,25 @@ func (c *ConfigOptional) Clone() *ConfigOptional {
 	c2 := new(ConfigOptional)
 	c2.Apply(c)
 	return c2
+}
+
+// stripLocalOnlyFields clears fields that execute local commands and must
+// never be applied from server-pushed remote config overrides.
+func (c *ConfigOptional) stripLocalOnlyFields() {
+	if c == nil {
+		return
+	}
+	c.RBECredHelper = nil
+	c.RBECredHelperArgs = nil
+}
+
+func (c *ConfigOptional) withoutLocalOnlyFields() *ConfigOptional {
+	if c == nil {
+		return nil
+	}
+	clone := c.Clone()
+	clone.stripLocalOnlyFields()
+	return clone
 }
 
 func (c *ConfigOptional) Apply(o *ConfigOptional) {
@@ -325,22 +361,65 @@ func (c *ConfigOptional) ApplyKeyValues(keyValues []string) error {
 	for key, values := range kvMap {
 		fmt.Fprintf(yamlBuf, "%s: ", key)
 		field := fields[key]
-		if field.Type.Kind() != reflect.Slice {
-			fmt.Fprintf(yamlBuf, "%s\n", values[len(values)-1])
-			continue
-		}
-		if len(values) == 1 && values[0] == "" {
-			fmt.Fprintf(yamlBuf, "[]\n")
-			continue
-		}
-
-		for i, item := range values {
-			if field.Type.Elem().Kind() == reflect.String {
-				item = fmt.Sprintf("%q", item)
+		switch field.Type.Kind() {
+		case reflect.Slice:
+			if len(values) == 1 && values[0] == "" {
+				fmt.Fprintf(yamlBuf, "[]\n")
+				continue
 			}
-			values[i] = item
+
+			for i, item := range values {
+				if field.Type.Elem().Kind() == reflect.String {
+					item = fmt.Sprintf("%q", item)
+				}
+				values[i] = item
+			}
+			fmt.Fprintf(yamlBuf, "[%s]\n", strings.Join(values, ","))
+		case reflect.Map:
+			if len(values) == 1 && values[0] == "" {
+				fmt.Fprintf(yamlBuf, "{}\n")
+				continue
+			}
+
+			var keys []string
+			entries := make(map[string]string, len(values))
+			for _, item := range values {
+				var mapKey, mapVal string
+				if k, v, ok := strings.Cut(item, "="); ok {
+					mapKey, mapVal = strings.TrimSpace(k), strings.TrimSpace(v)
+				} else if k, v, ok := strings.Cut(item, ":"); ok {
+					mapKey, mapVal = strings.TrimSpace(k), strings.TrimSpace(v)
+				} else {
+					return fmt.Errorf("invalid map entry for %q: %s", key, item)
+				}
+				if mapKey == "" {
+					return fmt.Errorf("invalid map entry for %q: %s", key, item)
+				}
+				if _, exists := entries[mapKey]; !exists {
+					keys = append(keys, mapKey)
+				}
+				entries[mapKey] = mapVal
+			}
+
+			pairs := make([]string, 0, len(keys))
+			for _, k := range keys {
+				v := entries[k]
+				if field.Type.Key().Kind() == reflect.String {
+					k = fmt.Sprintf("%q", k)
+				}
+				if field.Type.Elem().Kind() == reflect.String {
+					v = fmt.Sprintf("%q", v)
+				}
+				pairs = append(pairs, fmt.Sprintf("%s: %s", k, v))
+			}
+			fmt.Fprintf(yamlBuf, "{%s}\n", strings.Join(pairs, ", "))
+		default:
+			val := values[len(values)-1]
+			if field.Type.Kind() == reflect.String {
+				val = fmt.Sprintf("%q", val)
+			}
+			fmt.Fprintf(yamlBuf, "%s\n", val)
 		}
-		fmt.Fprintf(yamlBuf, "[%s]\n", strings.Join(values, ","))
 	}
 
 	if err := yaml.Unmarshal(yamlBuf.Bytes(), c); err != nil {
@@ -371,18 +450,46 @@ func (c *Config) EffectiveRemoteServers() []string {
 	if c.LocalOnly {
 		return nil
 	}
-	if len(c.TunnelPorts) == 0 {
-		return c.RemoteServers
-	}
 	servers := make([]string, len(c.RemoteServers))
 	for i, server := range c.RemoteServers {
 		if i >= len(c.TunnelPorts) || c.TunnelPorts[i] == 0 {
-			servers[i] = server
+			servers[i] = DialAddress(server)
 		} else {
 			servers[i] = fmt.Sprintf("localhost:%d", c.TunnelPorts[i])
 		}
 	}
 	return servers
+}
+
+// IsTunneled reports whether any remote server is reached through a local
+// tunnel. It mirrors the rule used by EffectiveRemoteServers, which is what
+// turns a server into a localhost address in the first place.
+func (c *Config) IsTunneled() bool {
+	for _, port := range c.TunnelPorts {
+		if port != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// EffectiveCachemanRemoteConnsPerServer returns how many gRPC connections
+// cacheman opens to each remote server.
+//
+// An explicit cacheman.remote-conns-per-server always wins (bounded by
+// MaxCachemanRemoteConnsPerServer, since remote overrides do not go through
+// Validate). When it is unset we choose: a tunnel already funnels everything
+// through one local port, so extra connections there only add load, whereas a
+// direct connection needs a pool to get past per-connection throughput limits
+// (see DefaultCachemanRemoteConnsPerServer).
+func (c *Config) EffectiveCachemanRemoteConnsPerServer() int {
+	if c.CachemanRemoteConnsPerServer > 0 {
+		return min(c.CachemanRemoteConnsPerServer, MaxCachemanRemoteConnsPerServer)
+	}
+	if c.IsTunneled() {
+		return 1
+	}
+	return DefaultCachemanRemoteConnsPerServer
 }
 
 func (c *Config) GetAuthInfo() AuthInfo {

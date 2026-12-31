@@ -31,10 +31,12 @@ func (m *newRequest) String() string {
 }
 
 type requestLinked struct {
-	node    *node
-	links   []entities.Hash
-	err     error
-	oldType string
+	node          *node
+	links         []entities.Hash
+	err           error
+	oldType       string
+	alreadyRemote bool
+	probeErr      error
 }
 
 func (m *requestLinked) String() string {
@@ -42,9 +44,11 @@ func (m *requestLinked) String() string {
 }
 
 type executed struct {
-	node    *node
-	skipped bool
-	err     error
+	node          *node
+	skipped       bool
+	err           error
+	alreadyRemote bool
+	probeErr      error
 }
 
 func (m *executed) String() string {

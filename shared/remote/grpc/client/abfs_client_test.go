@@ -216,8 +216,11 @@ type TestLinkedObject struct {
 func (l *TestLinkedObject) Decode(hash objects.Hash, content []byte) error {
 	return objects.ObjectJSONDecode(l, "TestLinkedObject", hash, content)
 }
+func (l *TestLinkedObject) EncodeBytes() ([]byte, error) {
+	return objects.ObjectJSONEncodeBytes(l, "TestLinkedObject")
+}
 func (l *TestLinkedObject) Encode() error {
-	return objects.ObjectJSONEncode(l, "TestLinkedObject")
+	return objects.ObjectJSONHash(l, "TestLinkedObject")
 }
 func (l *TestLinkedObject) Links() []Hash {
 	return []Hash{l.Link}
@@ -241,9 +244,10 @@ func TestPutObjectMissingLink(t *testing.T) {
 		Link: missingHash,
 	}
 
-	require.NoError(testObj.Encode(), "failed to encode")
+	encoded, err := testObj.EncodeBytes()
+	require.NoError(err, "failed to encode")
 
-	err := c.PutObject(ctx, testObj.Hash, remote.NewReaderFromBytes(testObj.Encoded))
+	err = c.PutObject(ctx, testObj.Hash, remote.NewReaderFromBytes(encoded))
 	require.Error(err, "expecting validation error")
 
 	var e *remote.ErrObjectLinkValidation
@@ -267,9 +271,10 @@ func TestPutObjectMissingZeroHashLink(t *testing.T) {
 		Link: entities.ZeroHash,
 	}
 
-	require.NoError(testObj.Encode(), "failed to encode")
+	encoded, err := testObj.EncodeBytes()
+	require.NoError(err, "failed to encode")
 
-	err := c.PutObject(ctx, testObj.Hash, remote.NewReaderFromBytes(testObj.Encoded))
+	err = c.PutObject(ctx, testObj.Hash, remote.NewReaderFromBytes(encoded))
 	require.NoError(err, "expecting no validation error")
 }
 
@@ -485,4 +490,38 @@ func TestSHA256(t *testing.T) {
 	require.Equal(testExpectedSHA256, shas[0], "expected sha256 to match")
 	require.Equal(testExpectedSHA256, shas[1], "expected sha256 to match")
 	require.Equal(entities.ZeroSHA256, shas[2], "expected zero SHA256 for missing key")
+}
+
+func TestDisableCompressionPassthrough(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+
+	addr := startTestServer(t)
+	authInfo := instance.CreateAuthInfo(instance.AuthTypeNone, "", "", true)
+
+	passthroughClient, err := NewABFSClient(&ABFSClientOpts{
+		Servers:            []string{addr},
+		AuthInfo:           authInfo,
+		DisableCompression: true,
+	})
+	require.NoError(err)
+	defer func() { _ = passthroughClient.Close() }()
+
+	expectedData := []byte("passthrough zstd test payload")
+	testKey := objects.HashBlobBytes(expectedData)
+	zstdReader := remote.NewZStdContentReader(fmt.Appendf(nil, "blob %d\x00%s", len(expectedData), expectedData))
+	compressedBytes, err := io.ReadAll(zstdReader)
+	require.NoError(err)
+
+	err = passthroughClient.PutObject(ctx, testKey, remote.NewContentReader(io.NopCloser(bytes.NewReader(compressedBytes)), remote.EncodingZStd))
+	require.NoError(err)
+
+	gotReader, err := passthroughClient.GetObject(ctx, testKey)
+	require.NoError(err)
+	defer func() { _ = gotReader.Close() }()
+
+	require.Equal(remote.EncodingZStd, gotReader.Encoding())
+	gotBytes, err := io.ReadAll(gotReader)
+	require.NoError(err)
+	require.Equal(compressedBytes, gotBytes)
 }

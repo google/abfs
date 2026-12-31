@@ -53,6 +53,7 @@ import (
 const (
 	killABFSDaemonTimeout = 30 * time.Second
 	unmountTimeout        = 30 * time.Second
+	stopWSTimeout         = 7 * time.Second
 )
 
 var (
@@ -74,6 +75,7 @@ type unmountCmd struct {
 	noMountDetails  bool
 	all             bool
 	skipHealthCheck bool
+	reasonStr       string
 }
 
 func NewCmd(rootCmd *root.RootCmd) *unmountCmd {
@@ -84,8 +86,8 @@ func (c *unmountCmd) Spec() cmd.CmdSpec {
 	return cmd.CmdSpec{
 		Name: "unmount",
 		Usage: `<one of the supported formats below>
-	[-k] [-h] [-i] --all
-	[-k] [-h] [-i] <mount-point>`,
+	[-k] [-h] [-i] [--reason <reason>] --all
+	[-k] [-h] [-i] [--reason <reason>] <mount-point>`,
 		Aliases: []string{"umount"},
 		Desc:    `Stop the abfs serving the given mount point and unmount it.`,
 	}
@@ -99,6 +101,15 @@ func (c *unmountCmd) RegisterFlags(fl *pflag.FlagSet) {
 	fl.BoolVarP(&c.noMountDetails, "no-mount-details", "i", false, "Do not read mount-details and do not write unmount-details")
 	fl.BoolVar(&c.all, "all", false, "Unmount all casfs and fuse mounts")
 	fl.BoolVar(&c.skipHealthCheck, "skip-health-check", false, "Skip health check before unmounting the workspace")
+	args.OptChoice(fl, &c.reasonStr, "reason", "", string(binding.WSMountInactiveReasonUser), binding.WSMountUnmountReasons,
+		fmt.Sprintf("Reason for unmounting (%s)", strings.Join(binding.WSMountUnmountReasons, ", ")))
+}
+
+func (c *unmountCmd) unmountReason() binding.WSMountInactiveReason {
+	if c.reasonStr == "" {
+		return binding.WSMountInactiveReasonUser
+	}
+	return binding.WSMountInactiveReason(c.reasonStr)
 }
 
 func resolveMountPoint(mountPoint string) (string, error) {
@@ -142,7 +153,7 @@ func (c *unmountCmd) singleUnmount(ctx context.Context, mountPoint string) error
 	if err != nil && !wsStatusNotExists {
 		return err
 	}
-	if c.removeWS && err != nil {
+	if c.removeWS && err != nil && !c.outputHash {
 		fmt.Printf("No workspaces found mounted at %q\n", mountPoint)
 	}
 
@@ -161,23 +172,23 @@ func (c *unmountCmd) singleUnmount(ctx context.Context, mountPoint string) error
 		if !root.AskYesNo(ctx, msg) {
 			return clierr.CLIErr("Unmount aborted. Fix remote connectivity and wait for sync, or pass --force to unmount anyway.")
 		}
+	} else if !wsStatusNotExists && wsStatus.LastSnapshot.IsZero() && !c.force && !c.removeWS {
+		// Warn without prompting: scripted unmounts must not block on a sync that is merely in progress.
+		fmt.Fprintf(os.Stderr, "WARNING: Workspace %q has not finished its initial sync; it may not be possible to remount it.\n", wsStatus.Name)
 	}
 
 	if err := c.run(ctx, mountPoint); err != nil {
 		return err
 	}
+	if c.Cacheman != nil {
+		_ = c.Cacheman.UnregisterScanMount(mountPoint)
+	}
 
-	if c.removeWS {
-		if !c.force {
-			if !root.AskYesNo(ctx, fmt.Sprintf("Unmounted successfully. Do you want to remove workspace %q (%s)? [y/N]: ", wsStatus.Name, wsStatus.LastSnapshot)) {
-				return clierr.CLIErr("User canceled workspace removal. You can still remove it with: `abfs ws remove %s`", wsStatus.Name)
-			}
+	if c.removeWS && !wsStatusNotExists {
+		if err := c.removeWorkspace(ctx, wss, wsStatus); err != nil {
+			return err
 		}
-
-		if err := wss.Remove(wsStatus.Name, entities.ZeroHash); err != nil {
-			return fmt.Errorf("failed to remove workspace %s: %v", wsStatus.Name, err)
-		}
-	} else if !wsStatusNotExists {
+	} else if !wsStatusNotExists && !wsStatus.LastSnapshot.IsZero() && !c.outputHash {
 		cmd.Printf("Unmounted successfully.\nThe workspace %q still exists and can be remounted with `abfs remount %s --ws %s`\n", wsStatus.Name, mountPoint, wsStatus.Name)
 	}
 
@@ -191,7 +202,22 @@ func (c *unmountCmd) singleUnmount(ctx context.Context, mountPoint string) error
 		}
 	}
 
-	fmt.Println("Done.")
+	if !c.outputHash {
+		fmt.Println("Done.")
+	}
+	return nil
+}
+
+func (c *unmountCmd) removeWorkspace(ctx context.Context, wss *workspaces.Workspaces, wsStatus binding.WorkspaceStatus) error {
+	if !c.force {
+		if !root.AskYesNo(ctx, fmt.Sprintf("Unmounted successfully. Do you want to remove workspace %q (%s)? [y/N]: ", wsStatus.Name, wsStatus.LastSnapshot)) {
+			return clierr.CLIErr("User canceled workspace removal. You can still remove it with: `abfs ws remove %s`", wsStatus.Name)
+		}
+	}
+
+	if err := wss.RemoveWithUUID(ctx, wsStatus.Name, wsStatus.UUID, entities.ZeroHash, c.force); err != nil {
+		return fmt.Errorf("failed to remove workspace %s: %w", wsStatus.Name, err)
+	}
 	return nil
 }
 
@@ -222,6 +248,15 @@ func (c *unmountCmd) unmountAll(ctx context.Context) error {
 }
 
 func (c *unmountCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
+	if !c.unmountReason().IsValidUnmountReason() {
+		return clierr.CLIErr("Invalid unmount reason: %s (must be one of %s)", c.reasonStr, strings.Join(binding.WSMountUnmountReasons, ", "))
+	}
+
+	var mountPoint string
+	if !c.all {
+		mountPoint = args.EnsureSingleArg(fl)
+	}
+
 	if !c.force && !c.skipHealthCheck {
 		skipChecks := doctor.CheckCASFSCompatibility
 		if err := doctor.PreflightCheck(c.Instance, skipChecks); err != nil {
@@ -233,7 +268,6 @@ func (c *unmountCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 		return c.unmountAll(ctx)
 	}
 
-	mountPoint := args.EnsureSingleArg(fl)
 	return c.singleUnmount(ctx, mountPoint)
 }
 
@@ -277,6 +311,7 @@ func (c *unmountCmd) run(ctx context.Context, mountPoint string) error {
 			UnmountTime:     now,
 			MountDetails:    c.mountDetails.Hash,
 			MountedDuration: now.Sub(c.mountDetails.StartTime).Seconds(),
+			Reason:          c.unmountReason(),
 		}
 	}
 	pids, err := c.processesUsingFS(ctx, mountPoint)
@@ -310,7 +345,10 @@ func (c *unmountCmd) run(ctx context.Context, mountPoint string) error {
 		fmt.Println("Try again with the `--kill` flag if you want to kill these processes.")
 		return clierr.CLIErrNoMessage(1)
 	}
-	fmt.Printf("Unmounting %s...\n", mountPoint)
+	if !c.outputHash {
+		fmt.Printf("Unmounting %s...\n", mountPoint)
+	}
+	c.stopWorkspace(ctx, mountPoint)
 	// Try to kill processes with SIGINT
 	for _, pid := range pids {
 		if proc, err := os.FindProcess(pid); err == nil { // No errors
@@ -353,6 +391,32 @@ func (c *unmountCmd) run(ctx context.Context, mountPoint string) error {
 		}
 	}
 	return c.unmount(ctx, mountPoint, unmountTimeout)
+}
+
+func (c *unmountCmd) stopWorkspace(ctx context.Context, mountPoint string) {
+	absMountPoint, err := filepath.Abs(mountPoint)
+	if err != nil {
+		return
+	}
+	sockPath := filepath.Join(absMountPoint, entities.ABFSSocketFileName)
+	fi, err := os.Stat(sockPath)
+	if err != nil || fi.Mode()&os.ModeSocket == 0 {
+		return
+	}
+	abfsClient, err := binding.NewClient(absMountPoint, entities.ABFSSocketFileName, "", false, 0)
+	if err != nil {
+		log.Printf("failed to connect to mount daemon at %s to mark workspace unmounted: %v", absMountPoint, err)
+		return
+	}
+	defer func() { _ = abfsClient.Close() }()
+	if abfsClient.Root() != absMountPoint {
+		return
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, stopWSTimeout)
+	defer cancel()
+	if err := abfsClient.RemoveWSWithReason(reqCtx, c.unmountReason()); err != nil {
+		log.Printf("failed to mark workspace unmounted at %s: %v", absMountPoint, err)
+	}
 }
 
 func waitForProcExit(proc *os.Process, timeout time.Duration) error {
@@ -505,13 +569,14 @@ func (c *unmountCmd) processesUsingFS(ctx context.Context, mountPoint string) ([
 
 func (c *unmountCmd) saveUnmountDetails(ctx context.Context) error {
 	details := c.unmountDetails
-	if err := details.Encode(); err != nil {
+	encoded, err := details.EncodeBytes()
+	if err != nil {
 		return err
 	}
 
 	conf := c.mountDetails.Config
 
-	if err := c.Store.PutObject(ctx, details.Hash, details.Encoded); err != nil {
+	if err := c.Store.PutObject(ctx, details.Hash, encoded); err != nil {
 		return fmt.Errorf("failed to put UnmountDetails with hash %s: %w", details.Hash, err)
 	}
 
@@ -535,7 +600,7 @@ func (c *unmountCmd) saveUnmountDetails(ctx context.Context) error {
 
 	ref := fmt.Sprintf("refs/abfs/unmount/%s/%d", c.mountDetails.MetaRefPrefix, c.mountDetails.StartTimestamp)
 	refs := []entities.RefHash{{Ref: ref, Hash: details.Hash}}
-	if err := c.Store.PutRefs(conf.ManifestServer, entities.ABFSMetaProject, refs); err != nil {
+	if err := c.Store.PutRefs(ctx, conf.ManifestServer, entities.ABFSMetaProject, refs); err != nil {
 		return fmt.Errorf("failed to update %s to %s: %s", ref, details.Hash, err)
 	}
 

@@ -17,8 +17,10 @@ package ws
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"text/tabwriter"
+	"time"
 
 	"github.com/spf13/pflag"
 
@@ -30,6 +32,8 @@ import (
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/workspaces"
 )
+
+const initialSyncPending = "(initial sync pending)"
 
 type wsCmd struct {
 	*root.RootCmd
@@ -95,7 +99,7 @@ func (c *wsCmd) run(path string) error {
 	}
 
 	if c.long {
-		c.printLong(wsStatus)
+		c.printLong(os.Stdout, wsStatus)
 	} else {
 		c.printShort(wsStatus)
 	}
@@ -108,26 +112,53 @@ func (c *wsCmd) printShort(wsStatus binding.WorkspaceStatus) {
 		status = " (conflicted)"
 	}
 	fmt.Printf("Workspace: %s%s\n", wsStatus.Name, status)
+	if wsStatus.LastSyncError != "" {
+		fmt.Fprintf(os.Stderr, "Sync Error: %s\n", wsStatus.LastSyncError)
+	}
 }
 
-func (c *wsCmd) printLong(wsStatus binding.WorkspaceStatus) {
+func (c *wsCmd) printLong(out io.Writer, wsStatus binding.WorkspaceStatus) {
 	status := ""
 	conflicts := len(wsStatus.Conflicts)
 	if conflicts > 0 {
 		status = fmt.Sprintf(" (%d conflicts)", conflicts)
 	}
 
-	w := tabwriter.NewWriter(os.Stdout, 16, 0, 2, ' ', 0)
+	w := tabwriter.NewWriter(out, 16, 0, 2, ' ', 0)
 	defer func() { _ = w.Flush() }()
 
 	_, _ = fmt.Fprintf(w, "Workspace:\t%s%s\n", wsStatus.Name, status)
+	if wsStatus.UUID != "" {
+		_, _ = fmt.Fprintf(w, "UUID:\t%s\n", wsStatus.UUID)
+	}
+	if !wsStatus.ClonedFrom.IsZero() {
+		_, _ = fmt.Fprintf(w, "Cloned From:\t%s\n", wsStatus.ClonedFrom)
+	}
 	_, _ = fmt.Fprintf(w, "Path:\t%s\n", wsStatus.Path)
+	// Mounts, update time and hash are only known once the background initial sync completes.
+	pendingInitialSync := wsStatus.LastSnapshot.IsZero()
+	activeMounts := wsStatus.ActiveMounts(time.Now())
+	if pendingInitialSync {
+		_, _ = fmt.Fprintf(w, "Mounts:\t%s\n", initialSyncPending)
+	} else if last, ok := binding.MostRecentMount(activeMounts); ok {
+		_, _ = fmt.Fprintf(w, "Mounts:\t%d (%s)\n", len(activeMounts), last.HostPath())
+	} else {
+		_, _ = fmt.Fprintf(w, "Mounts:\t0\n")
+	}
 	if conflicts > 0 {
 		_, _ = fmt.Fprintf(w, "Conflicts:\n")
 		for _, s := range wsStatus.Conflicts {
 			_, _ = fmt.Fprintf(w, "\t%s\n", s)
 		}
 	}
-	_, _ = fmt.Fprintf(w, "Last Update:\t%s\n", wsStatus.LastUpdate)
-	_, _ = fmt.Fprintf(w, "Snapshot Hash:\t%s\n", wsStatus.LastSnapshot)
+	if pendingInitialSync {
+		_, _ = fmt.Fprintf(w, "Last Update:\t%s\n", initialSyncPending)
+		_, _ = fmt.Fprintf(w, "Snapshot Hash:\t%s\n", initialSyncPending)
+	} else {
+		_, _ = fmt.Fprintf(w, "Last Update:\t%s\n", wsStatus.LastUpdate)
+		_, _ = fmt.Fprintf(w, "Snapshot Hash:\t%s\n", wsStatus.LastSnapshot)
+	}
+	if wsStatus.LastSyncError != "" {
+		_, _ = fmt.Fprintf(w, "Last Sync Error:\t%s\n", wsStatus.LastSyncError)
+	}
 }

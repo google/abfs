@@ -79,11 +79,12 @@ func (c *createPatchCmd) run(ctx context.Context, args []string) error {
 		Patch:   patch,
 	}
 
-	if err := storePatch.Encode(); err != nil {
+	encoded, err := storePatch.EncodeBytes()
+	if err != nil {
 		return fmt.Errorf("error encoding patch: %w", err)
 	}
 
-	if err := c.Store.PutObject(ctx, storePatch.Hash, storePatch.Encoded); err != nil {
+	if err := c.Store.PutObject(ctx, storePatch.Hash, encoded); err != nil {
 		return fmt.Errorf("error storing patch with hash %q: %w", storePatch.Hash, err)
 	}
 

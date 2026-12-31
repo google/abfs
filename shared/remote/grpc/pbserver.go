@@ -16,6 +16,7 @@ package grpc
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"google.golang.org/grpc/codes"
@@ -71,17 +72,6 @@ func (s *PBServer) Headers(ctx context.Context, req *pb.HeadersRequest) (*pb.Hea
 		pbHeaders[i] = &flatHeaders[i]
 	}
 	return &pb.HeadersReply{Headers: pbHeaders}, nil
-}
-
-// SHA256 implements ABFSServer.
-func (s *PBServer) SHA256(ctx context.Context, req *pb.SHA256Request) (*pb.SHA256Reply, error) {
-	keys := HashesFromInputBytes(req.Keys)
-	shas, err := s.server.SHA256(ctx, keys)
-	if err != nil {
-		return nil, err
-	}
-
-	return &pb.SHA256Reply{Sha256: OutputBytesFromSHA256(shas)}, nil
 }
 
 // GetObject implements ABFSServer.
@@ -191,6 +181,63 @@ func (s *PBServer) PutRefs(ctx context.Context, req *pb.PutRefsRequest) (*pb.Put
 		return nil, WrapErrorInStatus(err)
 	}
 	return &pb.PutRefsReply{}, nil
+}
+
+// XchgRef implements ABFSServer.
+func (s *PBServer) XchgRef(ctx context.Context, req *pb.XchgRefRequest) (*pb.XchgRefReply, error) {
+	desired := HashFromInputBytes(req.Desired)
+	current := HashFromInputBytes(req.Current)
+	if err := s.server.XchgRef(ctx, req.Server, req.Project, req.Ref, desired, current); err != nil {
+		return nil, WrapErrorInStatus(err)
+	}
+	return &pb.XchgRefReply{}, nil
+}
+
+// XchgRefs implements ABFSServer.
+func (s *PBServer) XchgRefs(ctx context.Context, req *pb.XchgRefsRequest) (*pb.XchgRefsReply, error) {
+	refs := make([]entities.RefXchg, len(req.Refs))
+	for i, rx := range req.Refs {
+		refs[i] = entities.RefXchg{
+			Ref:     rx.Ref,
+			Current: HashFromInputBytes(rx.Current),
+			Desired: HashFromInputBytes(rx.Desired),
+		}
+	}
+
+	if err := s.server.XchgRefs(ctx, req.Server, req.Project, refs); err != nil {
+		return nil, WrapErrorInStatus(err)
+	}
+	return &pb.XchgRefsReply{}, nil
+}
+
+// SHA256 implements ABFSServer.
+func (s *PBServer) SHA256(ctx context.Context, req *pb.SHA256Request) (*pb.SHA256Reply, error) {
+	keys := HashesFromInputBytes(req.Keys)
+	shas, err := s.server.SHA256(ctx, keys)
+	if err != nil {
+		return nil, err
+	}
+
+	return &pb.SHA256Reply{Sha256: OutputBytesFromSHA256(shas)}, nil
+}
+
+// DeepTree implements ABFSServer.
+func (s *PBServer) DeepTree(ctx context.Context, req *pb.DeepTreeRequest) (*pb.DeepTreeReply, error) {
+	tree := HashFromInputBytes(req.Tree)
+	dtHash, err := s.server.DeepTree(ctx, tree)
+	if err != nil {
+		if entities.IsNotExist(err) {
+			return nil, status.Error(codes.NotFound, err.Error())
+		}
+		if errors.Is(err, remote.ErrUnimplemented) {
+			return nil, status.Error(codes.Unimplemented, err.Error())
+		}
+		if errors.Is(err, remote.ErrInvalidArgument) {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		return nil, WrapErrorInStatus(err)
+	}
+	return &pb.DeepTreeReply{Deeptree: HashToBytes(dtHash)}, nil
 }
 
 // GetVersion implements ABFSServer.

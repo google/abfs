@@ -15,15 +15,20 @@
 package abfsrepo
 
 import (
+	"bytes"
+	"context"
 	"encoding/xml"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -170,6 +175,16 @@ func TestGetSyncTarget(t *testing.T) {
 			expected: "sync-target-value",
 		},
 		{
+			name: "explicit empty SYNC_TARGET does not fall back to TARGET_PRODUCT",
+			env: map[string]string{
+				"SYNC_TARGET":          "",
+				"TARGET_PRODUCT":       "prod",
+				"TARGET_RELEASE":       "trunk_staging",
+				"TARGET_BUILD_VARIANT": "userdebug",
+			},
+			expected: "",
+		},
+		{
 			name: "product and variant and release",
 			env: map[string]string{
 				"TARGET_PRODUCT":       "prod",
@@ -213,24 +228,131 @@ func TestGetSyncTarget(t *testing.T) {
 
 func TestFetchSmartSyncManifest(t *testing.T) {
 	t.Setenv("PATH", "")
-	// Spin up a test server
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Verify headers
-		if r.Header.Get("Content-Type") != "text/xml" {
-			t.Errorf("expected Content-Type text/xml, got %s", r.Header.Get("Content-Type"))
-		}
+	clearEnv := func() {
+		require.NoError(t, os.Unsetenv("SYNC_BRANCH"))
+		require.NoError(t, os.Unsetenv("SYNC_TARGET"))
+		require.NoError(t, os.Unsetenv("TARGET_PRODUCT"))
+		require.NoError(t, os.Unsetenv("TARGET_RELEASE"))
+		require.NoError(t, os.Unsetenv("TARGET_BUILD_VARIANT"))
+	}
 
-		// Read body
-		body, _ := io.ReadAll(r.Body)
-		expectedReq := marshalXMLRPCRequest("GetApprovedManifest", "master", "target-value")
-		if string(body) != expectedReq {
-			t.Errorf("expected request %q, got %q", expectedReq, string(body))
-		}
+	tests := []struct {
+		name           string
+		manifestBranch string
+		syncBranchOpt  map[string]string
+		env            map[string]string
+		expectedArgs   []string
+	}{
+		{
+			name:           "manifest branch and SYNC_TARGET",
+			manifestBranch: "refs/heads/master",
+			env: map[string]string{
+				"SYNC_TARGET": "target-value",
+			},
+			expectedArgs: []string{"master", "target-value"},
+		},
+		{
+			name:           "SYNC_BRANCH overrides manifestBranch with lunch target",
+			manifestBranch: "refs/heads/main",
+			env: map[string]string{
+				"SYNC_BRANCH":          "main-warmup",
+				"TARGET_PRODUCT":       "prod",
+				"TARGET_RELEASE":       "trunk_staging",
+				"TARGET_BUILD_VARIANT": "userdebug",
+			},
+			expectedArgs: []string{"main-warmup", "prod-trunk_staging-userdebug"},
+		},
+		{
+			name:           "empty SYNC_BRANCH falls back to manifestBranch",
+			manifestBranch: "refs/heads/main",
+			env: map[string]string{
+				"SYNC_BRANCH":          "",
+				"TARGET_PRODUCT":       "prod",
+				"TARGET_RELEASE":       "trunk_staging",
+				"TARGET_BUILD_VARIANT": "userdebug",
+			},
+			expectedArgs: []string{"main", "prod-trunk_staging-userdebug"},
+		},
+		{
+			name:           "unset SYNC_BRANCH and target sends branch only",
+			manifestBranch: "refs/heads/main",
+			env:            nil,
+			expectedArgs:   []string{"main"},
+		},
+		{
+			name:           "explicit empty SYNC_TARGET omits target argument",
+			manifestBranch: "refs/heads/main",
+			env: map[string]string{
+				"SYNC_BRANCH":          "main-warmup",
+				"SYNC_TARGET":          "",
+				"TARGET_PRODUCT":       "prod",
+				"TARGET_RELEASE":       "trunk_staging",
+				"TARGET_BUILD_VARIANT": "userdebug",
+			},
+			expectedArgs: []string{"main-warmup"},
+		},
+		{
+			name:           "SyncOpts.SyncBranch overrides matching manifestBranch",
+			manifestBranch: "refs/heads/main",
+			syncBranchOpt: map[string]string{
+				"main": "main-warmup",
+			},
+			expectedArgs: []string{"main-warmup"},
+		},
+		{
+			name:           "SyncOpts.SyncBranch does not override non-matching manifestBranch",
+			manifestBranch: "refs/heads/other",
+			syncBranchOpt: map[string]string{
+				"main": "main-warmup",
+			},
+			expectedArgs: []string{"other"},
+		},
+		{
+			name:           "SYNC_BRANCH env overrides SyncOpts.SyncBranch",
+			manifestBranch: "refs/heads/main",
+			syncBranchOpt: map[string]string{
+				"main": "main-warmup",
+			},
+			env: map[string]string{
+				"SYNC_BRANCH": "custom-env-branch",
+			},
+			expectedArgs: []string{"custom-env-branch"},
+		},
+		{
+			name:           "explicit empty SYNC_BRANCH env overrides SyncOpts.SyncBranch and falls back to manifestBranch",
+			manifestBranch: "refs/heads/main",
+			syncBranchOpt: map[string]string{
+				"main": "main-warmup",
+			},
+			env: map[string]string{
+				"SYNC_BRANCH": "",
+			},
+			expectedArgs: []string{"main"},
+		},
+	}
 
-		// Respond with success
-		w.Header().Set("Content-Type", "text/xml")
-		w.WriteHeader(http.StatusOK)
-		_, err := fmt.Fprint(w, `<?xml version="1.0"?>
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clearEnv()
+			for k, v := range tt.env {
+				require.NoError(t, os.Setenv(k, v))
+			}
+			defer clearEnv()
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Content-Type") != "text/xml" {
+					t.Errorf("expected Content-Type text/xml, got %s", r.Header.Get("Content-Type"))
+				}
+
+				body, _ := io.ReadAll(r.Body)
+				expectedReq := marshalXMLRPCRequest("GetApprovedManifest", tt.expectedArgs...)
+				if string(body) != expectedReq {
+					t.Errorf("expected request %q, got %q", expectedReq, string(body))
+				}
+
+				w.Header().Set("Content-Type", "text/xml")
+				w.WriteHeader(http.StatusOK)
+				_, err := fmt.Fprint(w, `<?xml version="1.0"?>
 <methodResponse>
   <params>
     <param>
@@ -245,27 +367,17 @@ func TestFetchSmartSyncManifest(t *testing.T) {
     </param>
   </params>
 </methodResponse>`)
-		require.NoError(t, err)
-	}))
-	defer server.Close()
+				require.NoError(t, err)
+			}))
+			defer server.Close()
 
-	r := &Repo{} // Empty repo is fine for callXMLRPC
-	opts := SyncOpts{}
-
-	// We need to construct the request body manually because fetchSmartSyncManifest uses getSyncTarget from env
-	require.NoError(t, os.Setenv("SYNC_TARGET", "target-value"))
-	defer func() { _ = os.Unsetenv("SYNC_TARGET") }()
-
-	r.manifestBranch = "refs/heads/master"
-
-	manifestXML, err := r.fetchSmartSyncManifest(t.Context(), server.URL, "", opts)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	expectedXML := "<manifest></manifest>"
-	if manifestXML != expectedXML {
-		t.Errorf("expected manifest %q, got %q", expectedXML, manifestXML)
+			r := &Repo{manifestBranch: tt.manifestBranch}
+			manifestXML, err := r.fetchSmartSyncManifest(t.Context(), server.URL, "", SyncOpts{
+				SyncBranch: tt.syncBranchOpt,
+			})
+			require.NoError(t, err)
+			require.Equal(t, "<manifest></manifest>", manifestXML)
+		})
 	}
 }
 
@@ -352,7 +464,7 @@ func TestCallManifestRPC_Errors(t *testing.T) {
 			statusCode:  http.StatusInternalServerError,
 			contentType: "text/xml",
 			response:    "internal server error",
-			expectedErr: "XML-RPC request failed with status: 500 Internal Server Error",
+			expectedErr: "failed with status: 500 Internal Server Error",
 		},
 		{
 			name:        "invalid xml",
@@ -407,8 +519,158 @@ func TestCallManifestRPC_Errors(t *testing.T) {
 			_, err := callManifestRPC(t.Context(), server.URL, "", "req", SyncOpts{})
 			require.Error(t, err)
 			require.Contains(t, err.Error(), tt.expectedErr)
+			if tt.statusCode != http.StatusOK {
+				require.Contains(t, err.Error(), fmt.Sprintf("XML-RPC request to %s failed with status:", server.URL))
+			}
 		})
 	}
+}
+
+type logWriterFunc func([]byte) (int, error)
+
+func (f logWriterFunc) Write(p []byte) (int, error) { return f(p) }
+
+func TestCallManifestRPC_Retry(t *testing.T) {
+	t.Setenv("PATH", "")
+
+	setBackoff := func(t *testing.T, d time.Duration) {
+		t.Helper()
+		orig := smartSyncRetryInitialBackoff
+		smartSyncRetryInitialBackoff = d
+		t.Cleanup(func() {
+			smartSyncRetryInitialBackoff = orig
+		})
+	}
+	captureLogs := func(t *testing.T, w io.Writer) {
+		t.Helper()
+		orig := log.Writer()
+		log.SetOutput(w)
+		t.Cleanup(func() {
+			log.SetOutput(orig)
+		})
+	}
+
+	const okXML = `<?xml version="1.0"?><methodResponse><params><param><value><array><data><value><boolean>1</boolean></value><value><string>ok</string></value></data></array></value></param></params></methodResponse>`
+
+	for _, status := range []int{http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout} {
+		t.Run(fmt.Sprintf("retries %d then succeeds", status), func(t *testing.T) {
+			setBackoff(t, 0)
+			var attempts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := attempts.Add(1)
+				if ct := r.Header.Get("Content-Type"); ct != "text/xml" {
+					t.Errorf("attempt %d: expected Content-Type text/xml, got %q", n, ct)
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("attempt %d: failed to read body: %v", n, err)
+				} else if string(body) != "req-body" {
+					t.Errorf("attempt %d: expected body %q, got %q", n, "req-body", string(body))
+				}
+
+				if n < 3 {
+					w.WriteHeader(status)
+					return
+				}
+				w.Header().Set("Content-Type", "text/xml")
+				w.WriteHeader(http.StatusOK)
+				if _, err := fmt.Fprint(w, okXML); err != nil {
+					t.Errorf("attempt %d: failed to write response: %v", n, err)
+				}
+			}))
+			defer server.Close()
+
+			got, err := callManifestRPC(t.Context(), server.URL, "", "req-body", SyncOpts{})
+			require.NoError(t, err)
+			require.Equal(t, "ok", got)
+			require.Equal(t, int32(3), attempts.Load())
+		})
+	}
+
+	t.Run("exhausts retries on persistent 502", func(t *testing.T) {
+		setBackoff(t, time.Millisecond)
+		var logs bytes.Buffer
+		captureLogs(t, &logs)
+		var attempts atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+		}))
+		defer server.Close()
+
+		_, err := callManifestRPC(t.Context(), server.URL, "", "req", SyncOpts{})
+		require.Error(t, err)
+		require.Equal(t, int32(smartSyncRetryMaxAttempts), attempts.Load())
+		require.Contains(t, err.Error(), server.URL)
+		require.Contains(t, err.Error(), "502 Bad Gateway")
+		require.Contains(t, err.Error(), fmt.Sprintf("after %d attempts", smartSyncRetryMaxAttempts))
+		require.Contains(t, logs.String(), "retrying in 1ms")
+		require.Contains(t, logs.String(), "retrying in 2ms")
+	})
+
+	for _, status := range []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusNotFound, http.StatusInternalServerError} {
+		t.Run(fmt.Sprintf("does not retry %d", status), func(t *testing.T) {
+			setBackoff(t, 0)
+			var attempts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempts.Add(1)
+				w.WriteHeader(status)
+			}))
+			defer server.Close()
+
+			_, err := callManifestRPC(t.Context(), server.URL, "", "req", SyncOpts{})
+			require.Error(t, err)
+			require.Equal(t, int32(1), attempts.Load())
+			require.Contains(t, err.Error(), server.URL)
+			require.NotContains(t, err.Error(), "after ")
+		})
+	}
+
+	t.Run("stops waiting on context cancellation", func(t *testing.T) {
+		setBackoff(t, time.Hour)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		captureLogs(t, logWriterFunc(func(p []byte) (int, error) {
+			if bytes.Contains(p, []byte("retrying in")) {
+				cancel()
+			}
+			return len(p), nil
+		}))
+
+		var attempts atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+		}))
+		defer server.Close()
+
+		_, err := callManifestRPC(ctx, server.URL, "", "req", SyncOpts{})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, int32(1), attempts.Load())
+		require.Contains(t, err.Error(), server.URL)
+		require.Contains(t, err.Error(), "retry canceled")
+	})
+
+	t.Run("redacts password from URL in error", func(t *testing.T) {
+		setBackoff(t, 0)
+		var logs bytes.Buffer
+		captureLogs(t, &logs)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+		}))
+		defer server.Close()
+
+		parsedURL, err := url.Parse(server.URL)
+		require.NoError(t, err)
+		parsedURL.User = url.UserPassword("testuser", "secretpass")
+
+		_, err = callManifestRPC(t.Context(), parsedURL.String(), "", "req", SyncOpts{})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), parsedURL.Host)
+		require.NotContains(t, err.Error(), "secretpass")
+		require.Contains(t, logs.String(), parsedURL.Host)
+		require.NotContains(t, logs.String(), "secretpass")
+	})
 }
 
 func TestSmartSyncProxy(t *testing.T) {
@@ -457,4 +719,5 @@ func TestSmartSyncProxy(t *testing.T) {
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "helper returned error error: auth failed")
 	})
+
 }

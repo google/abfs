@@ -17,6 +17,7 @@ package rbe
 import (
 	"encoding/json"
 	"fmt"
+	"sync"
 
 	"github.com/dgraph-io/badger/v4"
 
@@ -25,8 +26,10 @@ import (
 )
 
 type BadgerIdentityStore struct {
-	db   *badger.DB
-	path string
+	mu     sync.RWMutex
+	closed bool
+	db     *badger.DB
+	path   string
 }
 
 var _ IdentityStore = (*BadgerIdentityStore)(nil)
@@ -54,6 +57,12 @@ func (s *BadgerIdentityStore) Put(sha1 entities.Hash, node model.Node) error {
 		return fmt.Errorf("failed to marshal node: %w", err)
 	}
 
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return badger.ErrDBClosed
+	}
+
 	return s.db.Update(func(txn *badger.Txn) error {
 		// Key is the raw SHA-1 bytes.
 		return txn.Set(sha1[:], data)
@@ -64,6 +73,12 @@ func (s *BadgerIdentityStore) Put(sha1 entities.Hash, node model.Node) error {
 func (s *BadgerIdentityStore) PutMany(entries []IdentityEntry) error {
 	if len(entries) == 0 {
 		return nil
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return badger.ErrDBClosed
 	}
 
 	wb := s.db.NewWriteBatch()
@@ -87,6 +102,12 @@ func (s *BadgerIdentityStore) PutMany(entries []IdentityEntry) error {
 
 // Get retrieves the RBE node associated with a SHA-1 hash.
 func (s *BadgerIdentityStore) Get(sha1 entities.Hash) (model.Node, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return model.Node{}, false, fmt.Errorf("failed to get mapping for %s: %w", sha1, badger.ErrDBClosed)
+	}
+
 	var node model.Node
 	var found bool
 
@@ -112,7 +133,13 @@ func (s *BadgerIdentityStore) Get(sha1 entities.Hash) (model.Node, bool, error) 
 	return node, found, nil
 }
 
-// Close closes the underlying BadgerDB instance.
+// Close waits for in-flight operations to finish and closes the underlying BadgerDB instance.
 func (s *BadgerIdentityStore) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
 	return s.db.Close()
 }

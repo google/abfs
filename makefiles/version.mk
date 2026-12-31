@@ -1,4 +1,4 @@
-# Copyright 2026 Google LLC
+# Copyright 2023 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -16,3 +16,4 @@ VERSION := $(shell $(dir $(lastword $(MAKEFILE_LIST)))/get_version.sh)
 ifeq ($(VERSION), )
 $(error Failed to get version)
 endif
+MAJOR_MINOR_VER := $(shell echo "$(VERSION)" | grep -o '^[0-9]\+\.[0-9]\+' || echo "0.1")

@@ -16,10 +16,12 @@ package ninjalog
 
 import (
 	"crypto/sha1"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -54,9 +56,9 @@ func TestWriteEntryColumnsAligned(t *testing.T) {
 	require.NoError(t, nl.OpenForWrite())
 
 	ts := time.UnixMilli(1760000000123)
-	var want []*LogEntry
+	var want []LogEntry
 	for i, rt := range allRunTypes {
-		e := &LogEntry{
+		e := LogEntry{
 			Time:       ts,
 			Duration:   time.Duration(i*1234) * time.Millisecond,
 			RunType:    rt,
@@ -109,5 +111,175 @@ func TestWriteEntryColumnsAligned(t *testing.T) {
 		require.Equal(t, want[i].RespHash, got.RespHash)
 		require.Equal(t, want[i].Mismatches, got.Mismatches)
 		require.Equal(t, want[i].Target, got.Target)
+	}
+}
+
+func TestAsyncWriteEntry(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), ".ninja_log")
+	nl := New(logPath)
+
+	require.NoError(t, nl.OpenForWrite())
+
+	const numEntries = 100
+	expectedEntries := make([]LogEntry, numEntries)
+	for i := 0; i < numEntries; i++ {
+		var req, resp entities.Hash
+		req[0] = byte(i)
+		resp[0] = byte(i + 1)
+		ent := LogEntry{
+			Time:       time.Unix(int64(1700000000+i), int64(i*1000000)),
+			Duration:   time.Duration(i) * time.Millisecond,
+			RunType:    RunTypeCached,
+			ReqHash:    req,
+			RespHash:   resp,
+			Target:     fmt.Sprintf("target-%d", i),
+			Mismatches: i,
+		}
+		expectedEntries[i] = ent
+		require.NoError(t, nl.WriteEntry(ent))
+	}
+
+	require.NoError(t, nl.Close())
+
+	logs, err := nl.Parse()
+	require.NoError(t, err)
+	require.Len(t, logs, 1)
+	require.Len(t, logs[0].Entries, numEntries)
+
+	for i := 0; i < numEntries; i++ {
+		actual := logs[0].Entries[i]
+		expected := expectedEntries[i]
+		require.Equal(t, expected.Time.UnixMilli(), actual.Time.UnixMilli())
+		require.Equal(t, expected.RunType, actual.RunType)
+		require.Equal(t, expected.ReqHash, actual.ReqHash)
+		require.Equal(t, expected.RespHash, actual.RespHash)
+		require.Equal(t, expected.Target, actual.Target)
+		require.Equal(t, expected.Mismatches, actual.Mismatches)
+	}
+}
+
+func TestConcurrentWriteEntry(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), ".ninja_log")
+	nl := New(logPath)
+
+	require.NoError(t, nl.OpenForWrite())
+
+	const (
+		numGoroutines       = 20
+		entriesPerGoroutine = 100
+		totalEntries        = numGoroutines * entriesPerGoroutine
+	)
+
+	var wg sync.WaitGroup
+	wg.Add(numGoroutines)
+
+	for g := 0; g < numGoroutines; g++ {
+		go func(goroutineID int) {
+			defer wg.Done()
+			for i := 0; i < entriesPerGoroutine; i++ {
+				var req, resp entities.Hash
+				req[0] = byte(goroutineID)
+				resp[0] = byte(i)
+				ent := LogEntry{
+					Time:       time.Unix(1700000000, 0),
+					Duration:   100 * time.Millisecond,
+					RunType:    RunTypeLocal,
+					ReqHash:    req,
+					RespHash:   resp,
+					Target:     fmt.Sprintf("worker-%d-target-%d", goroutineID, i),
+					Mismatches: 0,
+				}
+				err := nl.WriteEntry(ent)
+				if err != nil {
+					t.Errorf("WriteEntry failed: %v", err)
+				}
+			}
+		}(g)
+	}
+
+	wg.Wait()
+	require.NoError(t, nl.Close())
+
+	logs, err := nl.Parse()
+	require.NoError(t, err)
+	require.Len(t, logs, 1)
+	require.Len(t, logs[0].Entries, totalEntries)
+}
+
+func TestWriteEntryNotOpen(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), ".ninja_log")
+	nl := New(logPath)
+
+	ent := LogEntry{Target: "foo"}
+	err := nl.WriteEntry(ent)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "not open for write")
+}
+
+func TestWriteEntryAfterClose(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), ".ninja_log")
+	nl := New(logPath)
+
+	require.NoError(t, nl.OpenForWrite())
+	require.NoError(t, nl.Close())
+
+	ent := LogEntry{Target: "foo"}
+	err := nl.WriteEntry(ent)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "not open for write")
+}
+
+func TestCloseIdempotent(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), ".ninja_log")
+	nl := New(logPath)
+
+	// Close before open
+	require.NoError(t, nl.Close())
+
+	// Open and multiple closes
+	require.NoError(t, nl.OpenForWrite())
+	require.NoError(t, nl.Close())
+	require.NoError(t, nl.Close())
+}
+
+func TestWriteEntryNil(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), ".ninja_log")
+	nl := New(logPath)
+
+	require.NoError(t, nl.OpenForWrite())
+	require.NoError(t, nl.Close())
+
+	logs, err := nl.Parse()
+	require.NoError(t, err)
+	require.Len(t, logs, 1)
+	require.Len(t, logs[0].Entries, 0)
+}
+
+func TestWriteEntryMutationSafe(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), ".ninja_log")
+	nl := New(logPath)
+
+	require.NoError(t, nl.OpenForWrite())
+
+	ent := LogEntry{
+		Time:     time.Unix(1700000000, 0),
+		Duration: 100 * time.Millisecond,
+		RunType:  RunTypeCached,
+		Target:   "initial",
+	}
+
+	for i := 0; i < 50; i++ {
+		ent.Target = fmt.Sprintf("target-%d", i)
+		require.NoError(t, nl.WriteEntry(ent))
+	}
+
+	require.NoError(t, nl.Close())
+
+	logs, err := nl.Parse()
+	require.NoError(t, err)
+	require.Len(t, logs, 1)
+	require.Len(t, logs[0].Entries, 50)
+	for i := 0; i < 50; i++ {
+		require.Equal(t, fmt.Sprintf("target-%d", i), logs[0].Entries[i].Target)
 	}
 }

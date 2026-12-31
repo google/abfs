@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"log"
 	"os"
 
 	"github.com/google/abfs/shared/entities"
@@ -30,13 +29,7 @@ func PushFile(ctx context.Context, fileName string, remote RemoteProvider) (hash
 	if err != nil {
 		return entities.Hash{}, 0, err
 	}
-	defer func() {
-		if retErr != nil {
-			if err := f.Close(); err != nil {
-				log.Printf("Failed to close file %s: %v", fileName, err)
-			}
-		}
-	}()
+	defer entities.CloseErrCheck(f, &retErr)
 
 	stat, err := f.Stat()
 	if err != nil {

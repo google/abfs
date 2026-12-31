@@ -61,6 +61,8 @@ func (c *completionCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 func (c *completionCmd) run(fl *pflag.FlagSet) error {
 	args := fl.Args()
 	if len(args) == 0 {
+		// Keep in sync with scripts/abfs-bash-completion.sh (shipped statically by abfs-common;
+		// unversioned as this wrapper is not expected to change across versions).
 		fmt.Println(`
 _abfs_completion() {
     local cur prev words cword

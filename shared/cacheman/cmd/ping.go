@@ -39,13 +39,13 @@ func NewPingCmd(c *cachemanCmd) *pingCmd {
 func (c *pingCmd) Spec() cmd.CmdSpec {
 	return cmd.CmdSpec{
 		Name:  "ping",
-		Usage: "[-t <timeout in seconds>]",
+		Usage: "[-t <timeout duration, e.g. 30s>]",
 		Desc:  `Ping cacheman to see if it is reachable.`,
 	}
 }
 
 func (c *pingCmd) RegisterFlags(fl *pflag.FlagSet) {
-	fl.DurationVarP(&c.timeout, "timeout", "t", 10*time.Second, "Timeout duration")
+	fl.DurationVarP(&c.timeout, "timeout", "t", 10*time.Second, "Timeout duration (e.g. 30s)")
 }
 
 func (c *pingCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {

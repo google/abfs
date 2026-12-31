@@ -83,36 +83,38 @@ func ParseRequestType(t string) RequestObjectType {
 type MessageType byte
 
 const (
-	FetchBlobType        MessageType = 0x01
-	FetchBlobRespType    MessageType = 0x02
-	FetchTreeType        MessageType = 0x03
-	FetchTreeRespType    MessageType = 0x04
-	FetchObjectType      MessageType = 0x05
-	FetchObjectRespType  MessageType = 0x06
-	NewBlobType          MessageType = 0x07
-	NewTreeType          MessageType = 0x08
-	NewObjectType        MessageType = 0x09
-	FetchGitObjectType   MessageType = 0x0a
-	GetStatType          MessageType = 0x0b
-	GetStatRespType      MessageType = 0x0c
-	VersionType          MessageType = 0x0d
-	NotifyUseType        MessageType = 0x0e
-	IdentityPutReqType   MessageType = 0x0f
-	IdentityPutRespType  MessageType = 0x10
-	IdentityGetReqType   MessageType = 0x11
-	IdentityGetRespType  MessageType = 0x12
-	MapResultsReqType    MessageType = 0x13
-	MapResultsRespType   MessageType = 0x14
-	PutInMapReqType      MessageType = 0x15
-	PutInMapRespType     MessageType = 0x16
-	FetchARIType         MessageType = 0x17
-	FetchARIRespType     MessageType = 0x18
-	InitDeeptreeReqType  MessageType = 0x19
-	InitDeeptreeRespType MessageType = 0x1a
-	CheckStatusType      MessageType = 0x1b
-	CheckStatusRespType  MessageType = 0x1c
-	FetchCASBlobType     MessageType = 0x1d
-	FetchCASBlobRespType MessageType = 0x1e
+	FetchBlobType           MessageType = 0x01
+	FetchBlobRespType       MessageType = 0x02
+	FetchTreeType           MessageType = 0x03
+	FetchTreeRespType       MessageType = 0x04
+	FetchObjectType         MessageType = 0x05
+	FetchObjectRespType     MessageType = 0x06
+	NewBlobType             MessageType = 0x07
+	NewTreeType             MessageType = 0x08
+	NewObjectType           MessageType = 0x09
+	FetchGitObjectType      MessageType = 0x0a
+	GetStatType             MessageType = 0x0b
+	GetStatRespType         MessageType = 0x0c
+	VersionType             MessageType = 0x0d
+	NotifyUseType           MessageType = 0x0e
+	IdentityPutReqType      MessageType = 0x0f
+	IdentityPutRespType     MessageType = 0x10
+	IdentityGetReqType      MessageType = 0x11
+	IdentityGetRespType     MessageType = 0x12
+	MapResultsReqType       MessageType = 0x13
+	MapResultsRespType      MessageType = 0x14
+	PutInMapReqType         MessageType = 0x15
+	PutInMapRespType        MessageType = 0x16
+	FetchARIType            MessageType = 0x17
+	FetchARIRespType        MessageType = 0x18
+	InitDeeptreeReqType     MessageType = 0x19
+	InitDeeptreeRespType    MessageType = 0x1a
+	CheckStatusType         MessageType = 0x1b
+	CheckStatusRespType     MessageType = 0x1c
+	FetchCASBlobType        MessageType = 0x1d
+	FetchCASBlobRespType    MessageType = 0x1e
+	FetchBlobsBatchType     MessageType = 0x1f
+	FetchBlobsBatchRespType MessageType = 0x20
 )
 
 type ResultType byte
@@ -645,6 +647,45 @@ func WriteCheckStatusResp(w io.Writer, reqID RequestID, result ResultType, errCo
 	buf = binary.LittleEndian.AppendUint32(buf, uint32(reqID))
 	buf = append(buf, byte(result))
 	buf = binary.LittleEndian.AppendUint32(buf, uint32(errCode))
+	_, err := w.Write(buf)
+	return err
+}
+
+type FetchBlobsBatchReq struct {
+	RequestID RequestID
+	Hashes    []entities.Hash
+}
+
+func ReadFetchBlobsBatchReq(r io.Reader) (*FetchBlobsBatchReq, error) {
+	var reqID uint32
+	if err := binary.Read(r, binary.LittleEndian, &reqID); err != nil {
+		return nil, err
+	}
+	var count uint16
+	if err := binary.Read(r, binary.LittleEndian, &count); err != nil {
+		return nil, err
+	}
+	hashes := make([]entities.Hash, count)
+	for i := 0; i < int(count); i++ {
+		if err := readHash(r, &hashes[i]); err != nil {
+			return nil, err
+		}
+	}
+	return &FetchBlobsBatchReq{
+		RequestID: RequestID(reqID),
+		Hashes:    hashes,
+	}, nil
+}
+
+func WriteFetchBlobsBatchResp(w io.Writer, reqID RequestID, results []ResultType) error {
+	buf := make([]byte, 0, 1+4+1+2+len(results))
+	buf = append(buf, byte(FetchBlobsBatchRespType))
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(reqID))
+	buf = append(buf, byte(ResultSuccess))
+	buf = binary.LittleEndian.AppendUint16(buf, uint16(len(results)))
+	for _, res := range results {
+		buf = append(buf, byte(res))
+	}
 	_, err := w.Write(buf)
 	return err
 }

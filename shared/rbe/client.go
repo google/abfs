@@ -157,7 +157,10 @@ func (c *RBEClient) GetObject(ctx context.Context, key entities.Hash) (remote.Co
 }
 
 // PutObject uploads an object to RBE and records the SHA-1 -> SHA-256 mapping.
-func (c *RBEClient) PutObject(ctx context.Context, key entities.Hash, reader remote.ContentReadCloser) error {
+func (c *RBEClient) PutObject(ctx context.Context, key entities.Hash, reader remote.ContentReadCloser) (retErr error) {
+	if reader != nil {
+		defer entities.CloseErrCheck(reader, &retErr)
+	}
 	// ABFS objects in PutObject are prefixed with their header.
 	objType, size, err := objects.ReadHeader(reader)
 	if err != nil {
@@ -243,6 +246,26 @@ func (c *RBEClient) PutRefs(ctx context.Context, server string, project string, 
 	return nil
 }
 
+// XchgRef delegates to fallback.
+func (c *RBEClient) XchgRef(ctx context.Context, server string, project string, ref string, desired entities.Hash, current entities.Hash) error {
+	return nil
+}
+
+// XchgRefs delegates to fallback.
+func (c *RBEClient) XchgRefs(ctx context.Context, server string, project string, refs []entities.RefXchg) error {
+	return nil
+}
+
+// SHA256 is unimplemented.
+func (c *RBEClient) SHA256(ctx context.Context, keys []entities.Hash) ([]entities.SHA256, error) {
+	return nil, errors.New("not implemented")
+}
+
+// DeepTree is not supported on RBE backends.
+func (c *RBEClient) DeepTree(ctx context.Context, tree entities.Hash) (entities.Hash, error) {
+	return entities.ZeroHash, fmt.Errorf("%w: DeepTree is not supported in RBE", remote.ErrUnimplemented)
+}
+
 // Mark delegates to fallback.
 func (c *RBEClient) Mark(ctx context.Context, hash entities.Hash, key, value string) (int64, error) {
 	return 0, nil
@@ -256,11 +279,6 @@ func (c *RBEClient) Version(ctx context.Context) (string, error) {
 // WhoAmI returns identity information.
 func (c *RBEClient) WhoAmI(ctx context.Context) (string, error) {
 	return "RBEClient", nil
-}
-
-// SHA256 is unimplemented.
-func (c *RBEClient) SHA256(ctx context.Context, keys []entities.Hash) ([]entities.SHA256, error) {
-	return nil, errors.New("not implemented")
 }
 
 func (c *RBEClient) Close() error {

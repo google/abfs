@@ -23,6 +23,11 @@ const (
 	ConfigSyncRemoteURL     = "repo.syncstate.remote.origin.url"
 	ConfigSyncDefaultRemote = "repo.syncstate.branch.default.remote"
 	ConfigSyncDefaultMerge  = "repo.syncstate.branch.default.merge"
+
+	// ConfigCheckoutSmartSync is the checkout's smart sync default, set by `repo init --[no-]smart-sync`.
+	ConfigCheckoutSmartSync = "repo.smartsync"
+	// ConfigUserSmartSync is the per-user smart sync default in ~/.repoconfig/config.
+	ConfigUserSmartSync = "sync.smartsync"
 )
 
 func (r *Repo) loadConfig() error {

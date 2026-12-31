@@ -72,11 +72,11 @@ abfs --remote-servers $SERVER:50051 --disable-tls init
 
 </details>
 
-If there are issues, you need to check `abfs cacheman tail` to debug and then can run `abfs cacheman restart` after attempting any fixes.
+If there are issues, you need to check `abfs cacheman tail` to debug and then can run `abfs cacheman restart` after attempting any fixes. If `init` fails because `systemctl --user` failed, see [Troubleshooting](#abfs-init-says-systemctl---user-failed).
 
 ### Mount
 
-This will create a workspace named `dev` and mount it onto your machine. Any source changes you make will be persisted to the remote ABFS cache so you can unmount safely and remount at a later time. Replace `android-latest-release` with your branch name.
+This will create a workspace named `dev` and mount it onto your machine. Your source changes are synced to the remote ABFS cache in the background, so you can unmount and remount at a later time. This shouldn't replace proper version control, however. Large or valuable changes should be pushed to a remote version control server to avoid data loss. Replace `android-latest-release` with your branch name.
 
 ```sh
 MOUNT=mnt
@@ -139,3 +139,22 @@ abfs remount --ws dev $MOUNT
 ```
 
 Now your tree with all of your changes will be back. See the [Workspace docs](WORKSPACES.md) for more details.
+
+## Troubleshooting
+
+### `abfs init` says `systemctl --user` failed
+
+Cacheman runs as a systemd user service, so `abfs init` needs a systemd user manager for your account. Enable one, then run `init` again with the same flags:
+
+```sh
+sudo loginctl enable-linger "$USER"
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+```
+
+On GCE VMs that use OS Login, if that fails, let `systemd-logind` reach the metadata server, then repeat the commands above and run `init` again:
+
+```sh
+sudo mkdir -p /etc/systemd/system/systemd-logind.service.d
+printf '[Service]\nIPAddressAllow=169.254.169.254\nRestrictAddressFamilies=AF_INET\n' | sudo tee /etc/systemd/system/systemd-logind.service.d/10-oslogin-metadata.conf
+sudo systemctl daemon-reload && sudo systemctl restart systemd-logind
+```

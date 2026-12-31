@@ -30,7 +30,7 @@ import (
 type Hash = entities.Hash
 
 const clientVersion = "0.1.3"
-const serverMinVersion = "0.1.1"
+const serverMinVersion = "0.1.2"
 
 const (
 	// TODO: reduce timeout values after measuring actual times
@@ -47,20 +47,35 @@ type ABFSClient struct {
 var _ remote.RemoteProvider = (*ABFSClient)(nil)
 
 type ABFSClientOpts struct {
-	Servers         []string
-	AuthInfo        instance.AuthInfo
-	SkipHealthCheck bool
+	Servers []string
+	// ConnsPerServer is the number of connections to open to each address in
+	// Servers. Values below 1 are treated as 1.
+	//
+	// gRPC caps the number of concurrent RPCs on a single connection
+	// (MAX_CONCURRENT_STREAMS), so throughput sensitive clients need a pool of
+	// connections per server to saturate the link. In a future grpc-go, this should
+	// no longer be needed because gRPC will silently create more connections
+	// when MAX_CONCURRENT_STREAMS is reached.
+	// See https://github.com/grpc/grpc/issues/21386
+	ConnsPerServer     int
+	AuthInfo           instance.AuthInfo
+	SkipHealthCheck    bool
+	DisableCompression bool
 }
 
 func NewABFSClient(o *ABFSClientOpts) (*ABFSClient, error) {
 	if len(o.Servers) == 0 {
 		return nil, errors.New("empty server list provided")
 	}
+	connsPerServer := o.ConnsPerServer
+	if connsPerServer < 1 {
+		connsPerServer = 1
+	}
 	tokenSource, err := auth.GenerateTokenSource(o.AuthInfo)
 	if err != nil {
 		return nil, err
 	}
-	cm, err := newConnectionManager(o.Servers, tokenSource, o.AuthInfo.RootCAFile, o.AuthInfo.DisableTLS, o.SkipHealthCheck)
+	cm, err := newConnectionManager(o.Servers, connsPerServer, tokenSource, o.AuthInfo, o.SkipHealthCheck, o.DisableCompression)
 	if err != nil {
 		return nil, err
 	}
@@ -89,14 +104,6 @@ func (c *ABFSClient) Headers(ctx context.Context, keys []remote.Hash) ([]entitie
 	defer cancel()
 
 	return c.cm.get(entities.ZeroHash).Headers(ctx, keys)
-}
-
-// SHA256 implements remote.RemoteProvider.
-func (c *ABFSClient) SHA256(ctx context.Context, keys []remote.Hash) ([]entities.SHA256, error) {
-	ctx, cancel := context.WithTimeout(ctx, rpcCallTimeout)
-	defer cancel()
-
-	return c.cm.get(entities.ZeroHash).SHA256(ctx, keys)
 }
 
 // GetObject implements remote.RemoteProvider.
@@ -153,12 +160,44 @@ func (c *ABFSClient) PutRefs(ctx context.Context, server string, project string,
 	return c.cm.getRefs().PutRefs(ctx, instance.MaybeRemoveScheme(server), project, refs)
 }
 
+// XchgRef implements remote.RemoteProvider.
+func (c *ABFSClient) XchgRef(ctx context.Context, server string, project string, ref string, desired entities.Hash, current entities.Hash) error {
+	ctx, cancel := context.WithTimeout(ctx, rpcCallTimeout)
+	defer cancel()
+
+	return c.cm.getRefs().XchgRef(ctx, instance.MaybeRemoveScheme(server), project, ref, desired, current)
+}
+
+// XchgRefs implements remote.RemoteProvider.
+func (c *ABFSClient) XchgRefs(ctx context.Context, server string, project string, refs []entities.RefXchg) error {
+	ctx, cancel := context.WithTimeout(ctx, rpcCallTimeout)
+	defer cancel()
+
+	return c.cm.getRefs().XchgRefs(ctx, instance.MaybeRemoveScheme(server), project, refs)
+}
+
 // SearchRefs implements remote.RemoteProvider.
 func (c *ABFSClient) SearchRefs(ctx context.Context, server string, project string, refPrefix string, limit int) ([]entities.ProjectRefHash, error) {
 	ctx, cancel := context.WithTimeout(ctx, rpcCallTimeout)
 	defer cancel()
 
 	return c.cm.getRefs().SearchRefs(ctx, instance.MaybeRemoveScheme(server), project, refPrefix, limit)
+}
+
+// SHA256 implements remote.RemoteProvider.
+func (c *ABFSClient) SHA256(ctx context.Context, keys []remote.Hash) ([]entities.SHA256, error) {
+	ctx, cancel := context.WithTimeout(ctx, rpcCallTimeout)
+	defer cancel()
+
+	return c.cm.get(entities.ZeroHash).SHA256(ctx, keys)
+}
+
+// DeepTree implements remote.RemoteProvider.
+func (c *ABFSClient) DeepTree(ctx context.Context, tree Hash) (Hash, error) {
+	ctx, cancel := context.WithTimeout(ctx, rpcCallTimeout)
+	defer cancel()
+
+	return c.cm.get(tree).DeepTree(ctx, tree)
 }
 
 func (c *ABFSClient) Mark(ctx context.Context, hash Hash, key, value string) (int64, error) {

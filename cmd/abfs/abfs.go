@@ -15,9 +15,7 @@
 package main
 
 import (
-	"log"
 	"syscall"
-	"time"
 
 	"go.coder.com/cli"
 
@@ -39,7 +37,6 @@ import (
 	"github.com/google/abfs/cmd/abfs/du"
 	"github.com/google/abfs/cmd/abfs/edit"
 	"github.com/google/abfs/cmd/abfs/eval"
-	"github.com/google/abfs/cmd/abfs/expiration"
 	"github.com/google/abfs/cmd/abfs/export"
 	"github.com/google/abfs/cmd/abfs/fetch"
 	fileaccess "github.com/google/abfs/cmd/abfs/file-access"
@@ -59,7 +56,6 @@ import (
 	"github.com/google/abfs/cmd/abfs/ls"
 	"github.com/google/abfs/cmd/abfs/mount"
 	mountclient "github.com/google/abfs/cmd/abfs/mount-client"
-	"github.com/google/abfs/cmd/abfs/nsjail"
 	"github.com/google/abfs/cmd/abfs/purge"
 	"github.com/google/abfs/cmd/abfs/push"
 	"github.com/google/abfs/cmd/abfs/put"
@@ -75,6 +71,7 @@ import (
 	"github.com/google/abfs/cmd/abfs/tar"
 	testclient "github.com/google/abfs/cmd/abfs/test-client"
 	testcreds "github.com/google/abfs/cmd/abfs/test-creds"
+	testrbe "github.com/google/abfs/cmd/abfs/test-rbe"
 	"github.com/google/abfs/cmd/abfs/unmount"
 	versioncmd "github.com/google/abfs/cmd/abfs/version"
 	"github.com/google/abfs/cmd/abfs/ws"
@@ -83,27 +80,16 @@ import (
 	"github.com/google/abfs/shared/cmd/root"
 	"github.com/google/abfs/shared/instance"
 	"github.com/google/abfs/shared/remote"
-	"github.com/google/abfs/shared/version"
 )
-
-func expired() bool {
-	if !version.HasExpiration() {
-		return false
-	}
-
-	exp, err := version.Expiration()
-	if err != nil {
-		log.Printf("Expiration check error : %v", err)
-		return true
-	}
-
-	return exp.Compare(time.Now()) == -1
-}
 
 // We need to health-check ARES so cacheman knows if it is supported or not
 func NewARESClient(address string, authInfo instance.AuthInfo) (remote.ARESService, error) {
 	return aresclient.NewARESClient(address, authInfo)
 }
+
+// extraCommands are added after the built-in commands. Files in this package
+// can append to it from init().
+var extraCommands []func(*root.RootCmd) cmd.ABFSCmd
 
 func populateRootABFSCommands() *root.RootCmd {
 	r := root.NewRootCommand()
@@ -116,7 +102,6 @@ func populateRootABFSCommands() *root.RootCmd {
 		remount.NewCmd(r),
 		unmount.NewCmd(r),
 		setup.NewCmd(r),
-		nsjail.NewCmd(r),
 		cacheman.NewCmd(r, NewARESClient),
 		inspect.NewCmd(r),
 		rbe.NewCmd(r),
@@ -153,7 +138,6 @@ func populateRootABFSCommands() *root.RootCmd {
 		gitclone.NewCmd(r),
 		completion.NewCmd(r),
 		license.NewCmd(r),
-		expiration.NewCmd(r),
 		casfsroot.NewCmd(r),
 		locate.NewCmd(r),
 		ares.NewCmd(r),
@@ -161,18 +145,16 @@ func populateRootABFSCommands() *root.RootCmd {
 		instancecmd.NewCmd(r),
 		sysreport.NewCmd(r),
 		testcreds.NewCmd(r),
+		testrbe.NewCmd(r),
 		gitpusherassign.NewCmd(r),
 		importer.NewCmd(r),
 		reposetup.NewCmd(r),
 		ws.NewCmd(r),
+		server.NewCmd(r),
+		gitpusher.NewCmd(r),
 	}
-
-	f := instance.DefaultFlavor.Name
-	if f == "abfs" || f == "abfs.server" {
-		r.Commands = append(r.Commands, server.NewCmd(r))
-	}
-	if f == "abfs" || f == "abfs.pusher" {
-		r.Commands = append(r.Commands, gitpusher.NewCmd(r))
+	for _, newCmd := range extraCommands {
+		r.Commands = append(r.Commands, newCmd(r))
 	}
 
 	return r
@@ -180,10 +162,6 @@ func populateRootABFSCommands() *root.RootCmd {
 
 func main() {
 	syscall.Umask(0022)
-
-	if expired() {
-		log.Fatal("The binary time allotment has elapsed")
-	}
 
 	r := populateRootABFSCommands()
 

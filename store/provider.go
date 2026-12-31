@@ -64,7 +64,7 @@ func (p *Provider) FetchTree(ctx context.Context, key entities.Hash) error {
 }
 
 func (p *Provider) FetchObject(ctx context.Context, key entities.Hash) error {
-	return p.casProvider.FetchDirEntries(bindcas.CASHash(&key))
+	return p.casProvider.FetchObject(bindcas.CASHash(&key))
 }
 
 func (p *Provider) NewBlob(ctx context.Context, key entities.Hash) error {
@@ -92,16 +92,28 @@ func (p *Provider) FetchMapResults(ctx context.Context, id entities.Hash) error 
 	return p.client.FetchMapRequest(id)
 }
 
-func (p *Provider) GetRefs(server string, project string, refs []string) ([]entities.Hash, error) {
-	return p.client.GetRefs(server, project, refs)
+func (p *Provider) DeepTree(ctx context.Context, tree entities.Hash) (entities.Hash, error) {
+	return p.client.DeepTree(ctx, tree)
 }
 
-func (p *Provider) PutRefs(server string, project string, refs []entities.RefHash, blocking bool) error {
-	return p.client.PutRefs(server, project, refs, blocking)
+func (p *Provider) GetRefs(ctx context.Context, server string, project string, refs []string) ([]entities.Hash, error) {
+	return p.client.GetRefs(ctx, server, project, refs)
 }
 
-func (p *Provider) SearchRefs(server string, project string, refPrefix string, limit int) ([]entities.ProjectRefHash, error) {
-	return p.client.SearchRefs(server, project, refPrefix, limit)
+func (p *Provider) PutRefs(ctx context.Context, server string, project string, refs []entities.RefHash, blocking bool) error {
+	return p.client.PutRefs(ctx, server, project, refs, blocking)
+}
+
+func (p *Provider) XchgRef(ctx context.Context, server string, project string, ref string, desired entities.Hash, current entities.Hash, blocking bool) error {
+	return p.client.XchgRef(ctx, server, project, ref, desired, current, blocking)
+}
+
+func (p *Provider) XchgRefs(ctx context.Context, server string, project string, refs []entities.RefXchg, blocking bool) error {
+	return p.client.XchgRefs(ctx, server, project, refs, blocking)
+}
+
+func (p *Provider) SearchRefs(ctx context.Context, server string, project string, refPrefix string, limit int) ([]entities.ProjectRefHash, error) {
+	return p.client.SearchRefs(ctx, server, project, refPrefix, limit)
 }
 
 func (p *Provider) FetchGitObject(ctx context.Context, key entities.Hash) error {
@@ -120,8 +132,8 @@ func (p *Provider) KeepAlive(ctx context.Context, key entities.Hash) error {
 	return p.client.KeepAlive(key)
 }
 
-func (p *Provider) IsObjectRemote(ctx context.Context, key entities.Hash) (bool, error) {
-	return p.client.IsObjectRemote(key)
+func (p *Provider) IsObjectLocalOnly(ctx context.Context, key entities.Hash) (bool, error) {
+	return p.client.IsObjectLocalOnly(key)
 }
 
 func (p *Provider) StartGC(ctx context.Context) error {

@@ -20,6 +20,7 @@ import (
 	"log"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/spf13/pflag"
 
 	"github.com/google/abfs/binding"
@@ -98,21 +99,17 @@ func (c *snapshotCmd) snapshot(ctx context.Context) (*binding.WSSnapshot, error)
 		return nil, err
 	}
 
-	md, err := c.abfs.MountDetails()
+	wsSnap := &binding.WSSnapshot{
+		Version:  binding.CurrentWSSnapshotVersion,
+		UUID:     uuid.NewString(),
+		Time:     time.Now(),
+		Snapshot: snap,
+	}
+	encoded, err := wsSnap.EncodeBytes()
 	if err != nil {
 		return nil, err
 	}
-
-	wsSnap := &binding.WSSnapshot{
-		Version:      binding.CurrentWSSnapshotVersion,
-		MountDetails: md.Hash,
-		Time:         time.Now(),
-		Snapshot:     snap,
-	}
-	if err := wsSnap.Encode(); err != nil {
-		return nil, err
-	}
-	if err := c.abfs.Store().PutObject(ctx, wsSnap.Hash, wsSnap.Encoded); err != nil {
+	if err := c.abfs.Store().PutObject(ctx, wsSnap.Hash, encoded); err != nil {
 		return nil, err
 	}
 	return wsSnap, nil

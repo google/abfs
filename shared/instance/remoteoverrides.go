@@ -15,6 +15,7 @@
 package instance
 
 import (
+	"fmt"
 	"slices"
 )
 
@@ -32,6 +33,14 @@ func (c *ConfigRemoteOverrides) UnmarshalYAML(unmarshal func(interface{}) error)
 }
 
 func (c *ConfigRemoteOverrides) Validate() error {
+	for i, override := range c.Overrides {
+		if override.Config.RBECredHelper != nil {
+			return fmt.Errorf("override %d: rbe-cred-helper cannot be set in remote config overrides", i)
+		}
+		if override.Config.RBECredHelperArgs != nil {
+			return fmt.Errorf("override %d: rbe-cred-helper-args cannot be set in remote config overrides", i)
+		}
+	}
 	return nil
 }
 
@@ -88,5 +97,6 @@ func ResolveRemoteConfig(clientInfo ClientInfo, overrides *ConfigRemoteOverrides
 			config.Apply(&override.Config)
 		}
 	}
+	config.stripLocalOnlyFields()
 	return config
 }

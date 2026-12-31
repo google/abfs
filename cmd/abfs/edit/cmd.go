@@ -111,7 +111,7 @@ func (c *editCmd) run(ctx context.Context) error {
 				return err
 			}
 			if c.addFile && c.hashPath.Path == "." {
-				return c.addRef()
+				return c.addRef(ctx)
 			}
 			return fmt.Errorf("cannot find reference %q. Use --add and with no path to create the ref pointing to an empty dir", c.hashPath.Ref)
 		}
@@ -148,10 +148,10 @@ func (c *editCmd) run(ctx context.Context) error {
 		return nil
 	}
 
-	return c.updateRef(res, newRootHash)
+	return c.updateRef(ctx, res, newRootHash)
 }
 
-func (c *editCmd) addRef() error {
+func (c *editCmd) addRef(ctx context.Context) error {
 	server := c.hashPath.Server
 	if server == "" {
 		server = entities.ABFSMetaServer
@@ -162,7 +162,7 @@ func (c *editCmd) addRef() error {
 		project = entities.ABFSMetaProject
 	}
 
-	err := c.Store.PutRefs(server, project, []entities.RefHash{
+	err := c.Store.PutRefs(ctx, server, project, []entities.RefHash{
 		{
 			Ref:  c.hashPath.Ref,
 			Hash: entities.EmptyDirHash, // When creating a new ref, we point it to an empty directory.
@@ -213,7 +213,7 @@ func (c *editCmd) applyFromStdin() error {
 	if err != nil {
 		return err
 	}
-	defer inFile.Close()
+	defer func() { _ = inFile.Close() }()
 	return c.fs.ImportFile(inFile, c.hashPath.Path)
 }
 
@@ -268,7 +268,7 @@ func (c *editCmd) applyInteractiveEdit() error {
 			if err != nil {
 				return err
 			}
-			defer f.Close()
+			defer func() { _ = f.Close() }()
 			return c.fs.ImportFile(f, c.hashPath.Path)
 		},
 	})
@@ -380,15 +380,15 @@ func (c *editCmd) vimSpecs() (string, []editor.VimKeySpec) {
 	return "yaml", specs
 }
 
-func (c *editCmd) updateRef(res *hashpath.Resolution, newRootHash entities.Hash) error {
+func (c *editCmd) updateRef(ctx context.Context, res *hashpath.Resolution, newRootHash entities.Hash) error {
 	segs := strings.SplitN(res.Ref, "@", 3)
 	ref, project, server := segs[0], segs[1], segs[2]
-	if currentHash, err := c.Store.GetRefs(server, project, []string{ref}); err != nil {
+	if currentHash, err := c.Store.GetRefs(ctx, server, project, []string{ref}); err != nil {
 		return fmt.Errorf("could not resolve the ref %s, %w", res.Ref, err)
 	} else if currentHash[0] != res.Base {
 		return fmt.Errorf("cannot update ref %s to %s since is changed since the initial load (from %s to %s)", res.Ref, newRootHash, currentHash[0], res.Base)
 	}
-	if err := c.Store.PutRefs(server, project, []entities.RefHash{{Ref: ref, Hash: newRootHash}}); err != nil {
+	if err := c.Store.PutRefs(ctx, server, project, []entities.RefHash{{Ref: ref, Hash: newRootHash}}); err != nil {
 		return err
 	}
 	fmt.Printf("Updated %s to %s\n", res.Ref, newRootHash)

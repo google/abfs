@@ -16,6 +16,7 @@ package casgit
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -70,7 +71,7 @@ type Branch struct {
 }
 
 func (b *Branch) TrackingRef() string {
-	// TODO: We need to read the mapping from refspecs
+	// TODO (b/325514695): We need to read the mapping from refspecs
 	if b.Remote == "" || b.Merge == "" {
 		return ""
 	}
@@ -95,23 +96,41 @@ func (r *GitRepo) Project() string {
 	return r.project
 }
 
+// directRemoteSchemes are URL schemes accepted as a remote URL instead of a
+// remote name.
+var directRemoteSchemes = []string{"http", "https", "git", "ssh"}
+
+// canonicalRemoteHost maps a remote URL host to the server name used by the
+// ABFS store.
+var canonicalRemoteHost = func(scheme, host string) string { return host }
+
+// isDirectRemoteURL reports whether s is a URL with one of the
+// directRemoteSchemes.
+func isDirectRemoteURL(s string) bool {
+	for _, scheme := range directRemoteSchemes {
+		if strings.HasPrefix(s, scheme+"://") {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *GitRepo) setRemoteURL(remoteURL string) error {
 	parsed, err := url.Parse(remoteURL)
 	if err != nil {
 		return fmt.Errorf("failed to parse repository URL %s: %v", remoteURL, err)
 	}
-	switch parsed.Scheme {
-	case "":
+	if parsed.Scheme == "" {
 		return fmt.Errorf("repository URL must be a remote repository")
 	}
 	r.remoteURL = remoteURL
-	r.server = parsed.Host
+	r.server = canonicalRemoteHost(parsed.Scheme, parsed.Host)
 	r.project = strings.Trim(parsed.Path, "/")
 	return nil
 }
 
 func (r *GitRepo) addPacks(ctx context.Context) error {
-	packs, err := binding.FetchPacksFromStore(ctx, r.server, r.project, r.casgit.client.Store())
+	packs, err := binding.FetchPacksFromStore(ctx, r.server, r.project, r.casgit.store)
 	if err != nil {
 		return fmt.Errorf("failed to fetch packs from store for server: %q project: %q err: %w", r.server, r.project, err)
 	}
@@ -216,6 +235,9 @@ func (r *GitRepo) loadCurrentHead() error {
 
 	h, err := r.resolveRefContent(r.head)
 	if err != nil {
+		if entities.IsNotExist(err) {
+			return nil
+		}
 		return err
 	}
 	r.headHash = h
@@ -365,11 +387,15 @@ func (r *GitRepo) DiffHeadWorkDir(ctx context.Context) ([]dirsync.DiffAction, er
 }
 
 func (r *GitRepo) DiffHeadTree(ctx context.Context, treeHash entities.Hash) ([]dirsync.DiffAction, error) {
-	headC, err := r.casgit.ResolveCommit(ctx, r.headHash)
-	if err != nil {
-		return nil, err
+	var headTree entities.Hash
+	if !r.headHash.IsZero() {
+		headC, err := r.casgit.ResolveCommit(ctx, r.headHash)
+		if err != nil {
+			return nil, err
+		}
+		headTree = entities.Hash(headC.TreeHash)
 	}
-	return dirsync.DirDiffList(ctx, r.casgit.store, entities.Hash(headC.TreeHash), treeHash, true)
+	return dirsync.DirDiffList(ctx, r.casgit.store, headTree, treeHash, true)
 }
 
 func (r *GitRepo) LocalCommits(branchName string) ([]string, error) {
@@ -415,4 +441,90 @@ func (r *GitRepo) UpdateLocalBranchToHead(projectName string, branchName string)
 		return fmt.Errorf("failed to symbolic checkout branch for project %s: %w", projectName, err)
 	}
 	return nil
+}
+
+const ABFSInitializedMarker = ".abfs_initialized"
+
+// WriteABFSInitializedMarker records that gitDir's objects directory is ready for ABFS.
+func WriteABFSInitializedMarker(gitDir string) error {
+	initMarker := path.Join(gitDir, ABFSInitializedMarker)
+	if err := os.WriteFile(initMarker, []byte("true\n"), 0644); err != nil {
+		return fmt.Errorf("failed to write %s: %w", initMarker, err)
+	}
+	return nil
+}
+
+// isEmptyGitObjectsDir reports whether dir is an empty native git-init
+// objects directory containing at most empty "info" and/or "pack" subdirs.
+func isEmptyGitObjectsDir(dir string) (bool, error) {
+	fi, err := os.Lstat(dir)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return false, err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false, err
+	}
+	for _, e := range entries {
+		if (e.Name() != "info" && e.Name() != "pack") || e.Type()&os.ModeSymlink != 0 || !e.IsDir() {
+			return false, nil
+		}
+		sub, err := os.ReadDir(path.Join(dir, e.Name()))
+		if err != nil || len(sub) > 0 {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// EnsureABFSRepo configures an existing git repository to use ABFS CASFS objects
+// without destroying existing loose or packed Git objects.
+func (g *CASGit) EnsureABFSRepo(absDir, gitDir string) error {
+	// 1. Check if .abfs_initialized marker exists in gitDir to maintain idempotency
+	// without modifying .git/config (which would invalidate repo's config cache).
+	initMarker := path.Join(gitDir, ABFSInitializedMarker)
+	if _, err := os.Stat(initMarker); err == nil {
+		return nil
+	}
+
+	// 2. Replace objectsDir only when missing or an empty git-init skeleton
+	// (preserving existing objects/packs and symlinks).
+	objectsDir := path.Join(gitDir, "objects")
+	needCreate := false
+	if _, err := os.Lstat(objectsDir); errors.Is(err, os.ErrNotExist) {
+		needCreate = true
+	} else if err != nil {
+		return fmt.Errorf("failed to stat objects dir %s: %w", objectsDir, err)
+	} else if empty, err := isEmptyGitObjectsDir(objectsDir); err != nil {
+		return fmt.Errorf("failed to inspect objects dir %s: %w", objectsDir, err)
+	} else if empty {
+		if err := os.RemoveAll(objectsDir); err != nil {
+			return fmt.Errorf("failed to remove native objects dir %s: %w", objectsDir, err)
+		}
+		needCreate = true
+	}
+
+	// 3. Create intercepted objects dir via CASFS if needed.
+	if g.casfs != nil {
+		if needCreate {
+			if err := g.casfs.CreateGitObjects(path.Dir(objectsDir), path.Base(objectsDir)); err != nil {
+				return fmt.Errorf("failed to create intercepted objects dir: %w", err)
+			}
+		}
+		if err := g.casfs.SetExcluded(gitDir, true); err != nil {
+			return fmt.Errorf("failed to set git dir excluded: %w", err)
+		}
+	} else if needCreate {
+		if err := os.MkdirAll(objectsDir, 0755); err != nil {
+			return fmt.Errorf("failed to create objects dir: %w", err)
+		}
+	}
+
+	// 4. Create objects/pack.
+	if err := os.MkdirAll(path.Join(objectsDir, "pack"), 0755); err != nil {
+		return fmt.Errorf("failed to create pack dir: %w", err)
+	}
+
+	// 5. Write .abfs_initialized marker in gitDir.
+	return WriteABFSInitializedMarker(gitDir)
 }

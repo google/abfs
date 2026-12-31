@@ -19,6 +19,7 @@ import (
 	"log"
 	"os"
 	"path"
+	"path/filepath"
 
 	"github.com/spf13/pflag"
 
@@ -75,14 +76,21 @@ func (c *fetchCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 }
 
 func (c *fetchCmd) run(ctx context.Context) error {
-	pwd, err := os.Getwd()
-	if err != nil {
-		return err
+	var err error
+	pwd := c.dir
+	if pwd == "" {
+		pwd, err = os.Getwd()
+		if err != nil {
+			return err
+		}
 	}
 
 	gitDir, err := casgit.FindGitDir(pwd)
 	if err != nil {
 		return err
+	}
+	if absGitDir, err := filepath.Abs(gitDir); err == nil {
+		gitDir = absGitDir
 	}
 
 	client, err := binding.NewClient(gitDir, entities.ABFSSocketFileName, c.Config.CacheDir, c.Config.LocalOnly, c.Config.FetchTimeout)

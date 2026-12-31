@@ -16,7 +16,7 @@ package instance
 
 import (
 	"errors"
-	"fmt"
+	"strings"
 )
 
 // We only support GCP user or service account authentication.
@@ -36,18 +36,32 @@ const (
 	AuthTypeGCPSA   AuthType = "gcpsa"
 )
 
+type authTypeInfo struct {
+	t    AuthType
+	desc string
+}
+
+// authTypes lists the supported auth types in display order. RegisterAuthType appends to it.
+var authTypes = []authTypeInfo{
+	{AuthTypeNone, "No authentication"},
+	{AuthTypeGCPUser, "GCP user authentication (gcloud)"},
+	{AuthTypeGCPSA, "GCP service account authentication"},
+}
+
+// RegisterAuthType adds an extra auth type with a description for help output. Call it from
+// init().
+func RegisterAuthType(t AuthType, desc string) {
+	authTypes = append(authTypes, authTypeInfo{t, desc})
+}
+
 func (t *AuthType) Set(value string) error {
-	switch AuthType(value) {
-	case AuthTypeNone:
-		*t = AuthTypeNone
-	case AuthTypeGCPUser:
-		*t = AuthTypeGCPUser
-	case AuthTypeGCPSA:
-		*t = AuthTypeGCPSA
-	default:
-		return errors.New("invalid auth type")
+	for _, a := range authTypes {
+		if a.t == AuthType(value) {
+			*t = a.t
+			return nil
+		}
 	}
-	return nil
+	return errors.New("invalid auth type")
 }
 func (t *AuthType) String() string {
 	return string(*t)
@@ -58,15 +72,19 @@ func (t *AuthType) Type() string {
 }
 
 func AuthTypes() string {
-	return fmt.Sprintf("%s,%s,%s", AuthTypeNone, AuthTypeGCPUser, AuthTypeGCPSA)
+	names := make([]string, len(authTypes))
+	for i, a := range authTypes {
+		names[i] = string(a.t)
+	}
+	return strings.Join(names, ",")
 }
 
 func (AuthType) EnumValues() [][2]string {
-	return [][2]string{
-		{string(AuthTypeNone), "No authentication"},
-		{string(AuthTypeGCPUser), "GCP user authentication (gcloud)"},
-		{string(AuthTypeGCPSA), "GCP service account authentication"},
+	values := make([][2]string, len(authTypes))
+	for i, a := range authTypes {
+		values[i] = [2]string{string(a.t), a.desc}
 	}
+	return values
 }
 
 func CreateAuthInfo(authType AuthType, authAudience string, rootCAFile string, disableTLS bool) AuthInfo {

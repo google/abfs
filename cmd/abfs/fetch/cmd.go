@@ -174,7 +174,7 @@ func (c *fetchCmd) run(ctx context.Context) error {
 
 func (c *fetchCmd) fetchReachableObjects(ctx context.Context, hash entities.Hash) error {
 	_, _ = ctx, hash
-	// FIXME: Fix after git-pack is implemented
+	//FIXME: Fix after git-pack is implemented b/417484105
 
 	// objects, err := c.client.FetchObjectsStreaming(ctx, hash, mask)
 	// if err != nil {

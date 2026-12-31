@@ -16,8 +16,6 @@ syntax = "proto3";
 
 package ares;
 
-option go_package = "github.com/google/abfs/ares/grpc/proto";
-
 service ARES {
   // we could move this to return a stream of google.longrunning.Operation if the extra communication is needed by clients
   rpc Execute (ExecuteRequest) returns (ExecuteResponse) {}

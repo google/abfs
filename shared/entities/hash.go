@@ -46,14 +46,16 @@ var _ encoding.TextMarshaler = (*Hash)(nil)
 var _ encoding.TextUnmarshaler = (*Hash)(nil)
 
 var (
-	ZeroHash      = Hash(plumbing.ZeroHash)
-	EmptyFileHash Hash
-	EmptyDirHash  Hash
+	ZeroHash        = Hash(plumbing.ZeroHash)
+	EmptyFileHash   Hash
+	EmptyDirHash    Hash
+	EmptyARIRBEHash Hash
 )
 
 func init() {
 	_, _ = hex.Decode(EmptyFileHash[:], []byte("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"))
 	_, _ = hex.Decode(EmptyDirHash[:], []byte("4b825dc642cb6eb9a060e54bf8d69288fbee4904"))
+	_, _ = hex.Decode(EmptyARIRBEHash[:], []byte("915c8c678ad9631d5b0fb737e5687b054a10127c"))
 }
 
 var EmptyFileContent = []byte("blob 0\x00")

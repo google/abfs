@@ -20,7 +20,9 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"os/user"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -28,11 +30,17 @@ import (
 	"github.com/spf13/pflag"
 	"golang.org/x/sys/unix"
 
-	"github.com/google/abfs/shared/user"
-	"github.com/google/abfs/shared/version"
+	"github.com/google/abfs/cas/cas/cachelayout"
+	"github.com/google/abfs/cas/fs/casmount"
 )
 
 const DefaultFetchTimeout = 2 * time.Minute
+
+const (
+	// Failsafe to clean up tombstones if cacheman is not running
+	maxDeadScratchBeforeMountSweep = 8
+	scratchPrefix                  = "abfs_mnt"
+)
 
 var (
 	umount       bool
@@ -40,7 +48,6 @@ var (
 	partialClone bool
 	cacheDir     string
 	fetchTimeout int
-	showVersion  bool
 )
 
 func main() {
@@ -49,13 +56,7 @@ func main() {
 	pflag.BoolVarP(&partialClone, "partial-clone", "p", false, "Enable partial clone")
 	pflag.StringVarP(&cacheDir, "cache-dir", "c", "", "The CASFS cache directory")
 	pflag.IntVar(&fetchTimeout, "fetch-timeout", int(DefaultFetchTimeout.Milliseconds()), "The timeout for fetching the remote object")
-	pflag.BoolVar(&showVersion, "version", false, "Print the application version")
 	pflag.Parse()
-
-	if showVersion {
-		fmt.Println(version.Version())
-		return
-	}
 
 	args := pflag.Args()
 	if len(args) != 1 {
@@ -91,12 +92,12 @@ func validate(dir string) error {
 		return fmt.Errorf("permission denied on %s", dir)
 	}
 
-	currUser, err := user.CurrentUser()
+	user, err := user.Current()
 	if err != nil {
 		return err
 	}
 	if stat, ok := fi.Sys().(*syscall.Stat_t); ok {
-		if fmt.Sprintf("%d", stat.Uid) != currUser.Uid {
+		if fmt.Sprintf("%d", stat.Uid) != user.Uid {
 			return fmt.Errorf("%s is owned by a different user", dir)
 		}
 	} else {
@@ -108,19 +109,59 @@ func validate(dir string) error {
 
 func doUmount(mntPoint string) error {
 	var statfs syscall.Statfs_t
-	err := syscall.Statfs(mntPoint, &statfs)
-	if err != nil {
+	if err := syscall.Statfs(mntPoint, &statfs); err != nil {
 		return err
 	}
-
 	if statfs.Type != 0xca5f5000 {
 		return fmt.Errorf("the mounted file system on %s is not casfs", mntPoint)
+	}
+
+	cache, scratch, err := casmount.Lookup(mntPoint)
+	if err != nil {
+		log.Printf("Warning: cannot resolve scratch for %s: %v; "+
+			"it will be reclaimed at the next mount", mntPoint, err)
 	}
 
 	if err := syscall.Unmount(mntPoint, 0); err != nil {
 		return fmt.Errorf("umount syscall failed: %w", err)
 	}
+
+	// Rename the scratch instance to .dead-<name>-<id> so umount
+	// returns immediately; cacheman reaps tombstones.
+	if cache != "" && scratch != "" {
+		if _, err := cachelayout.TombstoneScratchInstance(cache, scratch); err != nil {
+			log.Printf("Warning: failed to tombstone scratch %s: %v", scratch, err)
+		}
+	}
 	return nil
+}
+
+// scratchSuffix formats a 0-based slot index as a lowercase alphabetic label
+// (a..z, aa..zz, aaa..zzz, ...).
+func scratchSuffix(n int) string {
+	var buf []byte
+	for n >= 0 {
+		buf = append(buf, byte('a'+n%26))
+		n = n/26 - 1
+	}
+	slices.Reverse(buf)
+	return string(buf)
+}
+
+func allocScratch(cacheDir string) (string, error) {
+	// Use an abfs specific alphabetic pattern (abfs_mnt_a..z, abfs_mnt_aa..zz, ...)
+	// to avoid confusion with numeric kernel instance IDs and scratch inode buckets.
+	for i := 0; ; i++ {
+		name := fmt.Sprintf("%s_%s", scratchPrefix, scratchSuffix(i))
+		if len(name) > unix.NAME_MAX {
+			return "", fmt.Errorf("failed to allocate abfs scratch space")
+		}
+		if err := cachelayout.CreateNamedScratchInstance(cacheDir, name); err == nil {
+			return name, nil
+		} else if !errors.Is(err, os.ErrExist) {
+			return "", err
+		}
+	}
 }
 
 func doMount(mntPoint string) error {
@@ -136,11 +177,42 @@ func doMount(mntPoint string) error {
 		return fmt.Errorf("cache directory not valid: %w", err)
 	}
 
+	if err := cachelayout.Provision(cacheDir); err != nil {
+		return fmt.Errorf("cache provisioning failed: %w", err)
+	}
+
+	if dead, err := cachelayout.CountDead(cacheDir); err == nil && dead >= maxDeadScratchBeforeMountSweep {
+		log.Printf("Detected %d dead scratch instances (>= %d); running sweep...", dead, maxDeadScratchBeforeMountSweep)
+		if n, err := cachelayout.Sweep(cacheDir); err != nil {
+			log.Printf("Warning: scratch sweep incomplete: %v", err)
+		} else if n > 0 {
+			log.Printf("Reclaimed %d tombstoned scratch instance(s)", n)
+		}
+	}
+
+	scratch, err := allocScratch(cacheDir)
+	if err != nil {
+		return fmt.Errorf("scratch instance: %w", err)
+	}
+
+	committed := false
+	defer func() {
+		if !committed {
+			if err := cachelayout.RemoveScratchInstance(cacheDir, scratch); err != nil {
+				log.Printf("Warning: failed to clean up scratch %s: %v", scratch, err)
+			}
+		}
+	}()
+
 	fsfd, err := unix.Fsopen("casfs", 0)
 	if err != nil {
-		return doMountLegacy(mntPoint)
+		err = doMountLegacy(mntPoint, scratch)
+		if err == nil {
+			committed = true
+		}
+		return err
 	}
-	defer unix.Close(fsfd)
+	defer func() { _ = unix.Close(fsfd) }()
 
 	getKerrMsg := func() string {
 		buf := make([]byte, 1024)
@@ -163,7 +235,8 @@ func doMount(mntPoint string) error {
 	}
 
 	opts := map[string]string{
-		"cache": cacheDir,
+		"cache":   cacheDir,
+		"scratch": scratch,
 	}
 	if local {
 		opts["local"] = ""
@@ -202,17 +275,18 @@ func doMount(mntPoint string) error {
 	if err != nil {
 		return fmt.Errorf("fsmount failed: %w", err)
 	}
-	defer unix.Close(mfd)
+	defer func() { _ = unix.Close(mfd) }()
 
 	if err := unix.MoveMount(mfd, "", unix.AT_FDCWD, mntPoint, unix.MOVE_MOUNT_F_EMPTY_PATH); err != nil {
 		return err
 	}
-
+	committed = true
 	return nil
 }
 
-func doMountLegacy(mntPoint string) error {
-	opts := fmt.Sprintf("cache=%s", cacheDir)
+func doMountLegacy(mntPoint, scratch string) error {
+	opts := fmt.Sprintf("cache=%s,scratch=%s", cacheDir, scratch)
+
 	if local {
 		opts += ",local"
 	}

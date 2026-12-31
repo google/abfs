@@ -33,10 +33,8 @@ import (
 
 	"github.com/google/abfs/binding"
 	"github.com/google/abfs/casgit"
-	"github.com/google/abfs/maps"
 	"github.com/google/abfs/shared/bindcas"
 	"github.com/google/abfs/shared/entities"
-	"github.com/google/abfs/shared/objects/gitobjects"
 )
 
 // The default value for maximum number of os-threads in golang is 10000.
@@ -297,11 +295,10 @@ func (a *HTTP) createProject(revision, path string) error {
 		return fmt.Errorf("cannot create directory for project %s: %w", prjPath, err)
 	}
 
-	mapObj, err := maps.Map(context.Background(), binding.NewDeepTreeRequest(entities.Hash(commit.TreeHash), a.store))
+	deepTree, err := binding.DeepTreeForTree(ctx, entities.Hash(commit.TreeHash), a.store)
 	if err != nil {
 		return fmt.Errorf("cannot create deeptree for project %s (tree=%s): %w", prjPath, commit.TreeHash, err)
 	}
-	deepTree := mapObj.(*gitobjects.DeepTreeObject)
 
 	if err := prjDir.DeepUpdate(ctx, deepTree.Hash); err != nil {
 		return fmt.Errorf("cannot set deep-tree %s (tree=%s): %w", deepTree.Hash, commit.TreeHash, err)

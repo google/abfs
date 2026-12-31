@@ -77,7 +77,6 @@ func MapExisting(ctx context.Context, inHash Hash, req *MapRequest) (MapObject, 
 		}
 
 		for _, outHash := range hashes {
-			hasMapEntry = true
 			if tried[outHash] {
 				continue
 			}
@@ -85,8 +84,13 @@ func MapExisting(ctx context.Context, inHash Hash, req *MapRequest) (MapObject, 
 
 			outBytes, err := req.Store.GetObject(ctx, outHash)
 			if err != nil {
+				// Map entries can point to local target objects swept by GC; treat missing targets as a cache miss.
+				if entities.IsNotExist(err) {
+					continue
+				}
 				return nil, fmt.Errorf("failed to fetch object %s which is map result of %s: %w", outHash, inHash, err)
 			}
+			hasMapEntry = true
 			out, err := req.OutputDecode(outHash, outBytes)
 			if err != nil {
 				return nil, fmt.Errorf("failed to decode object %s which is map result of %s: %w", outHash, inHash, err)

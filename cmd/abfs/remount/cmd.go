@@ -21,6 +21,7 @@ import (
 
 	"github.com/google/abfs/cmd/abfs/doctor"
 	"github.com/google/abfs/cmd/abfs/ws"
+	"github.com/google/abfs/shared/bindcas"
 	"github.com/google/abfs/shared/cmd"
 	"github.com/google/abfs/shared/cmd/args"
 	"github.com/google/abfs/shared/cmd/root"
@@ -62,6 +63,10 @@ func (c *mountCmd) RegisterFlags(fl *pflag.FlagSet) {
 
 func (c *mountCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 	mountPoint := args.EnsureSingleArg(fl)
+
+	if err := bindcas.CheckMaxMounts(c.Config); err != nil {
+		return err
+	}
 
 	if !c.skipHealthCheck {
 		if err := doctor.PreflightCheck(c.Instance); err != nil {

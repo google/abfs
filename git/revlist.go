@@ -22,6 +22,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 
 	"github.com/go-git/go-git/v5/plumbing"
@@ -62,21 +63,67 @@ type RevListObjects struct {
 	Objects []entities.Hash
 }
 
+func buildRevListStdin(includedCommits, excludedCommits []entities.Hash) string {
+	var b strings.Builder
+	// Each line is 40 hex chars + optional '^' + '\n' (at most 42 bytes).
+	b.Grow((len(includedCommits) + len(excludedCommits)) * 42)
+	for i, h := range includedCommits {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(h.String())
+	}
+	for i, h := range excludedCommits {
+		if i > 0 || len(includedCommits) > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteByte('^')
+		b.WriteString(h.String())
+	}
+	return b.String()
+}
+
+// RevListReachesLimit reports whether at least limit commits are reachable from
+// includedCommits and not from excludedCommits, stopping git traversal once
+// limit is reached.
+func (s *ShellGit) RevListReachesLimit(repoPath string, includedCommits, excludedCommits []entities.Hash, limit int) (bool, error) {
+	if limit <= 0 {
+		return false, fmt.Errorf("limit must be positive, got %d", limit)
+	}
+	stdin := buildRevListStdin(includedCommits, excludedCommits)
+	commandArgs := []string{"rev-list", "--count", fmt.Sprintf("--max-count=%d", limit), "--stdin"}
+	stdout, closeFn, err := s.streamingGitCommandStdin(repoPath, stdin, commandArgs...)
+	if err != nil {
+		return false, err
+	}
+	raw, readErr := io.ReadAll(stdout)
+	closeErr := closeFn()
+	if readErr != nil {
+		if closeErr != nil {
+			return false, fmt.Errorf("reading `git rev-list --count` output: %w (close: %w)", readErr, closeErr)
+		}
+		return false, fmt.Errorf("reading `git rev-list --count` output: %w", readErr)
+	}
+	if closeErr != nil {
+		return false, closeErr
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	count, err := strconv.Atoi(trimmed)
+	if err != nil {
+		return false, fmt.Errorf("parsing `git rev-list --count` output %q: %w", trimmed, err)
+	}
+	return count >= limit, nil
+}
+
 // RevListObjects utilizes `git rev-list --objects` to find all objects that are descendants of
 // the provided `includedCommits`, but are not descendants of the provided `excludedCommits`.
 // This effectively provides all new objects between commits.
 func (s *ShellGit) RevListObjects(repoPath string, includedCommits, excludedCommits []entities.Hash) (*RevListObjects, error) {
 	// the filter causes the blobs to still show in the output, but have a ~ character in front of them
-	stdin := make([]string, 0, len(includedCommits)+len(excludedCommits))
-	for _, commitToInclude := range includedCommits {
-		stdin = append(stdin, commitToInclude.String())
-	}
-	for _, commitToExclude := range excludedCommits {
-		stdin = append(stdin, fmt.Sprintf("^%s", commitToExclude.String()))
-	}
+	stdin := buildRevListStdin(includedCommits, excludedCommits)
 
-	commandArgs := []string{"rev-list", "--objects", "--no-object-names", "--filter=blob:none", "--filter-print-omitted", "--topo-order", "--stdin"}
-	stdout, close, err := s.streamingGitCommandStdin(repoPath, strings.Join(stdin, "\n"), commandArgs...)
+	commandArgs := []string{"rev-list", "--objects", "--no-object-names", "--filter=blob:none", "--filter-print-omitted", "--stdin"}
+	stdout, close, err := s.streamingGitCommandStdin(repoPath, stdin, commandArgs...)
 	if err != nil {
 		return nil, err
 	}

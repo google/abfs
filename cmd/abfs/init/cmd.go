@@ -29,22 +29,31 @@ import (
 
 type initCmd struct {
 	*root.RootCmd
+	cachemanInit cmd.ABFSCmd
 }
 
 func NewCmd(rootCmd *root.RootCmd) *initCmd {
-	return &initCmd{RootCmd: rootCmd}
+	// Use the default servicer provided by the shared cacheman command.
+	cachemanCmd := cachemancmd.NewCmd(rootCmd, NewARESClient)
+	return &initCmd{
+		RootCmd:      rootCmd,
+		cachemanInit: cachemancmd.NewInitCmd(cachemanCmd),
+	}
 }
 
 func (c *initCmd) Spec() cmd.CmdSpec {
+	spec := c.cachemanInit.Spec()
 	return cmd.CmdSpec{
-		Name:    "init",
-		Usage:   "",
-		Aliases: []string{},
-		Desc:    "Initialize ABFS cache and config",
+		Name:            "init",
+		Usage:           spec.Usage,
+		Aliases:         []string{},
+		Desc:            "Initialize ABFS cache and config",
+		ProviderInjects: append([]any{c.cachemanInit}, spec.ProviderInjects...),
 	}
 }
 
 func (c *initCmd) RegisterFlags(fl *pflag.FlagSet) {
+	c.cachemanInit.RegisterFlags(fl)
 }
 
 // We need to health-check ARES so cacheman knows if it is supported or not
@@ -53,9 +62,5 @@ func NewARESClient(address string, authInfo instance.AuthInfo) (remote.ARESServi
 }
 
 func (c *initCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
-	// Use the default servicer provided by the shared cacheman command.
-	cachemanCmd := cachemancmd.NewCmd(c.RootCmd, NewARESClient)
-	initCmd := cachemancmd.NewInitCmd(cachemanCmd)
-	cmd.ABFSCmdToCli(initCmd).Run(fl)
-	return nil
+	return c.cachemanInit.Exec(ctx, fl)
 }

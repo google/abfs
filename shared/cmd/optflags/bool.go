@@ -32,13 +32,31 @@ func OptBool(f *pflag.FlagSet, value **bool, name, shorthand string, usage strin
 	f.AddFlag(flag)
 }
 
+// OptBoolNegated is like OptBool, but stores the negation of the flag value,
+// e.g. for a --no-<feature> flag that shares value with OptBool's --<feature>.
+// When several flags share value, the last one on the command line wins.
+func OptBoolNegated(f *pflag.FlagSet, value **bool, name, shorthand string, usage string) {
+	flag := &pflag.Flag{
+		Name:        name,
+		Shorthand:   shorthand,
+		Usage:       usage,
+		Value:       &boolPtr{value: value, negate: true},
+		NoOptDefVal: "true",
+	}
+	f.AddFlag(flag)
+}
+
 type boolPtr struct {
-	value **bool
+	value  **bool
+	negate bool
 }
 
 func (b *boolPtr) String() string {
 	if b.value == nil {
 		return ""
+	}
+	if b.negate && *b.value != nil {
+		return strconv.FormatBool(!**b.value)
 	}
 	return fmt.Sprintf("%v", *b.value)
 }
@@ -51,6 +69,9 @@ func (b *boolPtr) Set(s string) error {
 	v, err := strconv.ParseBool(s)
 	if err != nil {
 		return err
+	}
+	if b.negate {
+		v = !v
 	}
 	*b.value = &v
 	return nil

@@ -16,38 +16,109 @@ package cacheman
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
 
-	"github.com/google/abfs/shared/systemd"
+	"github.com/google/abfs/shared/cmd"
+	"github.com/google/abfs/shared/cmd/root"
+	"github.com/google/abfs/shared/instance"
+	"github.com/google/abfs/shared/store/localcache"
 )
 
-func TestCheckUnitBaseDir(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	svc := systemd.Service{Name: "cacheman@test"}
+func setupInitTestCmd(t *testing.T, localOnly bool) (*initCmd, *instance.Instance) {
+	t.Helper()
+	baseDir := t.TempDir()
+	instDir := filepath.Join(baseDir, "default")
+	cacheDir := filepath.Join(instDir, "cache")
+	logDir := filepath.Join(instDir, "logs")
+	cfgFile := filepath.Join(instDir, "config")
+	require.NoError(t, os.MkdirAll(instDir, 0700))
 
-	// No unit file yet.
-	require.NoError(t, checkUnitBaseDir(svc, "/home/me/.abfs"))
-
-	require.NoError(t, os.MkdirAll(filepath.Dir(svc.UnitFile()), 0700))
-	writeUnit := func(execStart string) {
-		unit := "[Unit]\nDescription=x\n\n[Service]\nExecStart=" + execStart + "\n"
-		require.NoError(t, os.WriteFile(svc.UnitFile(), []byte(unit), 0600))
+	inst := &instance.Instance{
+		Name:       "default",
+		BaseDir:    baseDir,
+		ConfigFile: cfgFile,
+		Flavor:     instance.ABFSFlavor,
+		BinaryName: "abfs",
+		Config: &instance.Config{
+			CacheDir:  cacheDir,
+			LogDir:    logDir,
+			LocalOnly: localOnly,
+		},
+		LocalConfig: &instance.ConfigOptional{},
+		FlagsConfig: &instance.ConfigOptional{},
 	}
 
-	writeUnit("/bin/abfs --instance test --abfs-base-dir /home/me/.abfs cacheman run --logfile /l")
-	require.NoError(t, checkUnitBaseDir(svc, "/home/me/.abfs"))
-	err := checkUnitBaseDir(svc, "/tmp/scratch")
-	require.ErrorContains(t, err, "already runs cacheman for base dir /home/me/.abfs, not /tmp/scratch")
+	rootCmd := root.NewRootCommand()
+	c := NewCmd(rootCmd, nil)
+	c.ConfigProvider = &cmd.ConfigProvider{Instance: inst}
+	return NewInitCmd(c), inst
+}
 
-	// The standalone cacheman binary uses --base-dir.
-	writeUnit("/bin/cacheman --instance test --base-dir /home/me/.cacheman run --logfile /l")
-	require.NoError(t, checkUnitBaseDir(svc, "/home/me/.cacheman"))
-	require.Error(t, checkUnitBaseDir(svc, "/tmp/scratch"))
+func TestInitCmd_NoSystemdSkipsServiceSetup(t *testing.T) {
+	tests := []struct {
+		name      string
+		localOnly bool
+	}{
+		{name: "standard", localOnly: false},
+		{name: "local-only", localOnly: true},
+	}
 
-	// A changed binary path alone is fine.
-	writeUnit("/usr/bin/abfs --instance test --abfs-base-dir /home/me/.abfs cacheman run --logfile /l")
-	require.NoError(t, checkUnitBaseDir(svc, "/home/me/.abfs"))
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("PATH", t.TempDir())
+			ic, inst := setupInitTestCmd(t, tc.localOnly)
+
+			fl := pflag.NewFlagSet("init", pflag.ContinueOnError)
+			ic.RegisterFlags(fl)
+			require.NoError(t, fl.Parse([]string{"--no-systemd"}))
+
+			require.NoError(t, ic.Exec(t.Context(), fl))
+
+			_, err := os.Stat(inst.ConfigFile)
+			require.NoError(t, err, "config file should be written")
+			_, err = os.Stat(inst.Config.LogDir)
+			require.NoError(t, err, "log directory should be created")
+			_, err = os.Stat(filepath.Join(inst.Config.CacheDir, "tmp"))
+			require.NoError(t, err, "local cache should be initialized")
+			if tc.localOnly {
+				ver, err := os.ReadFile(filepath.Join(inst.Config.CacheDir, localcache.VersionFile))
+				require.NoError(t, err, "local-only init should write cache version file")
+				require.Equal(t, localcache.CacheVersion, string(ver))
+			}
+		})
+	}
+}
+
+func TestInitCmd_DefaultFailsFastWithoutSystemctl(t *testing.T) {
+	tests := []struct {
+		name      string
+		localOnly bool
+	}{
+		{name: "standard", localOnly: false},
+		{name: "local-only", localOnly: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("PATH", t.TempDir())
+			ic, _ := setupInitTestCmd(t, tc.localOnly)
+
+			fl := pflag.NewFlagSet("init", pflag.ContinueOnError)
+			ic.RegisterFlags(fl)
+			require.NoError(t, fl.Parse([]string{}))
+
+			err := ic.Exec(t.Context(), fl)
+			require.Error(t, err)
+			require.ErrorIs(t, err, exec.ErrNotFound)
+			require.ErrorContains(t, err, "systemctl --user")
+			require.ErrorContains(t, err, "--no-systemd")
+		})
+	}
 }

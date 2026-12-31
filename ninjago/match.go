@@ -29,7 +29,6 @@ import (
 type matchFiles struct {
 	buildDate        string
 	soongBuildDate   string
-	soongTemp        string
 	soongMetricsAggr string
 	soongBuild       string
 }
@@ -38,7 +37,6 @@ func newMatchFiles(outDir string) *matchFiles {
 	return &matchFiles{
 		buildDate:        path.Join(outDir, "build_date.txt"),
 		soongBuildDate:   path.Join(outDir, "soong/build_date.txt"),
-		soongTemp:        path.Join(outDir, "soong/.temp") + "/",
 		soongMetricsAggr: path.Join(outDir, "soong/metrics_aggregation"),
 		soongBuild:       path.Join(outDir, "soong/build"),
 	}
@@ -71,9 +69,7 @@ func (c *ABFSBackend) ignoreMatch(ent *entities.PatchEntry) bool {
 		return true
 	}
 
-	// Launching build will clear out soong/.temp directory but this can be captured in a patch, ignore for now.
-	// Some build steps also leave empty dirs around in it.
-	if strings.HasPrefix(ent.Path, c.matchFiles.soongTemp) {
+	if ent.State == entities.PatchEntryInfoTempPath {
 		return true
 	}
 
@@ -87,7 +83,7 @@ func (c *ABFSBackend) ignoreMatch(ent *entities.PatchEntry) bool {
 		return true
 	}
 
-	// handle out/.path_interposer_origpath
+	// b/308878145 handle out/.path_interposer_origpath
 	if strings.HasSuffix(ent.Path, ".path_interposer_origpath") {
 		return true
 	}
@@ -175,9 +171,8 @@ func (c *ABFSBackend) cacheMatch(resp *binding.EvalResponse, eval *Eval) error {
 // should eventually fix the rules to prevent such changes, as they can cause non-deterministic
 // build outcomes (non-hermicity).
 var excludeOutDirListingExacts = map[string]bool{
-	"":            true,
-	"soong":       true,
-	"soong/.temp": true,
+	"":      true,
+	"soong": true,
 }
 
 func excludeDirListing(p string, eval *Eval) bool {

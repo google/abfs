@@ -29,6 +29,8 @@ var envVarIgnoreList = map[string]struct{}{
 	// e.g. "CIPD_PROXY_URL": "unix://CWD/out/soong/.temp/cipd1018238983/proxy.unix". See https://chromium.googlesource.com/infra/luci/luci-go/+/HEAD/cipd/
 	// for context on what CIPD is.
 	"CIPD_PROXY_URL": {},
+	// Credentials don't affect build outputs, but builders and users have different values.
+	"GOOGLE_APPLICATION_CREDENTIALS": {},
 }
 
 // NormalizedEnvVars returns a map of environment variables that have been normalized

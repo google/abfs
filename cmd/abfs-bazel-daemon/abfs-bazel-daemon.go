@@ -56,7 +56,7 @@ func NewCmd() *cmd {
 func (c *cmd) Spec() cli.CommandSpec {
 	return cli.CommandSpec{
 		Name:    "bazel-daemon",
-		Usage:   "[-f] [-p port] [-b <build-out>] [<CASFS-root>]",
+		Usage:   "[-f] [-p protocol] [-a address] [-b <build-out>] [<CASFS-root>]",
 		Aliases: []string{},
 		Desc:    `Start a bazel remote execution daemon`,
 	}
@@ -109,7 +109,7 @@ func (c *cmd) run(root string) error {
 	}
 
 	gopts := []grpc.ServerOption{
-		// Increase gRPC message size.
+		// b/488176390: Increase gRPC message size.
 		grpc.MaxRecvMsgSize(1024 * 1024 * 8),
 	}
 

@@ -168,3 +168,29 @@ func TestStringSlice(t *testing.T) {
 		require.Error(t, fs.Parse([]string{"--d1=hello", "--d2"}))
 	})
 }
+
+func TestStringArray(t *testing.T) {
+	type sampleOptions struct {
+		d1 *[]string
+	}
+
+	newFS := func() (*pflag.FlagSet, *sampleOptions) {
+		var o1 sampleOptions
+		fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+		OptStringArray(fs, &o1.d1, "d1", "", "Use d1")
+		return fs, &o1
+	}
+
+	t.Run("preserves commas", func(t *testing.T) {
+		fs, o1 := newFS()
+		require.NoError(t, fs.Parse([]string{"--d1=-scopes=a,b", "--d1", "-debug"}))
+		require.NotNil(t, o1.d1)
+		require.Equal(t, []string{"-scopes=a,b", "-debug"}, *o1.d1)
+	})
+
+	t.Run("unset with empty text", func(t *testing.T) {
+		fs, o1 := newFS()
+		require.NoError(t, fs.Parse([]string{"--d1=a,b", "--d1="}))
+		require.Nil(t, o1.d1)
+	})
+}

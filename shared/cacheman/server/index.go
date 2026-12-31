@@ -126,6 +126,13 @@ type IndexStore interface {
 
 	// KeepAlive should be called to update the last alive time of the entry.
 	KeepAlive(key entities.Hash) error
+
+	// KeepAliveMany updates the last alive time of multiple non-remote entries in bulk.
+	KeepAliveMany(keys []entities.Hash) error
+
+	// SweepCandidates conditionally deletes candidate keys that are still Local, !Remote,
+	// and have LastAliveTime < timestampThreshold inside the write transaction.
+	SweepCandidates(hashes []entities.Hash, timestampThreshold int64) ([]*IndexKeyEntry, error)
 }
 
 type EntryType int
@@ -212,8 +219,6 @@ type IndexEntry struct {
 	Loose bool `json:",omitempty"`
 
 	// Object is Local.
-	// We do not currently use this field,
-	// it is plumbing for the future.
 	Local bool `json:",omitempty"`
 
 	// Content has been pushed to remote.
@@ -293,6 +298,11 @@ func (i *IndexKeyEntry) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// SweepProtectedFn returns the set of hashes that must not be evicted by Sweep.
+// It is invoked while LockEviction() is held (and without evictRWLock) only when
+// Sweep finds expired local-only candidates.
+type SweepProtectedFn func() (map[entities.Hash]struct{}, error)
+
 type Index interface {
 	Get(hash entities.Hash) *IndexEntry
 	Put(hash entities.Hash, entry *IndexEntry) (newSize int64, newLRUSize int64, prevEnt, newEnt *IndexEntry, err error)
@@ -306,7 +316,8 @@ type Index interface {
 	Use(hash entities.Hash) error
 	Close() error
 	KeepAlive(key entities.Hash) error
-	Sweep(timestampThreshold int64) (deletedCount int, err error)
+	KeepAliveMany(keys []entities.Hash) error
+	Sweep(timestampThreshold int64, getProtected SweepProtectedFn) (deletedCount int, err error)
 	markObjectRemote(key entities.Hash) error
 	markObjectOffline(key entities.Hash) error
 
@@ -316,6 +327,8 @@ type Index interface {
 	IndexCount() int64
 	GCStart() time.Time
 	GCEnd() time.Time
+	SweepStart() time.Time
+	SweepEnd() time.Time
 	EvictStart() time.Time
 	EvictEnd() time.Time
 	OldestUsed() time.Time
@@ -376,7 +389,11 @@ func (e *EmptyIndex) KeepAlive(key entities.Hash) error {
 	return nil
 }
 
-func (e *EmptyIndex) Sweep(timestampThreshold int64) (deletedCount int, err error) {
+func (e *EmptyIndex) KeepAliveMany(keys []entities.Hash) error {
+	return nil
+}
+
+func (e *EmptyIndex) Sweep(timestampThreshold int64, getProtected SweepProtectedFn) (deletedCount int, err error) {
 	return 0, nil
 }
 
@@ -405,6 +422,14 @@ func (e *EmptyIndex) GCStart() time.Time {
 }
 
 func (e *EmptyIndex) GCEnd() time.Time {
+	return time.Time{}
+}
+
+func (e *EmptyIndex) SweepStart() time.Time {
+	return time.Time{}
+}
+
+func (e *EmptyIndex) SweepEnd() time.Time {
 	return time.Time{}
 }
 
@@ -456,6 +481,8 @@ type badgerIndex struct {
 
 	evictStart time.Time
 	evictEnd   time.Time
+	sweepStart atomic.Int64
+	sweepEnd   atomic.Int64
 	evictCount atomic.Int64
 	oldestUsed time.Time
 	closed     atomic.Bool
@@ -653,16 +680,16 @@ func (i *badgerIndex) writeEvictionLog(startLRUSz, endLRUSz int64, victims []*In
 	}
 
 	w := bufio.NewWriter(f)
-	fmt.Fprintf(w, "# Eviction Run Summary\n")
-	fmt.Fprintf(w, "Start: %s\n", i.evictStart.UTC().Format(time.RFC3339Nano))
-	fmt.Fprintf(w, "End: %s\n", i.evictEnd.UTC().Format(time.RFC3339Nano))
-	fmt.Fprintf(w, "Duration: %s\n", i.evictEnd.Sub(i.evictStart))
-	fmt.Fprintf(w, "StartingLRUSize: %s (%d bytes)\n", humanize.Bytes(uint64(startLRUSz)), startLRUSz)
-	fmt.Fprintf(w, "EndingLRUSize: %s (%d bytes)\n", humanize.Bytes(uint64(endLRUSz)), endLRUSz)
+	_, _ = fmt.Fprintf(w, "# Eviction Run Summary\n")
+	_, _ = fmt.Fprintf(w, "Start: %s\n", i.evictStart.UTC().Format(time.RFC3339Nano))
+	_, _ = fmt.Fprintf(w, "End: %s\n", i.evictEnd.UTC().Format(time.RFC3339Nano))
+	_, _ = fmt.Fprintf(w, "Duration: %s\n", i.evictEnd.Sub(i.evictStart))
+	_, _ = fmt.Fprintf(w, "StartingLRUSize: %s (%d bytes)\n", humanize.Bytes(uint64(startLRUSz)), startLRUSz)
+	_, _ = fmt.Fprintf(w, "EndingLRUSize: %s (%d bytes)\n", humanize.Bytes(uint64(endLRUSz)), endLRUSz)
 	targetSize := int64(float64(i.evictThreshold) * (1.0 - evictHeadroom))
-	fmt.Fprintf(w, "TargetLRUSize: %s (%d bytes)\n", humanize.Bytes(uint64(targetSize)), targetSize)
-	fmt.Fprintf(w, "TotalEvicted: %d\n\n", len(victims))
-	fmt.Fprintf(w, "# Format: <hash> <type> <size_bytes>\n")
+	_, _ = fmt.Fprintf(w, "TargetLRUSize: %s (%d bytes)\n", humanize.Bytes(uint64(targetSize)), targetSize)
+	_, _ = fmt.Fprintf(w, "TotalEvicted: %d\n\n", len(victims))
+	_, _ = fmt.Fprintf(w, "# Format: <hash> <type> <size_bytes>\n")
 
 	for _, v := range victims {
 		if v == nil {
@@ -672,24 +699,24 @@ func (i *badgerIndex) writeEvictionLog(startLRUSz, endLRUSz int64, victims []*In
 		if v.IndexEntry != nil {
 			sz = v.Size
 		}
-		fmt.Fprintf(w, "%s %s %d\n", v.Key.String(), strings.ToLower(v.EntryType.String()), sz)
+		_, _ = fmt.Fprintf(w, "%s %s %d\n", v.Key.String(), strings.ToLower(v.EntryType.String()), sz)
 	}
 
 	if err := w.Flush(); err != nil {
-		f.Close()
-		os.Remove(tmpLogPath)
+		_ = f.Close()
+		_ = os.Remove(tmpLogPath)
 		i.printer.Printf("failed to flush eviction log: %v\n", err)
 		return
 	}
 
 	if err := f.Close(); err != nil {
-		os.Remove(tmpLogPath)
+		_ = os.Remove(tmpLogPath)
 		i.printer.Printf("failed to close eviction log tempfile: %v\n", err)
 		return
 	}
 
 	if err := os.Rename(tmpLogPath, targetLogPath); err != nil {
-		os.Remove(tmpLogPath)
+		_ = os.Remove(tmpLogPath)
 		i.printer.Printf("failed to rename eviction log from %s to %s: %v\n", tmpLogPath, targetLogPath, err)
 	}
 }
@@ -811,58 +838,90 @@ func (i *badgerIndex) Close() error {
 }
 
 func (i *badgerIndex) KeepAlive(key entities.Hash) error {
+	i.evictRWLock.RLock()
+	defer i.evictRWLock.RUnlock()
+
 	return i.indexStore.KeepAlive(key)
 }
 
-func (i *badgerIndex) Sweep(timestampThreshold int64) (deletedCount int, err error) {
-	i.evictCh <- struct{}{}
-	defer func() { <-i.evictCh }()
+func (i *badgerIndex) KeepAliveMany(keys []entities.Hash) error {
+	i.evictRWLock.RLock()
+	defer i.evictRWLock.RUnlock()
+
+	return i.indexStore.KeepAliveMany(keys)
+}
+
+func (i *badgerIndex) sweepIndexEntries(candidates []entities.Hash, timestampThreshold int64) ([]*IndexKeyEntry, error) {
+	i.evictRWLock.Lock()
+	defer i.evictRWLock.Unlock()
+
+	return i.indexStore.SweepCandidates(candidates, timestampThreshold)
+}
+
+func (i *badgerIndex) Sweep(timestampThreshold int64, getProtected SweepProtectedFn) (deletedCount int, err error) {
+	unlockEviction := i.LockEviction()
+	defer unlockEviction()
 	if i.closed.Load() {
 		return 0, nil
 	}
 
-	// Backpressure put() calls during sweep.
-	i.evictRWLock.Lock()
-	defer i.evictRWLock.Unlock()
-
 	t := time.Now()
-	entries, err := i.indexStore.ReadAll()
-	if err != nil {
-		return 0, err
-	}
+	i.sweepStart.Store(t.UnixNano())
 	i.printer.Println("Starting Sweep process...")
 	defer func() {
+		i.sweepEnd.Store(time.Now().UnixNano())
 		i.printer.Println("Sweep process took", time.Since(t))
 	}()
+
 	var toDeleteKeys []entities.Hash
-	var toDeleteEntries []*IndexKeyEntry
-	for _, keyEntry := range entries {
-		// We only sweep unreachable blobs
-		entry := keyEntry.IndexEntry
-		if entry.EntryType != EntryTypeBlob {
-			continue
+	err = i.indexStore.ForEach(func(key entities.Hash, entry *IndexEntry, expiresAt uint64) error {
+		if expiresAt > 0 || key == entities.EmptyFileHash || key == entities.EmptyDirHash {
+			return nil
 		}
-		if entry.Local && !entry.Remote && entry.LastAliveTime.Unix() < timestampThreshold {
-			toDeleteKeys = append(toDeleteKeys, keyEntry.Key)
-			toDeleteEntries = append(toDeleteEntries, keyEntry)
+		if entry.Local && !entry.Remote && entry.LastAliveTime.UnixNano() < timestampThreshold {
+			toDeleteKeys = append(toDeleteKeys, key)
 		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
 	}
 
 	if len(toDeleteKeys) == 0 {
 		return 0, nil
 	}
-	cnt := i.indexStore.IndexCount()
-	_, _, err = i.indexStore.DeleteMany(toDeleteKeys)
 
+	if getProtected != nil {
+		protected, err := getProtected()
+		if err != nil {
+			return 0, err
+		}
+		if len(protected) > 0 {
+			filtered := toDeleteKeys[:0]
+			for _, key := range toDeleteKeys {
+				if _, ok := protected[key]; !ok {
+					filtered = append(filtered, key)
+				}
+			}
+			toDeleteKeys = filtered
+			if len(toDeleteKeys) == 0 {
+				return 0, nil
+			}
+		}
+	}
+
+	toDeleteEntries, err := i.sweepIndexEntries(toDeleteKeys, timestampThreshold)
 	if err != nil {
 		return 0, err
+	}
+	if len(toDeleteEntries) == 0 {
+		return 0, nil
 	}
 
 	eg := new(errgroup.Group)
 	eg.SetLimit(runtime.NumCPU())
 
-	// Evict from localcache.
-	// TODO: prevent race condition for removeCachedObject
+	// Evict from localcache outside evictRWLock.
 	for _, entry := range toDeleteEntries {
 		eg.Go(func() error {
 			return i.removeCachedObject(entry)
@@ -872,9 +931,7 @@ func (i *badgerIndex) Sweep(timestampThreshold int64) (deletedCount int, err err
 		return 0, err
 	}
 
-	afterCnt := i.indexStore.IndexCount()
-
-	swept := int(cnt - afterCnt)
+	swept := len(toDeleteEntries)
 	i.evictCount.Add(int64(swept))
 
 	return swept, nil
@@ -898,6 +955,14 @@ func (i *badgerIndex) GCStart() time.Time {
 
 func (i *badgerIndex) GCEnd() time.Time {
 	return i.indexStore.GCEnd()
+}
+
+func (i *badgerIndex) SweepStart() time.Time {
+	return time.Unix(0, i.sweepStart.Load())
+}
+
+func (i *badgerIndex) SweepEnd() time.Time {
+	return time.Unix(0, i.sweepEnd.Load())
 }
 
 func (i *badgerIndex) EvictStart() time.Time {

@@ -31,6 +31,11 @@ func init() {
 	})
 }
 
+func (l *LFSRequest) EncodeBytes() ([]byte, error) {
+	l.Hash = Hash{}
+	return ObjectJSONEncodeBytes(l, ObjectTypeLFSRequest)
+}
+
 func (l *LFSRequest) Encode() error {
 	return ObjectJSONEncode(l, ObjectTypeLFSRequest)
 }
@@ -57,6 +62,11 @@ func init() {
 	objects.Factory.Register(ObjectTypeLFSResult, func() Object {
 		return new(LFSResult)
 	})
+}
+
+func (l *LFSResult) EncodeBytes() ([]byte, error) {
+	l.Hash = Hash{}
+	return ObjectJSONEncodeBytes(l, ObjectTypeLFSResult)
 }
 
 func (l *LFSResult) Encode() error {

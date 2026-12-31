@@ -52,6 +52,10 @@ func (t *tapTrack) Walk(fn WalkFunc) error {
 
 func (t *tapTrack) Add(path string, mode fs.FileMode) {
 	dir, name := t.findParent(path)
+	if existing, exists := dir.children[name]; exists && existing.mode.IsDir() && mode.IsDir() {
+		existing.mode = mode
+		return
+	}
 	dir.children[name] = NewTapTrackNode(name, mode, false)
 }
 func (t *tapTrack) Remove(path string) {

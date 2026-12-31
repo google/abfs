@@ -143,11 +143,6 @@ func (m *MockRemoteProvider) Headers(ctx context.Context, keys []entities.Hash) 
 	return args.Get(0).([]entities.ObjectHeader), args.Error(1)
 }
 
-func (m *MockRemoteProvider) SHA256(ctx context.Context, keys []entities.Hash) ([]entities.SHA256, error) {
-	args := m.Called(ctx, keys)
-	return args.Get(0).([]entities.SHA256), args.Error(1)
-}
-
 func (m *MockRemoteProvider) GetObject(ctx context.Context, key entities.Hash) (remote.ContentReadCloser, error) {
 	args := m.Called(ctx, key)
 	if args.Get(0) == nil {
@@ -192,6 +187,26 @@ func (m *MockRemoteProvider) SearchRefs(ctx context.Context, server string, proj
 func (m *MockRemoteProvider) PutRefs(ctx context.Context, server string, project string, refs []entities.RefHash) error {
 	args := m.Called(ctx, server, project, refs)
 	return args.Error(0)
+}
+
+func (m *MockRemoteProvider) XchgRef(ctx context.Context, server string, project string, ref string, desired entities.Hash, current entities.Hash) error {
+	args := m.Called(ctx, server, project, ref, desired, current)
+	return args.Error(0)
+}
+
+func (m *MockRemoteProvider) XchgRefs(ctx context.Context, server string, project string, refs []entities.RefXchg) error {
+	args := m.Called(ctx, server, project, refs)
+	return args.Error(0)
+}
+
+func (m *MockRemoteProvider) SHA256(ctx context.Context, keys []entities.Hash) ([]entities.SHA256, error) {
+	args := m.Called(ctx, keys)
+	return args.Get(0).([]entities.SHA256), args.Error(1)
+}
+
+func (m *MockRemoteProvider) DeepTree(ctx context.Context, tree entities.Hash) (entities.Hash, error) {
+	args := m.Called(ctx, tree)
+	return args.Get(0).(entities.Hash), args.Error(1)
 }
 
 func (m *MockRemoteProvider) Mark(ctx context.Context, hash entities.Hash, key, value string) (int64, error) {
@@ -342,7 +357,8 @@ func TestPackPusher_Push_Incremental(t *testing.T) {
 		LastUpdateTime: time.Now(),
 		Packs:          []binding.PackEntry{existingPack1, existingPack2},
 	}
-	require.NoError(t, packs.Encode())
+	packsBytes, err := packs.EncodeBytes()
+	require.NoError(t, err)
 	packsHash := packs.Hash
 
 	// Expectations for init()
@@ -352,7 +368,7 @@ func TestPackPusher_Push_Incremental(t *testing.T) {
 	// GetObject(packsHash) -> returns packs
 	// Return a NEW reader each time
 	mockRemote.On("GetObject", ctx, packsHash).Return(func(ctx context.Context, h entities.Hash) remote.ContentReadCloser {
-		return remote.NewReaderFromBytes(packs.Encoded)
+		return remote.NewReaderFromBytes(packsBytes)
 	}, nil).Twice()
 
 	// PackPusher.init -> cleanPackRoot -> downloads existing packs

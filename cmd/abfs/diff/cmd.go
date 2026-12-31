@@ -127,6 +127,9 @@ func (c *diffCmd) diff(ctx context.Context, hash1, hash2 entities.Hash) error {
 	case binding.ObjectTypeIndexSnapObject:
 		return c.diffIndexSnap(ctx, hash1, hash2)
 
+	case binding.ObjectTypeGitSnap:
+		return c.diffGitSnap(ctx, hash1, hash2)
+
 	default:
 		return fmt.Errorf("diff for type %s is not supported", type1)
 	}
@@ -367,27 +370,26 @@ func (c *diffCmd) diffWSSnapshot(ctx context.Context, hash1, hash2 entities.Hash
 		c.Println()
 	}
 
-	diffRepo := func(r1, r2 binding.GitRepoSnapshot) {
-		c.Printf("Git Repo: %s\n", r1.WorkDir)
+	diffRepo := func(workDir string, r1, r2 binding.GitRepoSnapshot) error {
+		g1, err := r1.ResolveGitSnap(ctx, c.Store)
+		if err != nil {
+			return err
+		}
+		g2, err := r2.ResolveGitSnap(ctx, c.Store)
+		if err != nil {
+			return err
+		}
+
+		c.Printf("Git Repo: %s\n", workDir)
 		if r1.WorkDirHash != r2.WorkDirHash {
 			c.Printf("\tWork Hash\t%s %s\n", r1.WorkDirHash, r2.WorkDirHash)
 		}
-		if r1.GitDir != r2.GitDir {
-			c.Printf("\tGit Dir\t%s %s\n", r1.GitDir, r2.GitDir)
+		if r1.GitSnap != r2.GitSnap {
+			c.Printf("\tGit Snap\t%s %s\n", r1.GitSnap, r2.GitSnap)
 		}
-		if r1.GitDirHash != r2.GitDirHash {
-			c.Printf("\tGit Dir Hash\t%s %s\n", r1.GitDirHash, r2.GitDirHash)
-		}
-		if r1.ObjectsDir != r2.ObjectsDir {
-			c.Printf("\tObjects Dir\t%s %s\n", r1.ObjectsDir, r2.ObjectsDir)
-		}
-		if r1.PacksHash != r2.PacksHash {
-			c.Printf("\tPacks Hash\t%s %s\n", r1.PacksHash, r2.PacksHash)
-		}
-		if r1.IndexHash != r2.IndexHash {
-			c.Printf("\tIndex Hash\t%s %s\n", r1.IndexHash, r2.IndexHash)
-		}
+		c.printGitSnapDiff(g1, g2)
 		c.Println()
+		return nil
 	}
 
 	workDirs := make(map[string]struct{})
@@ -404,11 +406,47 @@ func (c *diffCmd) diffWSSnapshot(ctx context.Context, hash1, hash2 entities.Hash
 
 	for w := range workDirs {
 		if gitRepo1[w] != gitRepo2[w] {
-			diffRepo(gitRepo1[w], gitRepo2[w])
+			if err := diffRepo(w, gitRepo1[w], gitRepo2[w]); err != nil {
+				return err
+			}
 		}
 	}
 
 	return nil
+}
+
+func (c *diffCmd) diffGitSnap(ctx context.Context, hash1, hash2 entities.Hash) error {
+	g1, err := binding.FetchObject[binding.GitSnap](ctx, c.Store, hash1)
+	if err != nil {
+		return err
+	}
+	g2, err := binding.FetchObject[binding.GitSnap](ctx, c.Store, hash2)
+	if err != nil {
+		return err
+	}
+	c.printGitSnapDiff(g1, g2)
+	return nil
+}
+
+func (c *diffCmd) printGitSnapDiff(g1, g2 *binding.GitSnap) {
+	if g1.GitDir != g2.GitDir {
+		c.Printf("\tGit Dir\t%s %s\n", g1.GitDir, g2.GitDir)
+	}
+	if g1.GitDirHash != g2.GitDirHash {
+		c.Printf("\tGit Dir Hash\t%s %s\n", g1.GitDirHash, g2.GitDirHash)
+	}
+	if !slices.Equal(g1.Refs, g2.Refs) {
+		c.Printf("\tGit Refs\t%d refs, %d refs\n", len(g1.Refs), len(g2.Refs))
+	}
+	if g1.ObjectsDir != g2.ObjectsDir {
+		c.Printf("\tObjects Dir\t%s %s\n", g1.ObjectsDir, g2.ObjectsDir)
+	}
+	if g1.PacksHash != g2.PacksHash {
+		c.Printf("\tPacks Hash\t%s %s\n", g1.PacksHash, g2.PacksHash)
+	}
+	if g1.IndexHash != g2.IndexHash {
+		c.Printf("\tIndex Hash\t%s %s\n", g1.IndexHash, g2.IndexHash)
+	}
 }
 
 func (c *diffCmd) diffIndexSnap(ctx context.Context, hash1, hash2 entities.Hash) error {

@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -29,8 +30,10 @@ import (
 
 	"github.com/google/abfs/shared/cacheman/protocol"
 	"github.com/google/abfs/shared/dagsync"
+	"github.com/google/abfs/shared/deeptree"
 	"github.com/google/abfs/shared/entities"
 	rbemodel "github.com/google/abfs/shared/rbe/model"
+	"github.com/google/abfs/shared/remote"
 	"github.com/google/abfs/shared/version"
 )
 
@@ -41,11 +44,14 @@ func (c *CacheMan) httpHandler() http.Handler {
 	r.HandleFunc("/interface-version", c.handleInterfaceVersion).Methods("GET")
 	r.HandleFunc("/debug", c.handleGetDebug).Methods("GET")
 	r.HandleFunc("/debug", c.handlePutDebug).Methods("PUT")
+	r.PathPrefix("/debug/pprof").Handler(http.DefaultServeMux)
 	r.HandleFunc("/stats", c.handleStats).Methods("GET")
 	r.HandleFunc("/log", c.handleGetLog).Methods("GET")
 	r.HandleFunc("/log", c.handlePutLog).Methods("PUT")
 	r.HandleFunc("/get-refs", c.handleGetRefs).Methods("POST")
 	r.HandleFunc("/put-refs", c.handlePutRefs).Methods("POST")
+	r.HandleFunc("/xchg-ref", c.handleXchgRef).Methods("POST")
+	r.HandleFunc("/xchg-refs", c.handleXchgRefs).Methods("POST")
 	r.HandleFunc("/search-refs", c.handleSearchRefs).Methods("POST")
 	r.HandleFunc("/sync/dump", c.handleSyncDump).Methods("GET")
 	r.HandleFunc("/sync/validate", c.handleSyncValidate).Methods("GET")
@@ -61,6 +67,7 @@ func (c *CacheMan) httpHandler() http.Handler {
 	r.HandleFunc("/new-map", c.handleNewMap).Methods("POST")
 	r.HandleFunc("/fetch-map", c.handleFetchMap).Methods("POST")
 	r.HandleFunc("/map-results", c.handleMapResults).Methods("POST")
+	r.HandleFunc("/deeptree", c.handleDeepTree).Methods("POST")
 	r.HandleFunc("/execute-support", c.handleExecuteSupport).Methods("GET")
 	r.HandleFunc("/execute", c.handleExecute).Methods("POST")
 	r.HandleFunc("/wait-for", c.handleWaitFor).Methods("POST")
@@ -69,8 +76,14 @@ func (c *CacheMan) httpHandler() http.Handler {
 	r.HandleFunc("/read-config", c.handleReadConfig).Methods("GET")
 	r.HandleFunc("/remote-config", c.handleRemoteConfig).Methods("GET")
 	r.HandleFunc("/keep-alive", c.handleKeepAlive).Methods("POST")
-	r.HandleFunc("/is-object-remote", c.handleIsObjectRemote).Methods("POST")
+	r.HandleFunc("/keep-alive-many", c.handleKeepAliveMany).Methods("POST")
+	r.HandleFunc("/is-object-local-only", c.handleIsObjectLocalOnly).Methods("POST")
 	r.HandleFunc("/local-gc", c.handleLocalGC).Methods("POST")
+	r.HandleFunc("/local-gc/sweep", c.handleGetLocalGCSweep).Methods("GET")
+	r.HandleFunc("/local-gc/sweep", c.handlePutLocalGCSweep).Methods("PUT")
+	r.HandleFunc("/local-gc/acquire-lease", c.handleAcquireScanLease).Methods("POST")
+	r.HandleFunc("/local-gc/release-lease", c.handleReleaseScanLease).Methods("POST")
+	r.HandleFunc("/local-gc/unregister-mount", c.handleUnregisterScanMount).Methods("POST")
 	r.HandleFunc("/prefetch", c.handlePrefetch).Methods("POST")
 	r.HandleFunc("/push-build-metrics", c.handlePushBuildMetrics).Methods("POST")
 	return r
@@ -98,7 +111,8 @@ func (c *CacheMan) handlePushBuildMetrics(w http.ResponseWriter, r *http.Request
 }
 
 func (c *CacheMan) handleIdentityPut(w http.ResponseWriter, r *http.Request) {
-	if c.identityStore == nil {
+	idStore := c.getIdentityStore()
+	if idStore == nil {
 		c.ErrorJSON(w, r, errors.New("identity store not enabled"), http.StatusServiceUnavailable)
 		return
 	}
@@ -108,7 +122,7 @@ func (c *CacheMan) handleIdentityPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err := c.identityStore.Put(req.SHA1, rbemodel.Node{
+	err := idStore.Put(req.SHA1, rbemodel.Node{
 		Digest: rbemodel.Digest{
 			SHA256: req.SHA256,
 			Size:   req.Size,
@@ -124,7 +138,8 @@ func (c *CacheMan) handleIdentityPut(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *CacheMan) handleIdentityGet(w http.ResponseWriter, r *http.Request) {
-	if c.identityStore == nil {
+	idStore := c.getIdentityStore()
+	if idStore == nil {
 		c.ErrorJSON(w, r, errors.New("identity store not enabled"), http.StatusServiceUnavailable)
 		return
 	}
@@ -134,7 +149,7 @@ func (c *CacheMan) handleIdentityGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	node, found, err := c.identityStore.Get(req.SHA1)
+	node, found, err := idStore.Get(req.SHA1)
 	if err != nil {
 		c.ErrorJSON(w, r, err, http.StatusInternalServerError)
 		return
@@ -168,6 +183,15 @@ func (c *CacheMan) ReadJSON(w http.ResponseWriter, r *http.Request, value any) b
 }
 
 func (c *CacheMan) ErrorJSON(w http.ResponseWriter, r *http.Request, err error, status int) {
+	var mismatchErr *entities.ErrRefMismatch
+	if errors.As(err, &mismatchErr) {
+		w.WriteHeader(http.StatusConflict)
+		c.WriteJSON(w, r, mismatchErr)
+		return
+	}
+	if errors.Is(err, errCachemanStopping) {
+		status = http.StatusServiceUnavailable
+	}
 	w.WriteHeader(status)
 	c.WriteJSON(w, r, err.Error())
 }
@@ -176,13 +200,16 @@ func (c *CacheMan) handlePing(w http.ResponseWriter, r *http.Request) {
 	c.WriteJSON(w, r, true)
 }
 
+// handleRemoteOk checks whether the remote connection is healthy; unlike
+// doCheckRemoteHealth, LocalOnly mode is treated as unavailable (503).
 func (c *CacheMan) handleRemoteOk(w http.ResponseWriter, r *http.Request) {
-	if c.abfsClient == nil {
-		c.ErrorJSON(w, r, errors.New("remote client not initialized"), http.StatusServiceUnavailable)
+	if c.getConfig().LocalOnly {
+		c.ErrorJSON(w, r, errors.New("cacheman is running in local-only mode"), http.StatusServiceUnavailable)
 		return
 	}
-	if _, ok := c.abfsClient.(*localOnlyClient); ok {
-		c.ErrorJSON(w, r, errors.New("cacheman is running in local-only mode"), http.StatusServiceUnavailable)
+	switch c.getRemoteState() {
+	case remoteSetupNotStarted, remoteSetupInProgress:
+		c.ErrorJSON(w, r, errors.New("remote client initializing"), http.StatusServiceUnavailable)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), remoteHealthCheckPeriod)
@@ -243,16 +270,63 @@ func (c *CacheMan) handleGetRefs(w http.ResponseWriter, r *http.Request) {
 	if debug {
 		c.printer.Printf("GetRefs(server=%q, project=%q, refs=%v)\n", req.Server, req.Project, req.Refs)
 	}
-	hashes, err := c.abfsClient.GetRefs(r.Context(), req.Server, req.Project, req.Refs)
+
+	result, err := c.getRefs(r.Context(), req.Server, req.Project, req.Refs)
 	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
 		c.ErrorJSON(w, r, err, http.StatusInternalServerError)
 		return
 	}
-	result := make([]string, len(hashes))
-	for i, h := range hashes {
-		result[i] = h.String()
-	}
 	c.WriteJSON(w, r, result)
+}
+
+func (c *CacheMan) getRefs(ctx context.Context, server, project string, refs []string) ([]string, error) {
+	refMap := make(map[string]entities.Hash, len(refs))
+	if c.refs != nil {
+		localHashes, localFound, _ := c.refs.Get(server, project, refs)
+		for i, found := range localFound {
+			if found {
+				refMap[refs[i]] = localHashes[i]
+			}
+		}
+	}
+
+	// Ask remote for missing refs
+	missing := make([]string, 0, len(refs)-len(refMap))
+	for _, ref := range refs {
+		if _, ok := refMap[ref]; !ok {
+			missing = append(missing, ref)
+		}
+	}
+
+	if len(missing) == 0 {
+		return formatRefsResult(refs, refMap), nil
+	}
+
+	remoteHashes, err := c.getABFSClient().GetRefs(ctx, server, project, missing)
+	if err != nil {
+		return nil, err
+	}
+
+	// Populate remote results into the map
+	for i, ref := range missing {
+		refMap[ref] = remoteHashes[i]
+	}
+
+	// Return assembled result in original order
+	return formatRefsResult(refs, refMap), nil
+}
+
+func formatRefsResult(refs []string, refMap map[string]entities.Hash) []string {
+	result := make([]string, len(refs))
+	for i, ref := range refs {
+		if h, ok := refMap[ref]; ok {
+			result[i] = h.String()
+		}
+	}
+	return result
 }
 
 func (c *CacheMan) handlePutRefs(w http.ResponseWriter, r *http.Request) {
@@ -268,8 +342,64 @@ func (c *CacheMan) handlePutRefs(w http.ResponseWriter, r *http.Request) {
 		refHashes[i].Ref = ref.Ref
 	}
 
-	err := c.putRefs(req.Server, req.Project, refHashes, req.Blocking)
+	err := c.putRefs(r.Context(), req.Server, req.Project, refHashes, req.Blocking)
 	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		c.ErrorJSON(w, r, err, http.StatusInternalServerError)
+		return
+	}
+
+	c.WriteJSON(w, r, true)
+}
+
+func (c *CacheMan) handleXchgRef(w http.ResponseWriter, r *http.Request) {
+	var req protocol.XchgRefReq
+	if !c.ReadJSON(w, r, &req) {
+		return
+	}
+
+	c.pushRefsStat.Request.Add(1)
+	refXchgs := []entities.RefXchg{
+		{
+			Ref:     req.Ref,
+			Current: entities.NewHash(req.Current),
+			Desired: entities.NewHash(req.Desired),
+		},
+	}
+
+	err := c.xchgRefs(r.Context(), req.Server, req.Project, refXchgs, req.Blocking)
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		c.ErrorJSON(w, r, err, http.StatusInternalServerError)
+		return
+	}
+
+	c.WriteJSON(w, r, true)
+}
+
+func (c *CacheMan) handleXchgRefs(w http.ResponseWriter, r *http.Request) {
+	var req protocol.XchgRefsReq
+	if !c.ReadJSON(w, r, &req) {
+		return
+	}
+
+	c.pushRefsStat.Request.Add(1)
+	refXchgs := make([]entities.RefXchg, len(req.Refs))
+	for i, ref := range req.Refs {
+		refXchgs[i].Ref = ref.Ref
+		refXchgs[i].Current = entities.NewHash(ref.Current)
+		refXchgs[i].Desired = entities.NewHash(ref.Desired)
+	}
+
+	err := c.xchgRefs(r.Context(), req.Server, req.Project, refXchgs, req.Blocking)
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
 		c.ErrorJSON(w, r, err, http.StatusInternalServerError)
 		return
 	}
@@ -283,19 +413,75 @@ func (c *CacheMan) handleSearchRefs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	refs, err := c.abfsClient.SearchRefs(r.Context(), req.Server, req.Project, req.RefPrefix, req.Limit)
+	result, err := c.searchRefs(r.Context(), req.Server, req.Project, req.RefPrefix, req.Limit)
 	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
 		c.ErrorJSON(w, r, err, http.StatusInternalServerError)
 		return
 	}
-
-	result := make([]protocol.ProjectRefHash, len(refs))
-	for i, ref := range refs {
-		result[i].Project = ref.Project
-		result[i].Ref = ref.Ref
-		result[i].Hash = ref.Hash.String()
-	}
 	c.WriteJSON(w, r, result)
+}
+
+func (c *CacheMan) searchRefs(ctx context.Context, server, project, prefix string, limit int) ([]protocol.ProjectRefHash, error) {
+	// We still require the remote to exist here. We simply overlay local refs on top.
+	remoteRefs, err := c.getABFSClient().SearchRefs(ctx, server, project, prefix, limit)
+	if err != nil {
+		return nil, err
+	}
+
+	// overlay local refs on top of remote (local takes priority)
+	return c.mergeSearchResults(remoteRefs, server, project, prefix, limit), nil
+}
+
+func (c *CacheMan) mergeSearchResults(remoteRefs []entities.ProjectRefHash, server, project, prefix string, limit int) []protocol.ProjectRefHash {
+	type projectRefKey struct {
+		project string
+		ref     string
+	}
+	refMap := make(map[projectRefKey]entities.Hash, len(remoteRefs))
+	var order []projectRefKey
+	for _, r := range remoteRefs {
+		key := projectRefKey{project: r.Project, ref: r.Ref}
+		if _, exists := refMap[key]; !exists {
+			order = append(order, key)
+		}
+		refMap[key] = r.Hash
+	}
+
+	if c.refs != nil {
+		if localRefs, err := c.refs.Search(server, project, prefix, 0); err == nil {
+			for _, lRef := range localRefs {
+				key := projectRefKey{project: lRef.Project, ref: lRef.Ref}
+				if lRef.Hash.IsZero() {
+					delete(refMap, key)
+					continue
+				}
+				if _, exists := refMap[key]; !exists {
+					order = append(order, key)
+				}
+				refMap[key] = lRef.Hash
+			}
+		}
+	}
+
+	result := make([]protocol.ProjectRefHash, 0, len(refMap))
+	for _, k := range order {
+		h, ok := refMap[k]
+		if !ok || h.IsZero() {
+			continue
+		}
+		result = append(result, protocol.ProjectRefHash{
+			Project: k.project,
+			Ref:     k.ref,
+			Hash:    h.String(),
+		})
+		if limit > 0 && len(result) >= limit {
+			break
+		}
+	}
+	return result
 }
 
 func (c *CacheMan) handleSyncDump(w http.ResponseWriter, r *http.Request) {
@@ -350,13 +536,7 @@ func (c *CacheMan) handleSyncWait(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = sync.Wait(timeout)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusRequestTimeout)
-		return
-	}
-
-	c.WriteJSON(w, r, true)
+	c.WriteJSON(w, r, sync.Wait(timeout))
 }
 
 func (c *CacheMan) handleReadIndex(w http.ResponseWriter, r *http.Request) {
@@ -476,6 +656,40 @@ func (c *CacheMan) handleFetchMap(w http.ResponseWriter, r *http.Request) {
 	wg.Wait()
 }
 
+func (c *CacheMan) handleDeepTree(w http.ResponseWriter, r *http.Request) {
+	var tree entities.Hash
+	if !c.ReadJSON(w, r, &tree) {
+		return
+	}
+	if c.getConfig().LocalOnly {
+		c.ErrorJSON(w, r, remote.ErrUnimplemented, http.StatusNotImplemented)
+		return
+	}
+	dtHash, err := c.getABFSClient().DeepTree(r.Context(), tree)
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		retCode := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, remote.ErrUnimplemented):
+			retCode = http.StatusNotImplemented
+		case entities.IsNotExist(err):
+			retCode = http.StatusNotFound
+		case errors.Is(err, remote.ErrInvalidArgument):
+			retCode = http.StatusBadRequest
+		}
+		c.ErrorJSON(w, r, err, retCode)
+		return
+	}
+	if req, _, err := deeptree.EncodeRequest(tree); err == nil && c.maps != nil {
+		if err := c.maps.Put(req.Hash, dtHash); err != nil {
+			c.printer.Printf("failed to cache deeptree map %s -> %s: %v\n", req.Hash, dtHash, err)
+		}
+	}
+	c.WriteJSON(w, r, dtHash)
+}
+
 func (c *CacheMan) handleMapResults(w http.ResponseWriter, r *http.Request) {
 	var id entities.Hash
 	if err := json.NewDecoder(r.Body).Decode(&id); err != nil {
@@ -496,7 +710,7 @@ func (c *CacheMan) handleMapResults(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *CacheMan) handleExecuteSupport(w http.ResponseWriter, r *http.Request) {
-	c.WriteJSON(w, r, c.aresClient.Support())
+	c.WriteJSON(w, r, c.getARESClient().Support())
 }
 
 func (c *CacheMan) handleExecute(w http.ResponseWriter, r *http.Request) {
@@ -507,7 +721,7 @@ func (c *CacheMan) handleExecute(w http.ResponseWriter, r *http.Request) {
 
 	c.executeStat.Request.Add(1)
 
-	resp, err := c.aresClient.Execute(r.Context(), req.EvalRequest, req.Patches, req.StoreMapResult, req.PrefetchInputs)
+	resp, err := c.getARESClient().Execute(r.Context(), req.EvalRequest, req.Patches, req.StoreMapResult, req.PrefetchInputs)
 
 	if err != nil {
 		c.executeStat.Failed.Add(1)
@@ -568,11 +782,11 @@ func (c *CacheMan) handleUseMany(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *CacheMan) handleReadConfig(w http.ResponseWriter, r *http.Request) {
-	c.WriteJSON(w, r, c.config)
+	c.WriteJSON(w, r, c.getConfig())
 }
 
 func (c *CacheMan) handleRemoteConfig(w http.ResponseWriter, r *http.Request) {
-	c.WriteJSON(w, r, c.instance.RemoteConfig)
+	c.WriteJSON(w, r, c.instance.GetRemoteConfig())
 }
 
 func (c *CacheMan) handleKeepAlive(w http.ResponseWriter, r *http.Request) {
@@ -588,30 +802,84 @@ func (c *CacheMan) handleKeepAlive(w http.ResponseWriter, r *http.Request) {
 	c.WriteJSON(w, r, true)
 }
 
-func (c *CacheMan) handleIsObjectRemote(w http.ResponseWriter, r *http.Request) {
+func (c *CacheMan) handleKeepAliveMany(w http.ResponseWriter, r *http.Request) {
+	var req protocol.KeepAliveManyReq
+	if !c.ReadJSON(w, r, &req) {
+		return
+	}
+
+	c.localGC.RenewLease(req.LeaseID)
+
+	if err := c.index.KeepAliveMany(req.Hashes); err != nil {
+		c.ErrorJSON(w, r, err, http.StatusInternalServerError)
+		return
+	}
+	c.WriteJSON(w, r, true)
+}
+
+func (c *CacheMan) handleAcquireScanLease(w http.ResponseWriter, r *http.Request) {
+	var req protocol.ScanLeaseReq
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			c.ErrorJSON(w, r, err, http.StatusBadRequest)
+			return
+		}
+	}
+	leaseID, err := c.localGC.AcquireLeaseForMount(r.Context(), req.MountID, c.closeChan)
+	if err != nil {
+		c.ErrorJSON(w, r, err, http.StatusServiceUnavailable)
+		return
+	}
+	c.WriteJSON(w, r, protocol.ScanLeaseResp{LeaseID: leaseID})
+}
+
+func (c *CacheMan) handleReleaseScanLease(w http.ResponseWriter, r *http.Request) {
+	var req protocol.ScanLeaseReq
+	if !c.ReadJSON(w, r, &req) {
+		return
+	}
+	if req.Canceled {
+		_ = c.localGC.CancelLease(req.LeaseID)
+		c.WriteJSON(w, r, true)
+		return
+	}
+	if req.ScanError != "" {
+		c.printer.Printf("Keep-alive scan lease %d released with error: %s\n", req.LeaseID, req.ScanError)
+	}
+	_ = c.localGC.ReleaseLeaseWithError(req.LeaseID, req.ScanError)
+	c.WriteJSON(w, r, true)
+}
+
+func (c *CacheMan) handleUnregisterScanMount(w http.ResponseWriter, r *http.Request) {
+	var req protocol.ScanLeaseReq
+	if !c.ReadJSON(w, r, &req) {
+		return
+	}
+	c.localGC.UnregisterMount(req.MountID)
+	c.WriteJSON(w, r, true)
+}
+
+func (c *CacheMan) handleIsObjectLocalOnly(w http.ResponseWriter, r *http.Request) {
 	var key entities.Hash
 	if !c.ReadJSON(w, r, &key) {
 		return
 	}
-	entry := c.index.Get(key)
-
-	if entry == nil {
-		ctx := context.Background()
-		hdrs, err := c.abfsClient.Headers(ctx, []entities.Hash{key})
-		if err != nil {
-			c.WriteJSON(w, r, false)
-			return
-		}
-		for _, hdr := range hdrs {
-			if hdr.IsEmpty() {
-				c.WriteJSON(w, r, false)
-				return
-			}
-		}
+	if entry := c.index.Get(key); entry != nil {
+		c.WriteJSON(w, r, !entry.Remote)
+		return
+	}
+	// If the hash is absent from the Badger index, check whether a newly-written
+	// local object or blob is already on disk awaiting newObjectsWorker indexing.
+	ctx := r.Context()
+	if hasObj, err := c.store.HasObject(ctx, key); err == nil && hasObj {
 		c.WriteJSON(w, r, true)
 		return
 	}
-	c.WriteJSON(w, r, entry.Remote)
+	if hasBlob, err := c.store.HasBlob(ctx, key); err == nil && hasBlob {
+		c.WriteJSON(w, r, true)
+		return
+	}
+	c.WriteJSON(w, r, false)
 }
 
 func (c *CacheMan) handleLocalGC(w http.ResponseWriter, r *http.Request) {
@@ -620,6 +888,29 @@ func (c *CacheMan) handleLocalGC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.WriteJSON(w, r, true)
+}
+
+func (c *CacheMan) handleGetLocalGCSweep(w http.ResponseWriter, r *http.Request) {
+	_, _ = fmt.Fprintf(w, "%t\n", !c.isLocalGCSweepDisabled())
+}
+
+func (c *CacheMan) handlePutLocalGCSweep(w http.ResponseWriter, r *http.Request) {
+	var enabled bool
+	if err := json.NewDecoder(r.Body).Decode(&enabled); err != nil {
+		c.ErrorJSON(w, r, err, http.StatusBadRequest)
+		return
+	}
+	c.localGCSweepDisabled.Store(!enabled)
+	if cfg := c.getConfig(); enabled && cfg != nil && cfg.DisableLocalGCSweep {
+		c.ErrorJSON(w, r, errors.New("local GC sweep is disabled by config (disable-local-gc-sweep)"), http.StatusConflict)
+		return
+	}
+	if enabled {
+		c.printer.Println("Local object GC sweep enabled via HTTP.")
+	} else {
+		c.printer.Println("Local object GC sweep disabled via HTTP.")
+	}
+	_, _ = fmt.Fprintf(w, "%t\n", !c.isLocalGCSweepDisabled())
 }
 
 func (c *CacheMan) handlePrefetch(w http.ResponseWriter, r *http.Request) {

@@ -106,3 +106,53 @@ func (d *stringSlicePtr) Type() string {
 func (d *stringSlicePtr) IsBoolFlag() bool {
 	return false
 }
+
+// OptStringArray registers a repeatable string flag that appends each value
+// verbatim without splitting on commas (unlike OptStringSlice).
+func OptStringArray(f *pflag.FlagSet, value **[]string, name, shorthand string, usage string) {
+	flag := &pflag.Flag{
+		Name:      name,
+		Shorthand: shorthand,
+		Usage:     usage,
+		Value:     &stringArrayPtr{value: value},
+	}
+	f.AddFlag(flag)
+}
+
+type stringArrayPtr struct {
+	value **[]string
+}
+
+func (d *stringArrayPtr) String() string {
+	if d.value == nil || *d.value == nil {
+		return ""
+	}
+	out := make([]string, len(**d.value))
+	for i, s := range **d.value {
+		out[i] = fmt.Sprintf("%q", s)
+	}
+	return "[" + strings.Join(out, ",") + "]"
+}
+
+func (d *stringArrayPtr) Set(s string) error {
+	if s == "" {
+		*d.value = nil
+		return nil
+	}
+
+	if *d.value == nil {
+		ss := []string{s}
+		*d.value = &ss
+		return nil
+	}
+	**d.value = append(**d.value, s)
+	return nil
+}
+
+func (d *stringArrayPtr) Type() string {
+	return "stringArray"
+}
+
+func (d *stringArrayPtr) IsBoolFlag() bool {
+	return false
+}

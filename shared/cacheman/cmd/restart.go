@@ -43,14 +43,14 @@ func NewRestartCmd(c *cachemanCmd, sysRestart cmd.ABFSCmd) *restartCmd {
 func (c *restartCmd) Spec() cmd.CmdSpec {
 	return cmd.CmdSpec{
 		Name:    "restart",
-		Usage:   "[-t <timeout in seconds>]",
+		Usage:   "[-t <timeout duration, e.g. 30s>]",
 		Aliases: []string{},
 		Desc:    `Restart (or start) cacheman for the detected instance.`,
 	}
 }
 
 func (c *restartCmd) RegisterFlags(fl *pflag.FlagSet) {
-	fl.DurationVarP(&c.timeout, "timeout", "t", 2*time.Minute, "Timeout waiting for cacheman to respond")
+	fl.DurationVarP(&c.timeout, "timeout", "t", 2*time.Minute, "Timeout waiting for cacheman to respond (e.g. 30s)")
 }
 
 func (c *restartCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
@@ -61,7 +61,7 @@ func (c *restartCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 			return err
 		}
 	} else {
-		// Blindly try to stop.
+		// Try to stop unconditionally.
 		if err := stopCachemanInst(ctx, c.Instance); err != nil {
 			return err
 		}

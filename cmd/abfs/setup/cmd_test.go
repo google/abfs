@@ -49,7 +49,7 @@ func TestVendorSetupContent(t *testing.T) {
 		t.Skip("bash not found")
 	}
 	script := filepath.Join(t.TempDir(), "vendorsetup.sh")
-	if err := os.WriteFile(script, []byte(vendorSetupContent), 0644); err != nil {
+	if err := os.WriteFile(script, []byte(vendorSetupContent()), 0644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -79,6 +79,11 @@ func TestVendorSetupContent(t *testing.T) {
 			name: "keeps existing values",
 			env:  []string{"SOONG_NINJA=ninja", "BUILD_USERNAME=me"},
 			want: "SOONG_NINJA=ninja\nBUILD_HOSTNAME=abfs-builder\nBUILD_USERNAME=me\nBUILD_DATETIME=1\nBUILD_NUMBER=eng",
+		},
+		{
+			name: "Siso and RBE keep the executor unset",
+			env:  []string{"USE_RBE_ON_ABFS=true"},
+			want: "SOONG_NINJA=\nBUILD_HOSTNAME=abfs-builder\nBUILD_USERNAME=abfs-builder\nBUILD_DATETIME=1\nBUILD_NUMBER=eng",
 		},
 		{
 			name: "opt out",

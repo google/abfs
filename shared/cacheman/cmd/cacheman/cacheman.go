@@ -17,7 +17,6 @@ package main
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 
 	"go.coder.com/cli"
@@ -34,18 +33,9 @@ func main() {
 
 	instanceAwareServicer := &servicer{RootCmd: r}
 	cachemanCmds := cachemancmd.NewCmdWithServicer(r, nil, instanceAwareServicer)
-	spec := cachemanCmds.Spec()
-	subcommands := spec.Subcommands
-	if systemctlSupported() {
-		subcommands = append(subcommands, cachemanCmds.SysCmd.Subcommands()...)
-	}
-	r.Commands = subcommands
+	r.Commands = cachemanCmds.Spec().Subcommands
 
 	cli.Run(cmd.ABFSCmdToCli(r), os.Args[1:], "")
-}
-
-func systemctlSupported() bool {
-	return exec.Command("systemctl", "--user").Run() == nil
 }
 
 // servicer is an empty wrapper struct just to return the cacheman service

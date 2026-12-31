@@ -37,11 +37,12 @@ func TestPatchSimpleEncode(t *testing.T) {
 		},
 	}
 
-	require.NoError(patch.Encode(), "expected no error during Encode()")
+	encoded, err := patch.EncodeBytes()
+	require.NoError(err, "expected no error during EncodeBytes()")
 
 	patch2 := &PatchObject{}
 
-	require.NoError(patch2.Decode(patch.Hash, patch.Encoded), "expected no error during Decode()")
+	require.NoError(patch2.Decode(patch.Hash, encoded), "expected no error during Decode()")
 
 	require.Equal(patch, patch2, "expected original patch and decoded patch to be equal")
 }

@@ -183,6 +183,9 @@ func (d *diffContext) diff(ctx context.Context, p string, a, b entities.Hash) er
 }
 
 func (d *diffContext) fetchTree(ctx context.Context, targetHash entities.Hash) (map[string]entities.FileEntry, error) {
+	if targetHash.IsZero() || targetHash == entities.EmptyDirHash {
+		return make(map[string]entities.FileEntry), nil
+	}
 	content, meta, err := d.store.GetTree(ctx, targetHash)
 	if err != nil {
 		return nil, err

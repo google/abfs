@@ -48,7 +48,11 @@ import (
 	"go.uber.org/multierr"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/google/abfs/cas/cas/cachelayout"
+	"github.com/google/abfs/cas/fs/casmount"
 
 	"github.com/google/abfs/remoteconfig"
 	"github.com/google/abfs/shared/ari"
@@ -97,6 +101,9 @@ const (
 	maintenanceDelay        = 3 * time.Hour
 	localGCThreshold        = -1 * time.Hour
 	remoteHealthCheckPeriod = 10 * time.Second
+	scratchReapPeriod       = 2 * time.Minute
+	scratchAbandonPolls     = 3
+	abfsScratchPrefix       = "abfs_mnt_"
 	HealthBypassFileName    = "health_bypass"
 	StatusDirName           = "status"
 	RemoteErrFileName       = "remote.err"
@@ -121,11 +128,15 @@ type ABFSClient interface {
 	GetObject(ctx context.Context, key remote.Hash) (remote.ContentReadCloser, error)
 	GetRefs(ctx context.Context, server string, project string, refs []string) ([]entities.Hash, error)
 	Headers(ctx context.Context, keys []remote.Hash) ([]entities.ObjectHeader, error)
-	SHA256(ctx context.Context, keys []remote.Hash) ([]entities.SHA256, error)
 	MapResults(ctx context.Context, id entities.Hash) ([]entities.Hash, error)
+	// PutObject uploads an object and closes reader before returning.
 	PutObject(ctx context.Context, key remote.Hash, reader remote.ContentReadCloser) error
 	PutRefs(ctx context.Context, server string, project string, refs []entities.RefHash) error
+	XchgRef(ctx context.Context, server string, project string, ref string, desired entities.Hash, current entities.Hash) error
+	XchgRefs(ctx context.Context, server string, project string, refs []entities.RefXchg) error
 	SearchRefs(ctx context.Context, server string, project string, refPrefix string, limit int) ([]entities.ProjectRefHash, error)
+	SHA256(ctx context.Context, keys []remote.Hash) ([]entities.SHA256, error)
+	DeepTree(ctx context.Context, tree entities.Hash) (entities.Hash, error)
 	Mark(ctx context.Context, hash entities.Hash, key, value string) (int64, error)
 	Version(ctx context.Context) (string, error)
 	WhoAmI(ctx context.Context) (string, error)
@@ -133,6 +144,11 @@ type ABFSClient interface {
 
 type NewARESFunc func(address string, authInfo instance.AuthInfo) (remote.ARESService, error)
 type CheckCredsFunc func(ctx context.Context) error
+
+// defaultCheckCreds is the credentials checker that New installs. A nil checker
+// means credentials are not checked, so remote failures are reported as
+// connection failures (ENOTCONN) rather than credential failures (ENOKEY).
+var defaultCheckCreds CheckCredsFunc
 
 type ARESClient interface {
 	remote.ARESService
@@ -164,54 +180,80 @@ func (s *memStatStore) Get(key entities.Hash) (entities.StatInfo, bool) {
 	return stat, ok
 }
 
+type remoteSetupState int32
+
+const (
+	// remoteSetupNotStarted means remote client setup has not run (or cacheman is in LocalOnly mode / stopped).
+	remoteSetupNotStarted remoteSetupState = iota
+	// remoteSetupInProgress means setupRemote or retryRemoteClientInit is currently applying remote config.
+	remoteSetupInProgress
+	// remoteSetupReady means remote setup finished (including DAGSync) without client initialization failures.
+	remoteSetupReady
+	// remoteSetupFailed means remote setup finished with at least one client initialization failure;
+	// health checks will retry initialization once credentials are valid.
+	remoteSetupFailed
+)
+
 type CacheMan struct {
-	instance             *instance.Instance
-	config               *instance.Config
-	appliedRemoteConfig  *instance.Config
-	applyErr             error
+	instance *instance.Instance
+
+	// Live-reloadable config and remote resources (updated by applyRuntimeConfig / setupRemote).
+	// Hot-path pointers use atomic.Pointer; teardown/recreation is serialized by remoteSetupLock.
+	config               atomic.Pointer[instance.Config]
 	incomingConfig       atomic.Pointer[instance.Config]
 	newConfigC           chan struct{}
-	newARES              NewARESFunc
-	checkCredsFn         CheckCredsFunc
-	healthStatusCode     atomic.Int32
-	healthCheckGroup     singleflight.Group
-	initDeeptreeGroup    singleflight.Group // see (*CacheMan).resolveDeeptree
-	healthCheckTrigger   chan struct{}
-	abfsClient           ABFSClient
-	ariClient            ari.BlobClient
-	aresClient           ARESClient
+	appliedRemoteConfig  *instance.Config
+	abfsClient           atomic.Pointer[ABFSClient]
+	ariClient            atomic.Pointer[ari.BlobClient]
+	aresClient           atomic.Pointer[ARESClient]
+	identityStore        atomic.Pointer[rbe.IdentityStore]
+	sync                 atomic.Pointer[dagsync.DAGSync]
+	tunnels              []*tunnel
 	cancelOverridesWatch func()
 	cancelSync           func()
-	serverCtx            context.Context // outlives any one connection; see resolveDeeptree
-	cancelServerCtx      context.CancelFunc
-	tunnels              []*tunnel
-	identityStore        rbe.IdentityStore
-	store                *localcache.LocalCache
-	index                Index
-	maps                 *Maps
-	socket               net.Listener
-	httpSocket           net.Listener
-	httpServer           *http.Server
-	socketLock           *flock.Flock
-	fetchObjReqs         *FetchReqQueue
-	fetchBlobsStat       *protocol.QueueStat
-	fetchTreesStat       *protocol.QueueStat
-	fetchObjectsStat     *protocol.QueueStat
-	fetchARIsStat        *protocol.QueueStat
-	fetchCASBlobsStat    *protocol.QueueStat
-	fetchMapsReqs        *FetchReqQueue
-	fetchMapsStat        *protocol.QueueStat
-	indexObjReqs         *IndexReqQueue
-	newObjReqs           *NewObjectReqQueue
-	pendingAdd           *PendingAddTracker
-	notifyUseAgg         *NotifyUseAggregator
-	activeWorkers        sync.WaitGroup
+
+	// Startup-only local resources (initialized once in initLocalConfig, immutable until Stop;
+	// changing their config fields requires restarting cacheman).
+	store          *localcache.LocalCache
+	index          Index
+	maps           *Maps
+	refs           *Refs
+	socket         net.Listener
+	httpSocket     net.Listener
+	httpServer     *http.Server
+	socketLock     *flock.Flock
+	printer        Printer
+	cacheBlockSize int64
+
+	newARES            NewARESFunc
+	checkCredsFn       CheckCredsFunc
+	healthStatusCode   atomic.Int32
+	healthCheckGroup   singleflight.Group
+	initDeeptreeGroup  singleflight.Group // see (*CacheMan).resolveDeeptree
+	healthCheckTrigger chan struct{}
+	serverCtx          context.Context // outlives any one connection; see resolveDeeptree
+	cancelServerCtx    context.CancelFunc
+	fetchObjReqs       *FetchReqQueue
+	fetchBlobsStat     *protocol.QueueStat
+	fetchTreesStat     *protocol.QueueStat
+	fetchObjectsStat   *protocol.QueueStat
+	fetchARIsStat      *protocol.QueueStat
+	fetchCASBlobsStat  *protocol.QueueStat
+	fetchMapsReqs      *FetchReqQueue
+	fetchMapsStat      *protocol.QueueStat
+	indexObjReqs       *IndexReqQueue
+	newObjReqs         *NewObjectReqQueue
+	pendingAdd         *PendingAddTracker
+	notifyUseAgg       *NotifyUseAggregator
+	activeWorkers      sync.WaitGroup
 
 	relFetchObjectReqs chan RelativeFetchReq
 	relFetchObjectStat *protocol.QueueStat
-	// closeChan is closed when cacheman is stopped
+	// stopMu serializes worker registration in Serve() against close(closeChan) in Stop()
+	// so WaitGroup.Go cannot race with WaitGroup.Wait during startup cancellation.
+	stopMu          sync.Mutex
+	stopped         bool
 	closeChan       chan struct{}
-	sync            atomic.Pointer[dagsync.DAGSync]
 	periodicLogging bool
 	pushBlobsStat   *protocol.PushStat
 	pushObjectsStat *protocol.PushStat
@@ -223,15 +265,20 @@ type CacheMan struct {
 
 	statStore StatStore
 
-	printer              Printer
-	cacheBlockSize       int64
 	requestCallbacksLock sync.Mutex
 	requestCallbacks     map[entities.Hash][]func(error)
 
 	// Serializes full-cache reconciliation (maintenanceWork), explicit cache cleanup (clean),
-	// and shutdown teardown (Stop). Lock order: maintenanceLock -> index.evictCh.
-	maintenanceLock sync.Mutex
-	remoteSetupLock sync.Mutex
+	// and shutdown teardown (Stop). Lock order: maintenanceLock -> index.evictCh -> remoteSetupLock.
+	maintenanceLock      sync.Mutex
+	remoteSetupLock      sync.Mutex
+	remoteState          atomic.Int32
+	abfsInitFailed       bool
+	rbeInitFailed        bool
+	ariInitFailed        bool
+	localGC              *localGCCoordinator
+	localGCThresholdNs   atomic.Int64
+	localGCSweepDisabled atomic.Bool
 
 	provider       metrics.Provider
 	memGauge       metrics.Gauge
@@ -250,10 +297,10 @@ func New(inst *instance.Instance, newARES NewARESFunc) (*CacheMan, error) {
 	serverCtx, cancelServerCtx := context.WithCancel(context.Background())
 	c := &CacheMan{
 		instance:           inst,
-		config:             new(instance.Config),
 		newConfigC:         make(chan struct{}, 1),
 		healthCheckTrigger: make(chan struct{}, 1),
 		newARES:            newARES,
+		checkCredsFn:       defaultCheckCreds,
 		printer:            new(DefaultPrinter),
 		serverCtx:          serverCtx,
 		cancelServerCtx:    cancelServerCtx,
@@ -329,6 +376,20 @@ func New(inst *instance.Instance, newARES NewARESFunc) (*CacheMan, error) {
 			[]string{"build_goal", "status", "android_target"},
 		),
 	}
+	c.localGCThresholdNs.Store(int64(localGCThreshold))
+	c.localGC = newLocalGCCoordinator(c.runLocalGCSweep)
+	c.httpServer = &http.Server{
+		Handler: c.httpHandler(),
+	}
+	// Initialize to local only clients and let setupRemote overwrite.
+	c.setConfig(new(instance.Config))
+	c.swapABFSClient(&localOnlyClient{})
+	c.swapARESClient(&emptyARES{})
+
+	if err := c.initLocalConfig(inst.GetConfig()); err != nil {
+		return nil, err
+	}
+
 	inst.RegisterConfigChange(func(config *instance.Config) {
 		c.incomingConfig.Store(config)
 		select {
@@ -340,27 +401,95 @@ func New(inst *instance.Instance, newARES NewARESFunc) (*CacheMan, error) {
 		return nil, err
 	}
 
-	c.httpServer = &http.Server{
-		Handler: c.httpHandler(),
-	}
-	// Initialize to local only clients and let setupRemote overwrite.
-	c.abfsClient = &localOnlyClient{}
-	c.aresClient = &emptyARES{}
-
-	if err := c.applyLocalConfig(inst.Config, false); err != nil {
-		return nil, err
-	}
-
 	// Assume unconnected until we have confirmed.
-	if !c.config.LocalOnly {
+	if !c.getConfig().LocalOnly {
 		c.healthStatusCode.Store(int32(syscall.ENOTCONN))
 	}
 
 	return c, nil
 }
 
+func loadInterface[T any](p *atomic.Pointer[T]) T {
+	if v := p.Load(); v != nil {
+		return *v
+	}
+	var zero T
+	return zero
+}
+
+func swapInterface[T any](p *atomic.Pointer[T], next T) T {
+	var ptr *T
+	if any(next) != nil {
+		ptr = &next
+	}
+	if prev := p.Swap(ptr); prev != nil {
+		return *prev
+	}
+	var zero T
+	return zero
+}
+
+func (c *CacheMan) getConfig() *instance.Config {
+	return c.config.Load()
+}
+
+func (c *CacheMan) setConfig(config *instance.Config) {
+	c.config.Store(config)
+}
+
+func (c *CacheMan) getABFSClient() ABFSClient {
+	return loadInterface(&c.abfsClient)
+}
+
+func (c *CacheMan) swapABFSClient(cli ABFSClient) ABFSClient {
+	return swapInterface(&c.abfsClient, cli)
+}
+
+func (c *CacheMan) getARIClient() ari.BlobClient {
+	return loadInterface(&c.ariClient)
+}
+
+func (c *CacheMan) swapARIClient(cli ari.BlobClient) ari.BlobClient {
+	return swapInterface(&c.ariClient, cli)
+}
+
+func (c *CacheMan) getARESClient() ARESClient {
+	return loadInterface(&c.aresClient)
+}
+
+func (c *CacheMan) swapARESClient(cli ARESClient) ARESClient {
+	return swapInterface(&c.aresClient, cli)
+}
+
+func (c *CacheMan) getIdentityStore() rbe.IdentityStore {
+	return loadInterface(&c.identityStore)
+}
+
+func (c *CacheMan) swapIdentityStore(store rbe.IdentityStore) rbe.IdentityStore {
+	return swapInterface(&c.identityStore, store)
+}
+
+func (c *CacheMan) getRemoteState() remoteSetupState {
+	return remoteSetupState(c.remoteState.Load())
+}
+
+func (c *CacheMan) setRemoteState(state remoteSetupState) {
+	c.remoteState.Store(int32(state))
+}
+
+func (c *CacheMan) finishRemoteSetupStateLocked(config *instance.Config) {
+	if config.LocalOnly {
+		c.setRemoteState(remoteSetupNotStarted)
+	} else if c.abfsInitFailed || c.rbeInitFailed || c.ariInitFailed {
+		c.setRemoteState(remoteSetupFailed)
+	} else {
+		c.setRemoteState(remoteSetupReady)
+	}
+}
+
 func (c *CacheMan) noRemotePush() bool {
-	return c.config.LocalOnly || c.config.RemoteReadOnly
+	cfg := c.getConfig()
+	return cfg.LocalOnly || cfg.RemoteReadOnly
 }
 
 func (c *CacheMan) isDAGSyncChanged(config *instance.Config) bool {
@@ -389,7 +518,12 @@ func (c *CacheMan) setupDAGSync(ctx context.Context, config *instance.Config, fo
 		c.cancelSync = nil
 	}
 	c.sync.Store(nil)
-	if c.noRemotePush() {
+	if config.LocalOnly || config.RemoteReadOnly {
+		return
+	}
+	abfsClient := c.getABFSClient()
+	// Skip DAGSync while on fallback localOnlyClient without marking indexed objects permanently Offline.
+	if _, ok := abfsClient.(*localOnlyClient); ok {
 		return
 	}
 	onPush := func(hash entities.Hash, reqType string) {
@@ -412,7 +546,7 @@ func (c *CacheMan) setupDAGSync(ctx context.Context, config *instance.Config, fo
 		return entry.Offline, true
 	}
 	sync := dagsync.New(&dagsync.DagSyncOpts{
-		Updater:          c.abfsClient,
+		Updater:          abfsClient,
 		Accessor:         &dagSyncObjectAccessor{cache: c.store},
 		OnPush:           onPush,
 		WorkersCount:     config.ConcurrentUploads,
@@ -425,10 +559,63 @@ func (c *CacheMan) setupDAGSync(ctx context.Context, config *instance.Config, fo
 	c.cancelSync = syncCancel
 	c.sync.Store(sync)
 	go sync.Start(syncCtx)
+
+	c.tryAddPendingRefs()
 }
 
 func (c *CacheMan) getSync() *dagsync.DAGSync {
 	return c.sync.Load()
+}
+
+func (c *CacheMan) tryAddPendingRefs() {
+	sync := c.getSync()
+	if c.refs == nil || sync == nil {
+		return
+	}
+	pending, err := c.refs.CoalescePending()
+	if err != nil {
+		c.printer.Printf("Failed to retrieve pending refs from persistent store: %v\n", err)
+		return
+	}
+	if len(pending) == 0 {
+		return
+	}
+
+	c.printer.Printf("Enqueuing %d pending refs to sync queue...\n", len(pending))
+	for _, p := range pending {
+		srv, prj := p.Server, p.Project
+		rfs := []entities.RefXchg{{
+			Ref:     p.Ref,
+			Current: p.Current,
+			Desired: p.Desired,
+		}}
+		sync.XchgRefs(srv, prj, rfs, func(err error) {
+			if err == nil {
+				_ = c.refs.Delete(srv, prj, rfs)
+				return
+			}
+			if shouldDiscardPendingRef(err) {
+				_ = c.refs.Discard(srv, prj, rfs)
+			}
+		})
+	}
+}
+
+func shouldDiscardPendingRef(err error) bool {
+	if err == nil {
+		return false
+	}
+	var mismatchErr *remote.ErrRefMismatch
+	var tooLargeErr *remote.ErrMessageTooLarge
+	var permErr *remote.ErrPermissionDenied
+	// ErrLinkBuildFailed means dagsync already dropped the ref node; discard so c.refs stays in sync and does not pin GC.
+	if errors.As(err, &mismatchErr) || errors.As(err, &tooLargeErr) || errors.As(err, &permErr) || errors.Is(err, dagsync.ErrLinkBuildFailed) {
+		return true
+	}
+	if s, ok := status.FromError(err); ok && s.Code() == codes.PermissionDenied {
+		return true
+	}
+	return false
 }
 
 type printerLogWriter struct {
@@ -539,12 +726,14 @@ const (
 type restoreState struct {
 	index Index
 	maps  *Maps
+	refs  *Refs
 }
 
 func restoreStateWithClean(printer Printer, rootDir string, logDir string, enableIndex bool, cache *localcache.LocalCache, evictThreshold uint64) (restoreState, error) {
 	var (
 		index Index
 		maps  *Maps
+		refs  *Refs
 		err   error
 	)
 
@@ -568,9 +757,21 @@ func restoreStateWithClean(printer Printer, rootDir string, logDir string, enabl
 		}
 		printer.Println("Restoring Maps took", time.Since(t))
 
+		t = time.Now()
+		printer.Println("Restoring Refs...")
+		refs, err = setupRefs(rootDir, printer)
+		if err != nil {
+			return err
+		}
+		printer.Println("Restoring Refs took", time.Since(t))
+
 		return nil
 	}
 	if err := restore(); err != nil {
+		// Close any partially opened stores before cleaning and retrying.
+		_ = closeIfExist(index)
+		_ = closeIfExist(maps)
+		_ = closeIfExist(refs)
 		// Clean and try again
 		printer.Printf("Restoring state failed with err: %v, cleaning cache...\n", err)
 		if err := clean(rootDir); err != nil {
@@ -581,7 +782,7 @@ func restoreStateWithClean(printer Printer, rootDir string, logDir string, enabl
 		}
 	}
 
-	return restoreState{index: index, maps: maps}, nil
+	return restoreState{index: index, maps: maps, refs: refs}, nil
 }
 
 func setupIndex(rootDir string, logDir string, printer Printer, cache *localcache.LocalCache, evictThreshold uint64) (Index, error) {
@@ -611,12 +812,26 @@ func setupMaps(rootDir string, printer Printer) (*Maps, error) {
 	return m, nil
 }
 
+func setupRefs(rootDir string, printer Printer) (*Refs, error) {
+	refsStore := NewBadgerRefsStore(path.Join(rootDir, "refs"), printer)
+	r, err := NewRefs(refsStore)
+	if err != nil {
+		return nil, err
+	}
+
+	return r, nil
+}
+
 func (c *CacheMan) setupTunnels(config *instance.Config, force bool) error {
 	if !force && !c.isRemoteChanged(config) {
 		return nil
 	}
 
 	c.closeTunnels()
+
+	if config.LocalOnly {
+		return nil
+	}
 
 	if len(config.TunnelPorts) > 0 {
 		if len(config.TunnelPorts) != len(config.RemoteServers) {
@@ -626,9 +841,13 @@ func (c *CacheMan) setupTunnels(config *instance.Config, force bool) error {
 
 	c.tunnels = make([]*tunnel, len(config.TunnelPorts))
 	for i, port := range config.TunnelPorts {
+		if c.isStopped(context.Background()) {
+			c.closeTunnels()
+			return nil
+		}
 		if port > 0 {
 			c.printer.Printf("Setting up port forward on %d to %s...\n", port, config.RemoteServers[i])
-			conn, err := PortForward(c.printer, config.RemoteServers[i], port)
+			conn, err := portForward(c.closeChan, c.printer, config.RemoteZone, config.RemoteProject, config.RemoteServers[i], port)
 			if err != nil {
 				c.printer.Printf("Warning: failed to setup tunnel on port %d: %v\n", port, err)
 				continue
@@ -648,35 +867,7 @@ func (c *CacheMan) closeTunnels() {
 	c.tunnels = nil
 }
 
-func (c *CacheMan) isCacheChanged(config *instance.Config) bool {
-	if c.config.CacheDir != config.CacheDir {
-		return true
-	}
-	if c.config.EvictThreshold != config.EvictThreshold {
-		return true
-	}
-	if c.config.FsyncObjects != config.FsyncObjects {
-		return true
-	}
-	if c.config.NoObjectCompression != config.NoObjectCompression {
-		return true
-	}
-	if c.config.EnableIndex != config.EnableIndex {
-		return true
-	}
-	return false
-}
-
-func (c *CacheMan) openStore(config *instance.Config, force bool) error {
-	if !force && !c.isCacheChanged(config) {
-		return nil
-	}
-
-	if c.store != nil {
-		if err := c.store.Close(); err != nil {
-			return err
-		}
-	}
+func (c *CacheMan) openStore(config *instance.Config) (retErr error) {
 
 	cacheOpts := []localcache.CacheOpt{localcache.FsyncOpt(config.FsyncObjects)}
 	if config.NoObjectCompression {
@@ -695,6 +886,12 @@ func (c *CacheMan) openStore(config *instance.Config, force bool) error {
 		return err
 	}
 	defer func() {
+		if retErr != nil {
+			if err := cache.Close(); err != nil {
+				c.printer.Printf("cache.Close failed: %v\n", err)
+			}
+			return
+		}
 		if exclusive {
 			// The flock package we use does not ideally update internal state on
 			// lock state transitions.
@@ -707,10 +904,6 @@ func (c *CacheMan) openStore(config *instance.Config, force bool) error {
 			if err := cache.RLock(); err != nil {
 				c.printer.Printf("cache.RLock failed: %v\n", err)
 			}
-		}
-
-		if err := cache.Close(); err != nil {
-			c.printer.Printf("cache.Close failed: %v\n", err)
 		}
 	}()
 
@@ -725,14 +918,16 @@ func (c *CacheMan) openStore(config *instance.Config, force bool) error {
 	c.maintenanceLock.Lock()
 	defer c.maintenanceLock.Unlock()
 
-	if err := c.index.Close(); err != nil {
+	if err := closeIfExist(c.index); err != nil {
 		return fmt.Errorf("failed to close index: %w", err)
 	}
 
-	if c.maps != nil {
-		if err := c.maps.Close(); err != nil {
-			return fmt.Errorf("failed to close maps: %w", err)
-		}
+	if err := closeIfExist(c.maps); err != nil {
+		return fmt.Errorf("failed to close maps: %w", err)
+	}
+
+	if err := closeIfExist(c.refs); err != nil {
+		return fmt.Errorf("failed to close refs: %w", err)
 	}
 
 	restoreState, err := restoreStateWithClean(c.printer, config.CacheDir, config.LogDir, config.EnableIndex, cache, config.EvictThreshold)
@@ -742,29 +937,54 @@ func (c *CacheMan) openStore(config *instance.Config, force bool) error {
 
 	c.index = restoreState.index
 	c.maps = restoreState.maps
+	c.refs = restoreState.refs
 	c.store = cache
 
 	return nil
 }
 
-func (c *CacheMan) applyLocalConfig(config *instance.Config, force bool) (applyErr error) {
-	defer func() {
-		c.applyErr = applyErr
-	}()
-
-	if !force && c.applyErr != nil {
-		force = true
+func preserveField[T comparable](changed *[]string, name string, dst *T, prev T) {
+	if *dst != prev {
+		*dst = prev
+		*changed = append(*changed, name)
 	}
+}
 
-	if err := c.setupLogPrinter(config, force); err != nil {
+// preserveStartupConfig returns an effective config with all startup-only fields
+// preserved from prev, plus the names of any startup-only fields that differed.
+// Startup-only fields bind sockets, log files, Badger/localcache stores, or startup
+// worker pools (LocalOnly), and therefore require restarting cacheman.
+func preserveStartupConfig(prev, next *instance.Config) (*instance.Config, []string) {
+	if prev == nil {
+		return next, nil
+	}
+	cp := *next
+	var changed []string
+	preserveField(&changed, "log-dir", &cp.LogDir, prev.LogDir)
+	preserveField(&changed, "cache-dir", &cp.CacheDir, prev.CacheDir)
+	preserveField(&changed, "evict-threshold", &cp.EvictThreshold, prev.EvictThreshold)
+	preserveField(&changed, "fsync-objects", &cp.FsyncObjects, prev.FsyncObjects)
+	preserveField(&changed, "no-object-compression", &cp.NoObjectCompression, prev.NoObjectCompression)
+	preserveField(&changed, "enable-index", &cp.EnableIndex, prev.EnableIndex)
+	preserveField(&changed, "local-only", &cp.LocalOnly, prev.LocalOnly)
+	if len(changed) == 0 {
+		return next, nil
+	}
+	return &cp, changed
+}
+
+// initLocalConfig initializes startup-only local resources (log printer, UDS sockets,
+// localcache, Badger stores, block size) once in New().
+func (c *CacheMan) initLocalConfig(config *instance.Config) error {
+	if err := c.setupLogPrinter(config); err != nil {
 		return err
 	}
 
-	if err := c.listenUDSes(config, force); err != nil {
+	if err := c.listenUDSes(config); err != nil {
 		return err
 	}
 
-	if err := c.openStore(config, force); err != nil {
+	if err := c.openStore(config); err != nil {
 		return err
 	}
 
@@ -772,48 +992,198 @@ func (c *CacheMan) applyLocalConfig(config *instance.Config, force bool) (applyE
 		return err
 	}
 
-	c.config = config
+	c.setConfig(config)
 	return nil
 }
 
-func (c *CacheMan) setupRemote(ctx context.Context, config *instance.Config, force bool) error {
+// applyRuntimeConfig publishes live-reloadable config changes without touching active
+// sockets, log printers, stores, or startup worker pools (LocalOnly). Startup-only fields
+// are preserved; runtime flags (e.g. EagerPush, GitPrefetching, RefUpdateTimeout, Class,
+// RemoteReadOnly) take effect immediately, and setupRemote applies remote client/tunnel/sync
+// changes asynchronously.
+func (c *CacheMan) applyRuntimeConfig(config *instance.Config) {
+	effective, changed := preserveStartupConfig(c.getConfig(), config)
+	if len(changed) > 0 {
+		c.printer.Printf("Warning: startup-only config changes (%s) require restarting cacheman to take effect\n", strings.Join(changed, ", "))
+	}
+
+	c.setConfig(effective)
+}
+
+// isRemoteChanged reports whether any live-reloadable remote config field differs from
+// appliedRemoteConfig, triggering tunnel/client/watcher/DAGSync teardown and recreation.
+func (c *CacheMan) isRemoteChanged(config *instance.Config) bool {
+	if c.appliedRemoteConfig == nil {
+		return true
+	}
+	if c.appliedRemoteConfig.RBEAsCAS != config.RBEAsCAS {
+		return true
+	}
+	if c.appliedRemoteConfig.RBERemote != config.RBERemote {
+		return true
+	}
+	if c.appliedRemoteConfig.RBEInstance != config.RBEInstance {
+		return true
+	}
+	if c.appliedRemoteConfig.RBECredHelper != config.RBECredHelper {
+		return true
+	}
+	if !reflect.DeepEqual(c.appliedRemoteConfig.RBECredHelperArgs, config.RBECredHelperArgs) {
+		return true
+	}
+	if c.appliedRemoteConfig.RemoteReadOnly != config.RemoteReadOnly {
+		return true
+	}
+	if !reflect.DeepEqual(c.appliedRemoteConfig.RemoteServers, config.RemoteServers) {
+		return true
+	}
+	if c.appliedRemoteConfig.CachemanRemoteConnsPerServer != config.CachemanRemoteConnsPerServer {
+		return true
+	}
+	if !reflect.DeepEqual(c.appliedRemoteConfig.TunnelPorts, config.TunnelPorts) {
+		return true
+	}
+	if !reflect.DeepEqual(c.appliedRemoteConfig.GetAuthInfo(), config.GetAuthInfo()) {
+		return true
+	}
+	return false
+}
+
+// setupRemote applies live-reloadable remote config (tunnels, ABFS/RBE/ARI/ARES clients,
+// overrides watcher, DAGSync) under remoteSetupLock using the latest c.getConfig().
+func (c *CacheMan) setupRemote(ctx context.Context, force bool) error {
 	c.remoteSetupLock.Lock()
 	defer c.remoteSetupLock.Unlock()
 
+	if c.isStopped(ctx) {
+		return nil
+	}
+
+	config := c.getConfig()
 	if !force && !c.isRemoteChanged(config) {
 		return nil
 	}
 
+	c.setRemoteState(remoteSetupInProgress)
+
 	if err := c.setupTunnels(config, force); err != nil {
 		c.printer.Printf("Warning: failed to setup tunnels: %v\n", err)
 	}
+	if c.isStopped(ctx) {
+		c.closeTunnels()
+		return nil
+	}
 
-	if err := c.setupABFSClient(config, force); err != nil {
-		c.printer.Printf("Warning: failed to setup ABFS client: %v\n", err)
+	c.setupRemoteClientsLocked(ctx, config, force)
+	if !c.isStopped(ctx) {
+		c.appliedRemoteConfig = config
+	}
+	return nil
+}
+
+// setupRemoteClientsLocked initializes remote clients and watchers under remoteSetupLock.
+// Each setup* step tears down its prior state first so retries are idempotent and never leak resources.
+func (c *CacheMan) setupRemoteClientsLocked(ctx context.Context, config *instance.Config, force bool) {
+	if config.RBEAsCAS {
+		c.abfsInitFailed = false
+		c.ariInitFailed = false
+		if err := c.setupRBE(config, force); err != nil {
+			c.printer.Printf("Warning: failed to setup RBE: %v\n", err)
+			c.rbeInitFailed = true
+		} else {
+			c.rbeInitFailed = false
+		}
+	} else {
+		c.rbeInitFailed = false
+		if err := c.setupABFSClient(config, force); err != nil {
+			c.printer.Printf("Warning: failed to setup ABFS client: %v\n", err)
+			c.abfsInitFailed = true
+		} else {
+			c.abfsInitFailed = false
+		}
+		if err := c.setupARI(config, force); err != nil {
+			c.printer.Printf("Warning: failed to setup ARI: %v\n", err)
+			c.ariInitFailed = true
+		} else {
+			c.ariInitFailed = false
+		}
 	}
 
 	if err := c.setupRemoteConfig(config, force); err != nil {
 		c.printer.Printf("Warning: failed to setup remote config: %v\n", err)
 	}
-	// Re-read config after remote config is applied
-	config = c.instance.Config
 
 	if err := c.setupARESClient(config, c.newARES, force); err != nil {
 		c.printer.Printf("Warning: failed to setup ARES client: %v\n", err)
 	}
 
-	if err := c.setupRBE(config, force); err != nil {
-		c.printer.Printf("Warning: failed to setup RBE: %v\n", err)
+	if c.isStopped(ctx) {
+		return
 	}
-
-	if err := c.setupARI(config, force); err != nil {
-		c.printer.Printf("Warning: failed to setup ARI: %v\n", err)
-	}
-
 	c.setupDAGSync(ctx, config, force)
+	c.finishRemoteSetupStateLocked(config)
+}
 
-	c.appliedRemoteConfig = config
-	return nil
+// retryRemoteClientInit retries only the client initializations that failed, without tearing down already-healthy clients or watchers.
+func (c *CacheMan) retryRemoteClientInit(ctx context.Context) {
+	c.remoteSetupLock.Lock()
+	defer c.remoteSetupLock.Unlock()
+
+	if c.isStopped(ctx) || c.getRemoteState() != remoteSetupFailed {
+		return
+	}
+
+	c.setRemoteState(remoteSetupInProgress)
+
+	config := c.getConfig()
+	needDAGSync := false
+	if c.abfsInitFailed {
+		if err := c.setupABFSClient(config, true); err != nil {
+			c.printer.Printf("Warning: failed to setup ABFS client: %v\n", err)
+		} else {
+			c.abfsInitFailed = false
+			needDAGSync = true
+			if err := c.setupRemoteConfig(config, true); err != nil {
+				c.printer.Printf("Warning: failed to setup remote config: %v\n", err)
+			}
+		}
+	}
+
+	if c.rbeInitFailed {
+		if err := c.setupRBE(config, true); err != nil {
+			c.printer.Printf("Warning: failed to setup RBE: %v\n", err)
+		} else {
+			c.rbeInitFailed = false
+			needDAGSync = true
+		}
+	}
+
+	if c.ariInitFailed {
+		if err := c.setupARI(config, true); err != nil {
+			c.printer.Printf("Warning: failed to setup ARI: %v\n", err)
+		} else {
+			c.ariInitFailed = false
+		}
+	}
+
+	if c.isStopped(ctx) {
+		return
+	}
+	if needDAGSync {
+		c.setupDAGSync(ctx, config, true)
+	}
+	c.finishRemoteSetupStateLocked(config)
+}
+
+// closeIfExist closes c if it is non-nil, handling both nil interfaces and typed nil pointers.
+func closeIfExist(c io.Closer) error {
+	if c == nil {
+		return nil
+	}
+	if v := reflect.ValueOf(c); v.Kind() == reflect.Pointer && v.IsNil() {
+		return nil
+	}
+	return c.Close()
 }
 
 func (c *CacheMan) setupRBE(config *instance.Config, force bool) error {
@@ -821,51 +1191,53 @@ func (c *CacheMan) setupRBE(config *instance.Config, force bool) error {
 		return nil
 	}
 
-	if !config.RBEAsCAS {
+	if err := closeIfExist(c.swapABFSClient(&localOnlyClient{})); err != nil {
+		c.printer.Printf("Error closing abfs client: %v\n", err)
+	}
+	if err := closeIfExist(c.swapARIClient(nil)); err != nil {
+		c.printer.Printf("Error closing ari client: %v\n", err)
+	}
+
+	if !config.RBEAsCAS || config.LocalOnly {
+		if err := closeIfExist(c.swapIdentityStore(nil)); err != nil {
+			c.printer.Printf("Error closing identity store: %v\n", err)
+		}
 		return nil
 	}
 
-	if c.identityStore != nil {
-		if err := c.identityStore.Close(); err != nil {
-			return fmt.Errorf("failed to close identity store: %w", err)
-		}
-	}
-
-	idStore, err := rbe.NewBadgerIdentityStore(path.Join(config.CacheDir, "identity"))
-	if err != nil {
-		return fmt.Errorf("failed to open identity store: %w", err)
-	}
-	if c.identityStore != nil {
-		if err := c.identityStore.Close(); err != nil {
-			return fmt.Errorf("failed to close identity store: %w", err)
-		}
-	}
-	c.identityStore = idStore
-
 	rbeRemote := config.RBERemote
 
+	// Dial RBE before opening identityStore so failed credential checks don't churn Badger.
 	ctx := context.Background()
 	// Initialize RBE SDK client with timeouts suitable for large repositories (e.g. Android Superproject).
-	rbeClient, err := rc.NewClient(ctx, config.RBEInstance, rc.DialParams{
-		Service:               rbeRemote,
-		NoSecurity:            false,
-		UseApplicationDefault: true,
-	}, rc.RPCTimeouts{
+	rbeClient, err := rc.NewClient(ctx, config.RBEInstance, rbe.DialParams(
+		rbeRemote,
+		config.RBECredHelper,
+		config.RBECredHelperArgs,
+	), rc.RPCTimeouts{
 		"GetTree":          15 * time.Minute,
 		"BatchReadBlobs":   5 * time.Minute,
 		"BatchUpdateBlobs": 5 * time.Minute,
 	})
 	if err != nil {
-		if err := idStore.Close(); err != nil {
-			c.printer.Printf("Error closing identity store: %v\n", err)
-		}
 		return fmt.Errorf("failed to initialize RBE client: %w", err)
 	}
 
-	// Wrap the original abfsClient with RBEClient.
+	// Reuse an already-open identityStore across live RBE reconfigs to avoid BadgerDB
+	// close/reopen churn and /identity-{get,put} outages during RBE client reconnects.
+	idStore := c.getIdentityStore()
+	if idStore == nil {
+		idStore, err = rbe.NewBadgerIdentityStore(path.Join(config.CacheDir, "identity"))
+		if err != nil {
+			_ = rbeClient.Close()
+			return fmt.Errorf("failed to open identity store: %w", err)
+		}
+		c.swapIdentityStore(idStore)
+	}
+
 	// TODO: Rename abfsClient to something more generic.
-	c.abfsClient = rbe.NewRBEClient(&rexec.Client{GrpcClient: rbeClient}, idStore)
-	c.ariClient = ari.NewClient(&rexec.Client{GrpcClient: rbeClient})
+	c.swapABFSClient(rbe.NewRBEClient(&rexec.Client{GrpcClient: rbeClient}, idStore))
+	c.swapARIClient(ari.NewClient(&rexec.Client{GrpcClient: rbeClient}))
 	return nil
 }
 
@@ -879,37 +1251,29 @@ func (c *CacheMan) setupARI(config *instance.Config, force bool) error {
 		return nil
 	}
 
-	if config.RBEInstance == "" || config.RBERemote == "" {
-		if config.LocalOnly {
-			return nil
-		}
-		c.ariClient = nil
+	if err := closeIfExist(c.swapARIClient(nil)); err != nil {
+		c.printer.Printf("Error closing ari client: %v\n", err)
+	}
+
+	if config.LocalOnly || config.RBEInstance == "" || config.RBERemote == "" {
 		return nil
 	}
 
 	ctx := context.Background()
-	rbeClient, err := rc.NewClient(ctx, config.RBEInstance, rc.DialParams{
-		Service:               config.RBERemote,
-		NoSecurity:            false,
-		UseApplicationDefault: true,
-	})
+	rbeClient, err := rc.NewClient(ctx, config.RBEInstance, rbe.DialParams(
+		config.RBERemote,
+		config.RBECredHelper,
+		config.RBECredHelperArgs,
+	))
 	if err != nil {
-		c.printer.Printf("Warning: failed to initialize RBE client for ARI: %v\n", err)
-		c.ariClient = nil
-		return nil
+		return fmt.Errorf("failed to initialize RBE client for ARI: %w", err)
 	}
 
-	c.ariClient = ari.NewClient(&rexec.Client{GrpcClient: rbeClient})
+	c.swapARIClient(ari.NewClient(&rexec.Client{GrpcClient: rbeClient}))
 	return nil
 }
 
-func (c *CacheMan) listenUDSes(config *instance.Config, force bool) error {
-	if !force && c.config.CacheDir == config.CacheDir {
-		return nil
-	}
-
-	c.closeUDSes()
-
+func (c *CacheMan) listenUDSes(config *instance.Config) error {
 	socketPath := path.Join(config.CacheDir, "socket")
 	httpSocketPath := path.Join(config.CacheDir, "http.socket")
 	lock := flock.New(socketPath + ".lock")
@@ -940,33 +1304,7 @@ func (c *CacheMan) listenUDSes(config *instance.Config, force bool) error {
 	return nil
 }
 
-func (c *CacheMan) closeUDSes() {
-	if c.socket != nil {
-		if err := c.socket.Close(); err != nil {
-			c.printer.Printf("Error closing socket: %v\n", err)
-		}
-		c.socket = nil
-	}
-	if c.httpSocket != nil {
-		err := c.httpSocket.Close()
-		if err != nil {
-			c.printer.Printf("Error closing http socket: %v\n", err)
-		}
-		c.httpSocket = nil
-	}
-	if c.socketLock != nil {
-		if err := c.socketLock.Unlock(); err != nil {
-			c.printer.Printf("Error unlocking socket: %v\n", err)
-		}
-		c.socketLock = nil
-	}
-}
-
-func (c *CacheMan) setupLogPrinter(config *instance.Config, force bool) error {
-	if !force && c.config.LogDir == config.LogDir {
-		return nil
-	}
-
+func (c *CacheMan) setupLogPrinter(config *instance.Config) error {
 	logPath := filepath.Join(config.LogDir, "cacheman")
 
 	if err := os.MkdirAll(path.Dir(logPath), 0755); err != nil {
@@ -977,7 +1315,7 @@ func (c *CacheMan) setupLogPrinter(config *instance.Config, force bool) error {
 	if err != nil {
 		return fmt.Errorf("failed to create resilient printer: %w", err)
 	}
-	if err := c.printer.Close(); err != nil {
+	if err := closeIfExist(c.printer); err != nil {
 		log.Printf("Error closing printer: %v\n", err)
 	}
 	c.printer = printer
@@ -995,69 +1333,36 @@ func (c *CacheMan) populateBlockSize(cacheDir string) error {
 	return nil
 }
 
-func (c *CacheMan) isRemoteChanged(config *instance.Config) bool {
-	if c.appliedRemoteConfig == nil {
-		return true
-	}
-	if c.appliedRemoteConfig.RBEAsCAS != config.RBEAsCAS {
-		return true
-	}
-	if c.appliedRemoteConfig.RBERemote != config.RBERemote {
-		return true
-	}
-	if c.appliedRemoteConfig.RBEInstance != config.RBEInstance {
-		return true
-	}
-	if c.appliedRemoteConfig.LocalOnly != config.LocalOnly {
-		return true
-	}
-	if c.appliedRemoteConfig.RemoteReadOnly != config.RemoteReadOnly {
-		return true
-	}
-	if !reflect.DeepEqual(c.appliedRemoteConfig.RemoteServers, config.RemoteServers) {
-		return true
-	}
-	if !reflect.DeepEqual(c.appliedRemoteConfig.TunnelPorts, config.TunnelPorts) {
-		return true
-	}
-	if !reflect.DeepEqual(c.appliedRemoteConfig.GetAuthInfo(), config.GetAuthInfo()) {
-		return true
-	}
-	return false
-}
-
 func (c *CacheMan) setupABFSClient(config *instance.Config, force bool) error {
 	if !force && !c.isRemoteChanged(config) {
 		return nil
 	}
 
-	if c.abfsClient != nil {
-		if err := c.abfsClient.Close(); err != nil {
-			c.printer.Printf("Error closing abfs client: %v\n", err)
-		}
+	if err := closeIfExist(c.swapABFSClient(&localOnlyClient{})); err != nil {
+		c.printer.Printf("Error closing abfs client: %v\n", err)
 	}
-	c.abfsClient = &localOnlyClient{}
-	if c.ariClient != nil {
-		if err := c.ariClient.Close(); err != nil {
-			c.printer.Printf("Error closing ari client: %v\n", err)
-		}
-		c.ariClient = nil
+	if err := closeIfExist(c.swapIdentityStore(nil)); err != nil {
+		c.printer.Printf("Error closing identity store: %v\n", err)
 	}
 
 	if config.LocalOnly || config.RBEAsCAS {
-		c.abfsClient = &localOnlyClient{}
 		return nil
 	}
 
 	abfsServers := config.EffectiveRemoteServers()
 	if len(abfsServers) <= 0 {
 		c.printer.Println("No remote servers configured, running with local-only fallback")
-		c.abfsClient = &localOnlyClient{}
 		return nil
+	}
+
+	connsPerServer := config.EffectiveCachemanRemoteConnsPerServer()
+	if connsPerServer > 1 {
+		c.printer.Printf("Multiplexing across %d connections per server\n", connsPerServer)
 	}
 
 	abfsClient, err := client.NewABFSClient(&client.ABFSClientOpts{
 		Servers:         abfsServers,
+		ConnsPerServer:  connsPerServer,
 		AuthInfo:        config.GetAuthInfo(),
 		SkipHealthCheck: true,
 	})
@@ -1065,12 +1370,17 @@ func (c *CacheMan) setupABFSClient(config *instance.Config, force bool) error {
 		return err
 	}
 
-	c.abfsClient = abfsClient
+	c.swapABFSClient(abfsClient)
 
 	return nil
 }
 
 func (c *CacheMan) setupRemoteConfig(config *instance.Config, force bool) error {
+	// Check before canceling so a no-op setupRemote call doesn't kill an active watcher.
+	if !force && !c.isRemoteChanged(config) {
+		return nil
+	}
+
 	if c.cancelOverridesWatch != nil {
 		c.cancelOverridesWatch()
 		c.cancelOverridesWatch = nil
@@ -1080,15 +1390,17 @@ func (c *CacheMan) setupRemoteConfig(config *instance.Config, force bool) error 
 		return nil
 	}
 
-	if !force && !c.isRemoteChanged(config) {
+	// Defer starting the watcher until abfsClient is live; retryRemoteClientInit will re-run this on recovery.
+	if _, ok := c.getABFSClient().(*localOnlyClient); ok {
 		return nil
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	c.cancelOverridesWatch = cancel
+	ctx, cancel := context.WithCancel(c.serverCtx)
 	if err := c.watchClientsOverrides(ctx); err != nil {
+		cancel()
 		return err
 	}
+	c.cancelOverridesWatch = cancel
 
 	return nil
 }
@@ -1098,37 +1410,39 @@ func (c *CacheMan) setupARESClient(config *instance.Config, newARES NewARESFunc,
 		return nil
 	}
 
+	// Close any prior ARES client so retries/reconfigs don't leak gRPC connections.
+	if err := closeIfExist(c.swapARESClient(&emptyARES{})); err != nil {
+		c.printer.Printf("Error closing ares client: %v\n", err)
+	}
+
 	if config.LocalOnly {
-		c.aresClient = &emptyARES{}
 		return nil
 	}
 
 	if newARES == nil {
 		c.printer.Println("Remote execution is not set")
-		c.aresClient = &emptyARES{}
 		return nil
 	}
 
 	abfsServers := config.EffectiveRemoteServers()
 	if len(abfsServers) <= 0 {
 		c.printer.Println("Remote execution is not set")
-		c.aresClient = &emptyARES{}
 		return nil
 	}
 	client, err := newARES(abfsServers[0], config.GetAuthInfo())
 	if err != nil {
 		c.printer.Printf("Remote execution not supported in current configuration. Only local execution will be used: %v\n", err)
-		c.aresClient = &emptyARES{}
 		return nil
 	}
 
 	c.printer.Println("Remote execution is supported")
-	c.aresClient = &aresSupported{client}
+	c.swapARESClient(&aresSupported{client})
 	return nil
 }
 
 func (c *CacheMan) watchClientsOverrides(ctx context.Context) error {
-	if _, ok := c.abfsClient.(*localOnlyClient); ok {
+	abfsClient := c.getABFSClient()
+	if _, ok := abfsClient.(*localOnlyClient); ok {
 		return nil
 	}
 	hp, err := hashpath.Parse(instance.ClientsConfigsHashPath)
@@ -1136,7 +1450,10 @@ func (c *CacheMan) watchClientsOverrides(ctx context.Context) error {
 		return err
 	}
 
-	go remoteconfig.WatchConfig(ctx, hp, remote.NewRemoteStore(c.abfsClient), func(overrides *instance.ConfigRemoteOverrides, hash entities.Hash) {
+	go remoteconfig.WatchConfig(ctx, hp, remote.NewRemoteStore(abfsClient), func(overrides *instance.ConfigRemoteOverrides, hash entities.Hash) {
+		if ctx.Err() != nil {
+			return
+		}
 		c.instance.SetNewRemoteConfig(c.resolveRemoteConfig(overrides))
 	})
 
@@ -1146,7 +1463,7 @@ func (c *CacheMan) watchClientsOverrides(ctx context.Context) error {
 func (c *CacheMan) resolveRemoteConfig(overrides *instance.ConfigRemoteOverrides) *instance.ConfigOptional {
 	clientInfo := instance.ClientInfo{
 		User:    c.instance.User,
-		Class:   c.instance.Config.Class,
+		Class:   c.getConfig().Class,
 		Version: version.Version(),
 	}
 
@@ -1157,9 +1474,11 @@ func clean(rootDir string) error {
 	return errors.Join(
 		entities.IgnoreNotExistErr(cleanDir(path.Join(rootDir, "objects"), nil)),
 		entities.IgnoreNotExistErr(cleanDir(path.Join(rootDir, "blobs"), nil)),
+		entities.IgnoreNotExistErr(cleanDir(path.Join(rootDir, "aris"), nil)),
 		entities.IgnoreNotExistErr(cleanDirAll(path.Join(rootDir, "map"))),
 		entities.IgnoreNotExistErr(cleanDir(path.Join(rootDir, "tmp"), nil)),
 		entities.IgnoreNotExistErr(cleanDir(path.Join(rootDir, "index"), nil)),
+		entities.IgnoreNotExistErr(cleanDirAll(path.Join(rootDir, "refs"))),
 	)
 }
 
@@ -1195,10 +1514,16 @@ func (c *CacheMan) logPanic() {
 func (c *CacheMan) registerCallback(req FetchReq) (isFirst bool) {
 	c.requestCallbacksLock.Lock()
 	defer c.requestCallbacksLock.Unlock()
+	return c.registerCallbackLocked(req)
+}
 
+func (c *CacheMan) registerCallbackLocked(req FetchReq) (isFirst bool) {
 	callbacks, exists := c.requestCallbacks[req.Hash]
 	callbacks = append(callbacks, req.Callback)
 	c.requestCallbacks[req.Hash] = callbacks
+	if exists {
+		c.fetchObjReqs.UpdatePriority(req.Hash, req.Priority)
+	}
 	return !exists
 }
 
@@ -1215,7 +1540,7 @@ func (c *CacheMan) performCallbacks(hash entities.Hash, err error) {
 
 func (c *CacheMan) fetchBlob(ctx context.Context, hash entities.Hash) (int64, error) {
 	var retErr error
-	reader, err := c.abfsClient.GetObject(ctx, hash)
+	reader, err := c.getABFSClient().GetObject(ctx, hash)
 	if err != nil {
 		return 0, err
 	}
@@ -1246,10 +1571,11 @@ func (cr *countingReader) Read(p []byte) (int, error) {
 
 func (c *CacheMan) fetchARI(ctx context.Context, ari string, hash entities.Hash) (int64, error) {
 	var retErr error
-	if c.ariClient == nil {
+	ariClient := c.getARIClient()
+	if ariClient == nil {
 		return 0, errors.New("no client configured to fetch ARI")
 	}
-	reader, err := c.ariClient.FetchBlob(ctx, ari)
+	reader, err := ariClient.FetchBlob(ctx, ari)
 	if err != nil {
 		return 0, err
 	}
@@ -1274,11 +1600,12 @@ func (c *CacheMan) fetchCASBlob(ctx context.Context, sha256Hex string, size int6
 			return bytesUsed(size, c.cacheBlockSize), nil
 		}
 	}
-	if c.ariClient == nil {
+	ariClient := c.getARIClient()
+	if ariClient == nil {
 		return 0, errors.New("no client configured to fetch CAS blob from RBE")
 	}
 	ariStr := fmt.Sprintf("rbe:%s:%d", sha256Hex, size)
-	reader, err := c.ariClient.FetchBlob(ctx, ariStr)
+	reader, err := ariClient.FetchBlob(ctx, ariStr)
 	if err != nil {
 		return 0, err
 	}
@@ -1292,9 +1619,11 @@ func (c *CacheMan) fetchCASBlob(ctx context.Context, sha256Hex string, size int6
 	return bytesUsed(cr.count, c.cacheBlockSize), nil
 }
 
-func (c *CacheMan) isStopped(ctx context.Context) bool {
-	if ctx != nil && ctx.Err() != nil {
-		return true
+var errCachemanStopping = errors.New("cacheman is shutting down")
+
+func (c *CacheMan) isStopping() bool {
+	if c.closeChan == nil {
+		return false
 	}
 	select {
 	case <-c.closeChan:
@@ -1304,15 +1633,17 @@ func (c *CacheMan) isStopped(ctx context.Context) bool {
 	}
 }
 
+func (c *CacheMan) isStopped(ctx context.Context) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	return c.isStopping()
+}
+
 func (c *CacheMan) fetchObjectsWorker(ctx context.Context) {
 	defer c.logPanic()
-	c.activeWorkers.Add(1)
-	defer c.activeWorkers.Done()
 
-	for {
-		if c.isStopped(ctx) {
-			break
-		}
+	for !c.isStopped(ctx) {
 		req, ok := c.fetchObjReqs.Pop()
 		if !ok || c.isStopped(ctx) {
 			break
@@ -1324,13 +1655,8 @@ func (c *CacheMan) fetchObjectsWorker(ctx context.Context) {
 
 func (c *CacheMan) indexObjectsWorker(ctx context.Context) {
 	defer c.logPanic()
-	c.activeWorkers.Add(1)
-	defer c.activeWorkers.Done()
 
-	for {
-		if c.isStopped(ctx) {
-			break
-		}
+	for !c.isStopped(ctx) {
 		req, ok := c.indexObjReqs.Pop()
 		if !ok || c.isStopped(ctx) {
 			break
@@ -1370,13 +1696,8 @@ func (c *CacheMan) NotifyUse(hash entities.Hash) {
 // metadata calculation, BadgerDB index insertion, and remote eager-push in the background.
 func (c *CacheMan) newObjectsWorker(ctx context.Context) {
 	defer c.logPanic()
-	c.activeWorkers.Add(1)
-	defer c.activeWorkers.Done()
 
-	for {
-		if c.isStopped(ctx) {
-			break
-		}
+	for !c.isStopped(ctx) {
 		req, ok := c.newObjReqs.Pop()
 		if !ok || c.isStopped(ctx) {
 			break
@@ -1389,8 +1710,6 @@ func (c *CacheMan) newObjectsWorker(ctx context.Context) {
 // the index store using UseMany in a single concurrent batch.
 func (c *CacheMan) notifyUseWorker(ctx context.Context) {
 	defer c.logPanic()
-	c.activeWorkers.Add(1)
-	defer c.activeWorkers.Done()
 
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
@@ -1456,7 +1775,10 @@ func (c *CacheMan) handleFetchReq(ctx context.Context, req FetchReq) {
 		if c.pendingAdd != nil {
 			c.pendingAdd.Remove(req.Hash)
 		}
-		c.printer.Printf("error while fetching %s %s: %v\n", req.ObjType, req.Hash, err)
+		// Local-only objects (e.g. EvalResponse map targets) swept by GC may not exist remotely.
+		if debug || req.ObjType != protocol.TypeObject || !entities.IsNotExist(err) {
+			c.printer.Printf("error while fetching %s %s: %v\n", req.ObjType, req.Hash, err)
+		}
 		reqStat.Errors.Add(1)
 		c.performCallbacks(req.Hash, err)
 		return
@@ -1517,12 +1839,14 @@ func (c *CacheMan) entrySize(hash entities.Hash, entryType EntryType) (int64, er
 			if !entities.IsNotExist(err) {
 				return 0, err
 			}
-			if err := c.ensureMeta(ctx, hash); err != nil {
-				return 0, err
-			}
-			rawMetaSz, err = c.store.MetaSize(ctx, hash)
-			if err != nil {
-				return 0, err
+			// Loose Git trees written via .git/objects may not have a .tree metadata file
+			// or may reference local-only blobs unknown to the remote server. Best-effort
+			// generate metadata locally; if that still fails, fall back to rawMetaSz = 0
+			// so the tree is always indexed and eligible for Mark/Sweep GC.
+			if err := c.ensureMeta(ctx, hash); err == nil {
+				rawMetaSz, _ = c.store.MetaSize(ctx, hash)
+			} else {
+				rawMetaSz = 0
 			}
 		}
 
@@ -1530,10 +1854,6 @@ func (c *CacheMan) entrySize(hash entities.Hash, entryType EntryType) (int64, er
 	default:
 		return 0, fmt.Errorf("unknown entry type %v", entryType)
 	}
-}
-
-func (c *CacheMan) makeIndexEntry(hash entities.Hash, entryType EntryType, remote bool) (*IndexKeyEntry, error) {
-	return c.makeIndexEntryWithSize(hash, entryType, remote, 0)
 }
 
 func (c *CacheMan) makeIndexEntryWithSize(hash entities.Hash, entryType EntryType, remote bool, sz int64) (*IndexKeyEntry, error) {
@@ -1561,16 +1881,12 @@ func (c *CacheMan) makeIndexEntryWithSize(hash entities.Hash, entryType EntryTyp
 	}, nil
 }
 
-func (c *CacheMan) makeFetchedIndexEntry(hash entities.Hash, entryType EntryType) (*IndexKeyEntry, error) {
-	return c.makeIndexEntryWithSize(hash, entryType, true, 0)
-}
-
 func (c *CacheMan) makeFetchedIndexEntryWithSize(hash entities.Hash, entryType EntryType, sz int64) (*IndexKeyEntry, error) {
 	return c.makeIndexEntryWithSize(hash, entryType, true, sz)
 }
 
 func (c *CacheMan) addFetchedObjectsToIndex(entries []*IndexKeyEntry) error {
-	if !c.config.EnableIndex || len(entries) == 0 {
+	if !c.getConfig().EnableIndex || len(entries) == 0 {
 		return nil
 	}
 	_, _, err := c.index.PutMany(entries)
@@ -1584,7 +1900,7 @@ func (c *CacheMan) addObjectToIndex(hash entities.Hash, entryType EntryType, rem
 // addObjectToIndexWithSize adds an object to the index with a precomputed size, falling back to
 // entrySize() only if sz <= 0. This allows asynchronous index workers to bypass redundant disk reads.
 func (c *CacheMan) addObjectToIndexWithSize(hash entities.Hash, entryType EntryType, remote bool, sz int64) (notifyRemote bool, err error) {
-	if !c.config.EnableIndex {
+	if !c.getConfig().EnableIndex {
 		return false, nil
 	}
 
@@ -1624,7 +1940,7 @@ func (c *CacheMan) addFetchedObjectToIndexWithSize(hash entities.Hash, entryType
 // it falls back to inserting the entry directly via addObjectToIndex with Remote=true
 // to guarantee immediate LRU tracking.
 func (c *CacheMan) markObjectRemote(key entities.Hash, reqType string) error {
-	if !c.config.EnableIndex {
+	if !c.getConfig().EnableIndex {
 		return nil
 	}
 
@@ -1648,16 +1964,24 @@ func (c *CacheMan) genTreeMeta(ctx context.Context, content []byte) (entities.Tr
 
 	ids := make([]int, 0, len(entries))
 	blobHashes := make([]entities.Hash, 0, len(entries))
+	sizes := make([]int64, len(entries))
 
 	for i, ent := range entries {
 		if ent.Mode.IsFileOrSymlink() {
+			if hdr, err := c.store.ObjectHeader(ctx, ent.Hash); err == nil {
+				sizes[i] = hdr.Size
+				continue
+			}
 			blobHashes = append(blobHashes, ent.Hash)
 			ids = append(ids, i)
 		}
 	}
-	sizes := make([]int64, len(entries))
 	if len(blobHashes) > 0 {
-		hdrs, err := c.abfsClient.Headers(ctx, blobHashes)
+		abfsClient := c.getABFSClient()
+		if abfsClient == nil || c.getConfig().LocalOnly {
+			return entities.TreeMeta{}, fmt.Errorf("cannot fetch headers for %d missing blobs in local-only mode", len(blobHashes))
+		}
+		hdrs, err := abfsClient.Headers(ctx, blobHashes)
 		if err != nil {
 			return entities.TreeMeta{}, err
 		}
@@ -1761,7 +2085,7 @@ func (c *CacheMan) compileDeeptree(inHash entities.Hash, tree entities.Hash) (en
 }
 
 func (c *CacheMan) fetchGenericObject(ctx context.Context, hash entities.Hash) (s string, sz int64, retErr error) {
-	reader, err := c.abfsClient.GetObject(ctx, hash)
+	reader, err := c.getABFSClient().GetObject(ctx, hash)
 	if err != nil {
 		return "", 0, err
 	}
@@ -1772,13 +2096,14 @@ func (c *CacheMan) fetchGenericObject(ctx context.Context, hash entities.Hash) (
 		// and eagerly populate the local store to avoid extra round-trips.
 		var indexEntries []*IndexKeyEntry
 		var indexMu sync.Mutex
+		enableIndex := c.getConfig().EnableIndex
 
 		eg, egCtx := errgroup.WithContext(ctx)
 		eg.SetLimit(runtime.NumCPU())
 		for _, obj := range bundled.Blobs() {
 			eg.Go(func() error {
 				if err := c.store.WriteBlob(egCtx, obj.Hash, bytes.NewReader(obj.Data)); err == nil {
-					if c.config.EnableIndex {
+					if enableIndex {
 						diskBytesSz := bytesUsed(int64(len(obj.Data)), c.cacheBlockSize)
 						ke, err := c.makeFetchedIndexEntryWithSize(obj.Hash, EntryTypeBlob, diskBytesSz)
 						if err != nil {
@@ -1797,7 +2122,7 @@ func (c *CacheMan) fetchGenericObject(ctx context.Context, hash entities.Hash) (
 				objType, _, err := entities.DecodeObject(obj.Data)
 				if err == nil && entities.ObjectType(objType) == gitobjects.ObjectTypeDeepTree {
 					if err := c.store.PutObject(egCtx, obj.Hash, obj.Data); err == nil {
-						if c.config.EnableIndex {
+						if enableIndex {
 							diskBytesSz := bytesUsed(int64(len(obj.Data)), c.cacheBlockSize)
 							ke, err := c.makeFetchedIndexEntryWithSize(obj.Hash, EntryTypeObject, diskBytesSz)
 							if err != nil {
@@ -1817,7 +2142,7 @@ func (c *CacheMan) fetchGenericObject(ctx context.Context, hash entities.Hash) (
 					return err
 				}
 				if err := c.store.PutTree(egCtx, obj.Hash, obj.Data, meta); err == nil {
-					if c.config.EnableIndex {
+					if enableIndex {
 						rawMetaSz := int64(8 * len(meta.Sizes))
 						diskBytesSz := bytesUsed(int64(len(obj.Data)), c.cacheBlockSize) + bytesUsed(rawMetaSz, c.cacheBlockSize)
 						ke, err := c.makeFetchedIndexEntryWithSize(obj.Hash, EntryTypeTree, diskBytesSz)
@@ -1884,13 +2209,8 @@ func (c *CacheMan) fetchGenericObject(ctx context.Context, hash entities.Hash) (
 
 func (c *CacheMan) fetchMaps(ctx context.Context) {
 	defer c.logPanic()
-	c.activeWorkers.Add(1)
-	defer c.activeWorkers.Done()
 
-	for {
-		if c.isStopped(ctx) {
-			break
-		}
+	for !c.isStopped(ctx) {
 		req, ok := c.fetchMapsReqs.Pop()
 		if !ok || c.isStopped(ctx) {
 			break
@@ -1905,7 +2225,7 @@ func (c *CacheMan) fetchMaps(ctx context.Context) {
 				req.Callback(err)
 			}()
 
-			remotes, err := c.abfsClient.MapResults(ctx, req.Hash)
+			remotes, err := c.getABFSClient().MapResults(ctx, req.Hash)
 			if err != nil {
 				return
 			}
@@ -1928,8 +2248,149 @@ func (c *CacheMan) fetchMaps(ctx context.Context) {
 	}
 }
 
+type scratchCandidate struct {
+	ino   uint64
+	polls int
+}
+
+func (c *CacheMan) scratchReap(ctx context.Context) {
+	defer c.logPanic()
+
+	cfg := c.getConfig()
+	enabled := cfg != nil && cfg.CacheDir != ""
+	if !enabled {
+		return
+	}
+	candidates := make(map[string]scratchCandidate)
+	var lastCacheDir string
+
+	timer := time.NewTimer(scratchReapPeriod)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.closeChan:
+			return
+		case <-timer.C:
+			cacheDir := c.getConfig().CacheDir
+			if cacheDir != lastCacheDir {
+				clear(candidates)
+				lastCacheDir = cacheDir
+			}
+			if n, err := tombstoneAbandonedScratch(cacheDir, candidates, casmount.ActiveScratches); err != nil {
+				c.printer.Printf("failed to check abandoned scratch in %s: %v\n", cacheDir, err)
+			} else if n > 0 {
+				c.printer.Printf("tombstoned %d abandoned scratch instance(s) in %s\n", n, cacheDir)
+			}
+			if n, err := cachelayout.Sweep(cacheDir); err != nil {
+				c.printer.Printf("failed to sweep cache dir %s: %v\n", cacheDir, err)
+			} else if n > 0 {
+				c.printer.Printf("reclaimed %d tombstoned scratch instance(s) from %s\n", n, cacheDir)
+			}
+			timer.Reset(scratchReapPeriod)
+		}
+	}
+}
+
+// tombstoneAbandonedScratch tracks unmounted abfs_mnt_* scratch directories
+// under cacheDir across reap ticks (keyed by directory inode so a slot that is
+// tombstoned and re-allocated is not mistaken for the previous directory). Once
+// an instance has been observed unmounted for scratchAbandonPolls consecutive
+// ticks, it is renamed to a tombstone so cachelayout.Sweep can reap it.
+func tombstoneAbandonedScratch(
+	cacheDir string,
+	candidates map[string]scratchCandidate,
+	lookupActive func(string) (map[string]bool, error),
+) (int, error) {
+	scratchBase := filepath.Join(cacheDir, cachelayout.ScratchDir)
+	entries, err := os.ReadDir(scratchBase)
+	if os.IsNotExist(err) {
+		clear(candidates)
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+
+	var abfsDirs []string
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), abfsScratchPrefix) {
+			abfsDirs = append(abfsDirs, e.Name())
+		}
+	}
+	if len(abfsDirs) == 0 {
+		clear(candidates)
+		return 0, nil
+	}
+
+	active, err := lookupActive(cacheDir)
+	if err != nil {
+		return 0, err
+	}
+
+	seen := make(map[string]bool, len(abfsDirs))
+	for _, name := range abfsDirs {
+		seen[name] = true
+		if active[name] {
+			delete(candidates, name)
+			continue
+		}
+		ino, ok := scratchDirInode(filepath.Join(scratchBase, name))
+		if !ok {
+			delete(candidates, name)
+			continue
+		}
+		if prev, exists := candidates[name]; exists && prev.ino == ino {
+			prev.polls++
+			candidates[name] = prev
+		} else {
+			candidates[name] = scratchCandidate{ino: ino, polls: 1}
+		}
+	}
+	for name := range candidates {
+		if !seen[name] {
+			delete(candidates, name)
+		}
+	}
+
+	var tombstoned int
+	var errs error
+	for name, cand := range candidates {
+		if cand.polls < scratchAbandonPolls {
+			continue
+		}
+		tomb, err := cachelayout.TombstoneScratchInstance(cacheDir, name)
+		if err != nil {
+			errs = multierr.Append(errs, err)
+			continue
+		}
+		delete(candidates, name)
+		if tomb != "" {
+			tombstoned++
+		}
+	}
+	return tombstoned, errs
+}
+
+func scratchDirInode(path string) (uint64, bool) {
+	fi, err := os.Stat(path)
+	if err != nil || !fi.IsDir() {
+		return 0, false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return st.Ino, true
+}
+
 func (c *CacheMan) periodicPushMetrics(ctx context.Context) {
-	if c.config == nil || !c.config.RecordClientMetrics {
+	defer c.logPanic()
+
+	cfg := c.getConfig()
+	enabled := cfg != nil && cfg.RecordClientMetrics
+	if !enabled {
 		return
 	}
 
@@ -1939,6 +2400,8 @@ func (c *CacheMan) periodicPushMetrics(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-c.closeChan:
 			return
 		case <-ticker.C:
 			var rssBytes uint64
@@ -1963,8 +2426,6 @@ func (c *CacheMan) periodicPushMetrics(ctx context.Context) {
 
 func (c *CacheMan) remoteHealthWorker(ctx context.Context) {
 	defer c.logPanic()
-	c.activeWorkers.Add(1)
-	defer c.activeWorkers.Done()
 
 	timer := time.NewTimer(remoteHealthCheckPeriod)
 	defer timer.Stop()
@@ -1982,10 +2443,16 @@ func (c *CacheMan) remoteHealthWorker(ctx context.Context) {
 				default:
 				}
 			}
-			_ = c.checkRemoteHealth(ctx)
+			if c.isStopped(ctx) {
+				return
+			}
+			_ = c.checkRemoteHealth(context.Background())
 			timer.Reset(remoteHealthCheckPeriod)
 		case <-timer.C:
-			_ = c.checkRemoteHealth(ctx)
+			if c.isStopped(ctx) {
+				return
+			}
+			_ = c.checkRemoteHealth(context.Background())
 			timer.Reset(remoteHealthCheckPeriod)
 		}
 	}
@@ -2018,11 +2485,20 @@ func (c *CacheMan) checkRemoteHealth(ctx context.Context) error {
 	}
 }
 
+// doCheckRemoteHealth probes remote connectivity and updates daemon healthStatusCode
+// and status error files. LocalOnly mode (and health_bypass) is treated as healthy
+// (nil error, status 0) so local operations do not fail with ENOTCONN.
 func (c *CacheMan) doCheckRemoteHealth() error {
 	const emptyRBEDigestARI = "rbe:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855:0"
 
+	if c.isStopped(context.Background()) {
+		return context.Canceled
+	}
+
+	config := c.getConfig()
+
 	// Sample these each time because the config can change dynamically.
-	statusDir := filepath.Join(c.config.CacheDir, StatusDirName)
+	statusDir := filepath.Join(config.CacheDir, StatusDirName)
 	errFile := filepath.Join(statusDir, RemoteErrFileName)
 	errTmpFile := filepath.Join(statusDir, RemoteErrFileName+".tmp")
 	credsErrFile := filepath.Join(statusDir, CredsErrFileName)
@@ -2036,10 +2512,15 @@ func (c *CacheMan) doCheckRemoteHealth() error {
 		_ = os.Remove(credsErrTmpFile)
 	}
 
-	if _, err := os.Stat(bypassFile); err == nil || c.config.LocalOnly {
+	if _, err := os.Stat(bypassFile); err == nil || config.LocalOnly {
 		c.setHealthStatusCode(0, "")
 		removeErrFiles()
 		return nil
+	}
+
+	switch c.getRemoteState() {
+	case remoteSetupNotStarted, remoteSetupInProgress:
+		return errors.New("remote client initializing")
 	}
 
 	checkCtx, cancel := context.WithTimeout(context.Background(), remoteHealthCheckPeriod)
@@ -2056,22 +2537,48 @@ func (c *CacheMan) doCheckRemoteHealth() error {
 		}()
 	}
 
+	// Memoize checkCreds so the credentials checker runs at most once per health-check tick.
+	var credsChecked bool
+	var credsErr error
+	checkCredsOnce := func() error {
+		if !credsChecked {
+			credsChecked = true
+			credsErr = c.checkCreds(checkCtx)
+		}
+		return credsErr
+	}
+
+	// If client init failed previously, retry once credentials pass checkCreds.
+	if c.getRemoteState() == remoteSetupFailed && checkCtx.Err() == nil && checkCredsOnce() == nil {
+		c.retryRemoteClientInit(c.serverCtx)
+	}
+
+	if c.isStopped(context.Background()) {
+		return context.Canceled
+	}
+	config = c.getConfig()
+	switch c.getRemoteState() {
+	case remoteSetupNotStarted, remoteSetupInProgress:
+		return errors.New("remote client initializing")
+	}
+
+	abfsClient := c.getABFSClient()
+	ariClient := c.getARIClient()
+
 	var errs error
-	if c.abfsClient == nil {
+	if abfsClient == nil {
 		errs = multierr.Append(errs, errors.New("remote client not initialized"))
-	} else if _, ok := c.abfsClient.(*localOnlyClient); ok {
-		errs = multierr.Append(errs, errors.New("remote client not initialized (running with local-only fallback)"))
 	} else {
-		if _, err := c.abfsClient.Version(checkCtx); err != nil {
+		if _, err := abfsClient.Version(checkCtx); err != nil {
 			errs = multierr.Append(errs, err)
 		}
 	}
 
-	if c.config.RBEInstance != "" && c.config.RBERemote != "" && !c.config.RBEAsCAS {
-		if c.ariClient == nil {
+	if config.RBEInstance != "" && config.RBERemote != "" && !config.RBEAsCAS {
+		if ariClient == nil {
 			errs = multierr.Append(errs, errors.New("rbe: client not initialized"))
 		} else {
-			rc, err := c.ariClient.FetchBlob(checkCtx, emptyRBEDigestARI)
+			rc, err := ariClient.FetchBlob(checkCtx, emptyRBEDigestARI)
 			if err != nil {
 				errs = multierr.Append(errs, fmt.Errorf("rbe: %w", err))
 			} else {
@@ -2080,10 +2587,30 @@ func (c *CacheMan) doCheckRemoteHealth() error {
 		}
 	}
 
+	if c.isStopped(context.Background()) {
+		return context.Canceled
+	}
+
 	if errs == nil {
 		c.setHealthStatusCode(0, "")
 		removeErrFiles()
 		return nil
+	}
+
+	// If a live reconfig interrupted the probe by swapping/closing clients,
+	// bail without writing stale remote.err/creds.err.
+	switch c.getRemoteState() {
+	case remoteSetupNotStarted, remoteSetupInProgress:
+		return errors.New("remote client initializing")
+	}
+
+	// Only check credentials if checkCtx has not timed out.
+	// A timeout or cancellation must not be reported as a credential failure (ENOKEY).
+	if checkCtx.Err() == nil {
+		credsErr = checkCredsOnce()
+	}
+	if c.isStopped(context.Background()) {
+		return context.Canceled
 	}
 
 	if err := os.MkdirAll(statusDir, 0755); err != nil {
@@ -2096,12 +2623,6 @@ func (c *CacheMan) doCheckRemoteHealth() error {
 		_ = os.Rename(errTmpFile, errFile)
 	}
 
-	// Only check credentials if checkCtx has not timed out.
-	// A timeout or cancellation must not be reported as a credential failure (ENOKEY).
-	var credsErr error
-	if checkCtx.Err() == nil {
-		credsErr = c.checkCreds(checkCtx)
-	}
 	if credsErr != nil && !errors.Is(credsErr, context.DeadlineExceeded) && !errors.Is(credsErr, context.Canceled) {
 		c.setHealthStatusCode(int32(syscall.ENOKEY), credsErr.Error())
 		credsMsg := fmt.Sprintf("timestamp: %s\nerror: %v\n", time.Now().Format(time.RFC3339), credsErr)
@@ -2144,53 +2665,62 @@ func (c *CacheMan) checkCreds(ctx context.Context) error {
 }
 
 func (c *CacheMan) Serve(ctx context.Context) error {
+	c.stopMu.Lock()
+	if c.stopped {
+		c.stopMu.Unlock()
+		return nil
+	}
 	c.printer.Printf("Listening on %s...\n", c.socket.Addr())
 
-	go c.handleNewConfig(ctx)
+	initialConfig := c.getConfig()
+
+	c.activeWorkers.Go(func() {
+		if err := c.maintenance(ctx); err != nil && !c.isStopped(ctx) {
+			c.printer.Printf("Error while running maintenance: %v\n", err)
+		}
+	})
+
+	workers := runtime.NumCPU()
+	for range workers {
+		c.activeWorkers.Go(func() { c.newObjectsWorker(ctx) })
+	}
+	c.activeWorkers.Go(func() { c.notifyUseWorker(ctx) })
+
+	if !initialConfig.LocalOnly {
+		for range workers {
+			c.activeWorkers.Go(func() { c.fetchObjectsWorker(ctx) })
+			c.activeWorkers.Go(func() { c.indexObjectsWorker(ctx) })
+			c.activeWorkers.Go(func() { c.fetchMaps(ctx) })
+			c.activeWorkers.Go(func() { c.prefetchGitObject(ctx) })
+		}
+		c.activeWorkers.Go(c.periodicLogStats)
+	} else {
+		c.printer.Println("Cacheman is running in localOnly mode...")
+	}
+	c.activeWorkers.Go(func() { c.scratchReap(ctx) })
+	c.activeWorkers.Go(func() { c.periodicPushMetrics(ctx) })
+	c.activeWorkers.Go(func() { c.remoteHealthWorker(ctx) })
+	c.activeWorkers.Go(func() { c.handleNewConfig(ctx) })
+	c.stopMu.Unlock()
 
 	go func() {
 		err := c.httpServer.Serve(c.httpSocket)
-		if err != nil && err != http.ErrServerClosed {
+		if err != nil && err != http.ErrServerClosed && !c.isStopped(ctx) {
 			c.printer.Printf("Error while listening on %s: %v\n", c.httpSocket.Addr(), err)
 		}
 	}()
 
 	// setupRemote in the background to allow Serve()ing in the event of unhealthy connection.
 	go func() {
-		if err := c.setupRemote(ctx, c.config, true); err != nil {
+		if err := c.setupRemote(ctx, false); err != nil && !c.isStopped(ctx) {
 			c.printer.Printf("Error during remote setup: %v\n", err)
 		}
-		c.triggerHealthCheck()
-	}()
-
-	go func() {
-		if err := c.maintenance(ctx); err != nil {
-			c.printer.Printf("Error while running maintenance: %v\n", err)
+		if !c.isStopped(ctx) {
+			c.triggerHealthCheck()
 		}
 	}()
 
-	workers := runtime.NumCPU()
-	for range workers {
-		go c.newObjectsWorker(ctx)
-	}
-	go c.notifyUseWorker(ctx)
-
-	if !c.config.LocalOnly {
-		for range workers {
-			go c.fetchObjectsWorker(ctx)
-			go c.indexObjectsWorker(ctx)
-			go c.fetchMaps(ctx)
-			go c.prefetchGitObject(ctx)
-		}
-		go c.periodicLogStats()
-	} else {
-		c.printer.Println("Cacheman is running in localOnly mode...")
-	}
-
-	go c.periodicPushMetrics(ctx)
-	go c.remoteHealthWorker(ctx)
-
-	// FIXME: Fix the context use and exit process from cacheman
+	//FIXME: Fix the context use and exit process from cacheman (b/299644385)
 	for {
 		conn, err := c.socket.Accept()
 		if err != nil {
@@ -2219,42 +2749,51 @@ func (c *CacheMan) Serve(ctx context.Context) error {
 }
 
 func (c *CacheMan) handleNewConfig(ctx context.Context) {
+	defer c.logPanic()
+
 	for {
 		select {
 		case <-c.newConfigC:
+		case <-c.closeChan:
+			return
 		case <-ctx.Done():
+			return
+		}
+		if c.isStopped(ctx) {
 			return
 		}
 
 		config := c.incomingConfig.Load()
 		c.printer.Printf("Applying new config...\n")
-		err := c.applyLocalConfig(config, false)
-		if err == nil {
-			go func() {
-				if err := c.setupRemote(ctx, config, false); err != nil {
-					c.printer.Printf("Error while applying new remote config: %v\n", err)
-				}
+		// Publish live-reloadable config immediately; startup-only local resources
+		// (sockets/stores/printer) are never reopened here, so this cannot fail.
+		c.applyRuntimeConfig(config)
+		go func() {
+			if err := c.setupRemote(ctx, false); err != nil && !c.isStopped(ctx) {
+				c.printer.Printf("Error while applying new remote config: %v\n", err)
+			}
+			if !c.isStopped(ctx) {
 				c.triggerHealthCheck()
-			}()
-			c.printer.Printf("Successfully applied new config.\n")
-			continue
-		}
-		c.printer.Printf("Error while applying new config: %v\n", err)
-		time.Sleep(2 * time.Second)
-
-		select {
-		case c.newConfigC <- struct{}{}:
-		default:
-		}
+			}
+		}()
+		c.printer.Printf("Successfully applied new config.\n")
 	}
 }
 
 func (c *CacheMan) periodicLogStats() {
+	defer c.logPanic()
+
 	if !c.periodicLogging {
 		c.printer.Printf("Periodic logging is disabled. You can enable it by running `curl --unix-socket %s -X PUT http://localhost/log -d true`\n", c.httpSocket.Addr())
 	}
-	// unconditonally starting the ticker because it didn't seem possible to restart it after stopping it if we did start/stop in the http handlers
-	for range time.NewTicker(10 * time.Second).C {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.closeChan:
+			return
+		case <-ticker.C:
+		}
 		if c.periodicLogging {
 			sb := new(strings.Builder)
 			sb.WriteString("\n")
@@ -2306,7 +2845,8 @@ func (c *CacheMan) periodicLogStats() {
 }
 
 func (c *CacheMan) Stats() protocol.CacheManStats {
-	_, err := c.abfsClient.Version(context.Background())
+	abfsClient := c.getABFSClient()
+	_, err := abfsClient.Version(context.Background())
 	connected := err == nil
 	var stats dagsync.Stats
 	if sync := c.getSync(); sync != nil {
@@ -2321,6 +2861,9 @@ func (c *CacheMan) Stats() protocol.CacheManStats {
 		IndexCount:    c.index.IndexCount(),
 		GCStart:       c.index.GCStart(),
 		GCEnd:         c.index.GCEnd(),
+		SweepStart:    c.index.SweepStart(),
+		SweepEnd:      c.index.SweepEnd(),
+		SweepDisabled: c.isLocalGCSweepDisabled(),
 		EvictStart:    c.index.EvictStart(),
 		EvictEnd:      c.index.EvictEnd(),
 		EvictCount:    c.index.EvictCount(),
@@ -2348,38 +2891,94 @@ func (c *CacheMan) Stats() protocol.CacheManStats {
 		},
 	}
 
-	if cli, ok := c.abfsClient.(*client.ABFSClient); ok {
+	if cli, ok := abfsClient.(*client.ABFSClient); ok {
 		stat.ClientStat = cli.Stat()
+	}
+	if c.localGC != nil {
+		stat.MountScans, stat.MountScanIssues, stat.SweepQueued = c.localGC.MountScanStats()
 	}
 
 	return stat
 }
 
 func pushGroup(req string, ps *protocol.PushStat, ds dagsync.Stats) protocol.PushGroupStat {
-	var queued, blocked, pushing, failed int64
+	var queued, blocked, pushing, failed, failedLinkBuild int64
 	if ds.States != nil {
 		queued = ds.States["queued"][req]
 		blocked = ds.States["blocked"][req]
 		pushing = ds.States["running"][req]
 		failed = ds.States["failed"][req]
+		failedLinkBuild = ds.States["failed-link-building"][req]
 	}
 	return protocol.PushGroupStat{
-		Requests: ps.Request.Load(),
-		Queued:   queued,
-		Blocked:  blocked,
-		Pushing:  pushing,
-		Failed:   failed,
+		Requests:        ps.Request.Load(),
+		Queued:          queued,
+		Blocked:         blocked,
+		Pushing:         pushing,
+		Failed:          failed,
+		FailedLinkBuild: failedLinkBuild,
 	}
 }
 
 func (c *CacheMan) RunLocalGC() error {
-	if !c.config.EnableIndex {
+	if !c.getConfig().EnableIndex {
+		return nil
+	}
+	return c.localGC.TriggerSweep()
+}
+
+func (c *CacheMan) maybeRunLocalGC() error {
+	if !c.getConfig().EnableIndex {
+		return nil
+	}
+	return c.localGC.TriggerSweepIfDue()
+}
+
+func (c *CacheMan) keepAliveCooldown() time.Duration {
+	if bi, ok := c.index.(*badgerIndex); ok {
+		if bis, ok := bi.indexStore.(*BadgerIndexStore); ok {
+			return bis.KeepAliveCooldown()
+		}
+	}
+	return keepAliveCooldown
+}
+
+func (c *CacheMan) localGCThreshold() time.Duration {
+	if d := time.Duration(c.localGCThresholdNs.Load()); d != 0 {
+		return d
+	}
+	return localGCThreshold
+}
+
+func (c *CacheMan) isLocalGCSweepDisabled() bool {
+	if cfg := c.getConfig(); cfg != nil && cfg.DisableLocalGCSweep {
+		return true
+	}
+	return c.localGCSweepDisabled.Load()
+}
+
+func (c *CacheMan) runLocalGCSweep(cycleStart time.Time) error {
+	if !c.getConfig().EnableIndex {
+		return nil
+	}
+	if c.isLocalGCSweepDisabled() {
+		c.printer.Println("Skipping local object garbage collection sweep (disabled).")
 		return nil
 	}
 	c.printer.Println("Starting local object garbage collection.")
-	// Evict objects not touched in the last 1 hours.
-	threshold := time.Now().Add(localGCThreshold).Unix()
-	evicted, err := c.index.Sweep(threshold)
+	threshold := c.localGCThreshold()
+	// Evict objects not touched within localGCThreshold, capped at
+	// (cycleStart - keepAliveCooldown) so neither a slow scan queue (>1h) nor
+	// an active mount whose entries were within keepAliveCooldown at scan start
+	// can ever have live objects swept before its next scan completes.
+	cutoff := time.Now().Add(threshold)
+	if !cycleStart.IsZero() {
+		safeCutoff := cycleStart.Add(-c.keepAliveCooldown())
+		if safeCutoff.Before(cutoff) {
+			cutoff = safeCutoff
+		}
+	}
+	evicted, err := c.index.Sweep(cutoff.UnixNano(), c.collectSweepProtectedHashes)
 	if err != nil {
 		c.printer.Printf("Local object GC sweep failed : %v\n", err)
 	} else {
@@ -2388,17 +2987,122 @@ func (c *CacheMan) RunLocalGC() error {
 	return err
 }
 
-func (c *CacheMan) Stop() error {
-	if c.cancelOverridesWatch != nil {
-		c.cancelOverridesWatch()
+func (c *CacheMan) collectSweepProtectedHashes() (map[entities.Hash]struct{}, error) {
+	var roots []entities.Hash
+	if sync := c.getSync(); sync != nil {
+		roots = append(roots, sync.PendingHashes()...)
 	}
-	if c.cancelSync != nil {
-		c.cancelSync()
+	if c.refs != nil {
+		pending, err := c.refs.AllPending()
+		if err != nil {
+			return nil, fmt.Errorf("failed to list pending refs: %w", err)
+		}
+		for _, p := range pending {
+			if !p.Desired.IsZero() {
+				roots = append(roots, p.Desired)
+			}
+		}
+	}
+	if len(roots) == 0 {
+		return nil, nil
+	}
+	return c.expandProtectedLocalDAG(roots)
+}
+
+// expandProtectedLocalDAG walks the transitive closure of local-only (non-remote)
+// objects reachable from roots so Sweep never deletes dependencies of objects or
+// refs pending upload in dagsync or c.refs.
+func (c *CacheMan) expandProtectedLocalDAG(roots []entities.Hash) (map[entities.Hash]struct{}, error) {
+	protected := make(map[entities.Hash]struct{}, len(roots))
+	queue := make([]entities.Hash, 0, len(roots))
+	enqueue := func(h entities.Hash) {
+		if h.IsZero() || h == entities.EmptyFileHash || h == entities.EmptyDirHash {
+			return
+		}
+		if _, seen := protected[h]; seen {
+			return
+		}
+		protected[h] = struct{}{}
+		queue = append(queue, h)
+	}
+	for _, h := range roots {
+		enqueue(h)
+	}
+
+	ctx := context.Background()
+	for head := 0; head < len(queue); head++ {
+		h := queue[head]
+
+		if entry := c.index.Get(h); entry != nil {
+			if entry.Remote || entry.EntryType == EntryTypeBlob || entry.EntryType == EntryTypeARI {
+				continue
+			}
+		}
+		if c.store == nil {
+			continue
+		}
+
+		content, err := c.store.GetObject(ctx, h)
+		if err != nil {
+			if entities.IsNotExist(err) {
+				continue
+			}
+			return nil, fmt.Errorf("failed to read pending object %s during sweep: %w", h, err)
+		}
+
+		objType, _, err := entities.DecodeObject(content)
+		if err != nil {
+			continue
+		}
+
+		switch entities.ObjectType(objType) {
+		case gitobjects.ObjectTypeDir:
+			entries, err := entities.DecodeDirPlain(content)
+			if err != nil {
+				c.printer.Printf("Sweep protection: failed to decode tree %s: %v\n", h, err)
+				continue
+			}
+			for _, ent := range entries {
+				if ent.Mode == entities.FileModeSubmodule || ent.Hash.IsZero() || ent.Hash == entities.EmptyFileHash || ent.Hash == entities.EmptyDirHash {
+					continue
+				}
+				if ent.Mode.IsDir() {
+					enqueue(ent.Hash)
+				} else if ent.Mode.IsFileOrSymlink() {
+					protected[ent.Hash] = struct{}{}
+				}
+			}
+		default:
+			links, err := objects.Factory.Links(h, content)
+			if err != nil {
+				c.printer.Printf("Sweep protection: failed to decode links for %s (%s): %v\n", h, objType, err)
+				continue
+			}
+			for _, link := range links {
+				enqueue(link)
+			}
+		}
+	}
+
+	return protected, nil
+}
+
+func (c *CacheMan) Stop() error {
+	c.stopMu.Lock()
+	if c.stopped {
+		c.stopMu.Unlock()
+		return nil
+	}
+	c.stopped = true
+	close(c.closeChan)
+	c.stopMu.Unlock()
+
+	if c.localGC != nil {
+		c.localGC.Stop()
 	}
 	if c.cancelServerCtx != nil {
 		c.cancelServerCtx()
 	}
-	c.closeTunnels()
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
@@ -2407,7 +3111,6 @@ func (c *CacheMan) Stop() error {
 		err = nil
 	}
 
-	close(c.closeChan)
 	c.fetchObjReqs.Close()
 	c.fetchMapsReqs.Close()
 	c.indexObjReqs.Close()
@@ -2415,40 +3118,42 @@ func (c *CacheMan) Stop() error {
 	close(c.relFetchObjectReqs)
 	c.activeWorkers.Wait()
 
-	// Wait for any in-flight maintenance run to finish before closing index/store.
+	// Wait for any in-flight maintenance run or remote setup to finish before closing clients/index/store.
+	// Cancel watchers and close tunnels under remoteSetupLock (after closeChan is closed) so an in-flight setupRemote cannot race or leak.
 	c.maintenanceLock.Lock()
 	defer c.maintenanceLock.Unlock()
+	c.remoteSetupLock.Lock()
+	if c.cancelOverridesWatch != nil {
+		c.cancelOverridesWatch()
+		c.cancelOverridesWatch = nil
+	}
+	if c.cancelSync != nil {
+		c.cancelSync()
+		c.cancelSync = nil
+	}
+	c.sync.Store(nil)
+	c.closeTunnels()
 
-	if c.socket != nil {
-		multierr.AppendInto(&err, c.socket.Close())
+	multierr.AppendInto(&err, closeIfExist(c.socket))
+	if closeErr := closeIfExist(c.httpSocket); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+		multierr.AppendInto(&err, closeErr)
 	}
-	if c.socketLock != nil {
-		multierr.AppendInto(&err, c.socketLock.Close())
-	}
-	if c.abfsClient != nil {
-		multierr.AppendInto(&err, c.abfsClient.Close())
-	}
-	if c.ariClient != nil {
-		multierr.AppendInto(&err, c.ariClient.Close())
-	}
-	if c.aresClient != nil {
-		multierr.AppendInto(&err, c.aresClient.Close())
-	}
+	multierr.AppendInto(&err, closeIfExist(c.socketLock))
+	c.setRemoteState(remoteSetupNotStarted)
+	multierr.AppendInto(&err, closeIfExist(c.swapABFSClient(&localOnlyClient{})))
+	multierr.AppendInto(&err, closeIfExist(c.swapARIClient(nil)))
+	multierr.AppendInto(&err, closeIfExist(c.swapARESClient(&emptyARES{})))
+	multierr.AppendInto(&err, closeIfExist(c.swapIdentityStore(nil)))
+	c.remoteSetupLock.Unlock()
 
 	// Close index first (which waits for any active eviction to finish)
 	// before closing the underlying localcache store and printer.
-	multierr.AppendInto(&err, c.index.Close())
-	if c.maps != nil {
-		multierr.AppendInto(&err, c.maps.Close())
-	}
-	if c.identityStore != nil {
-		multierr.AppendInto(&err, c.identityStore.Close())
-	}
-	if c.store != nil {
-		multierr.AppendInto(&err, c.store.Close())
-	}
+	multierr.AppendInto(&err, closeIfExist(c.index))
+	multierr.AppendInto(&err, closeIfExist(c.maps))
+	multierr.AppendInto(&err, closeIfExist(c.refs))
+	multierr.AppendInto(&err, closeIfExist(c.store))
 
-	return entities.FirstError(err, c.printer.Close())
+	return entities.FirstError(err, closeIfExist(c.printer))
 }
 
 func (c *CacheMan) FetchObject(hash entities.Hash, objType protocol.RequestObjectType, priority float64, callback func(error)) {
@@ -2481,10 +3186,16 @@ func (c *CacheMan) queueFetchReq(req FetchReq) {
 		return
 	}
 
-	// Ingress deduplication: if this hash is already queued or actively being fetched,
-	// registerCallback coalesces this callback into the existing in-flight request
-	// and returns isFirst = false. We avoid pushing redundant requests into the heap.
-	if isFirst := c.registerCallback(req); !isFirst {
+	if req.Hash == entities.EmptyFileHash || req.Hash == entities.EmptyDirHash {
+		req.Callback(nil)
+		return
+	}
+
+	// Ingress deduplication: hold requestCallbacksLock across registration and Push so
+	// concurrent callers cannot call UpdatePriority before req is in fetchObjReqs.
+	c.requestCallbacksLock.Lock()
+	defer c.requestCallbacksLock.Unlock()
+	if isFirst := c.registerCallbackLocked(req); !isFirst {
 		return
 	}
 
@@ -2492,31 +3203,53 @@ func (c *CacheMan) queueFetchReq(req FetchReq) {
 	c.fetchObjReqs.Push(req)
 }
 
+func (c *CacheMan) pushObjectToSync(hash entities.Hash, objType protocol.RequestObjectType) {
+	sync := c.getSync()
+	cfg := c.getConfig()
+	if sync == nil || !cfg.EagerPush || cfg.LocalOnly || cfg.RemoteReadOnly {
+		return
+	}
+	switch objType {
+	case protocol.TypeBlob:
+		c.pushBlobsStat.Request.Add(1)
+		go sync.PutBlob(hash)
+	case protocol.TypeTree:
+		c.pushTreesStat.Request.Add(1)
+		go sync.PutTree(hash)
+	case protocol.TypeObject:
+		c.pushObjectsStat.Request.Add(1)
+		go sync.PutObject(hash)
+	}
+}
+
 func (c *CacheMan) NewObject(hash entities.Hash, objType protocol.RequestObjectType) {
 	var addErr error
 	var notifyRemote bool
 
+	if objType == protocol.TypeObject {
+		if hdr, err := c.store.ObjectHeader(context.Background(), hash); err == nil && hdr.Type == gitobjects.ObjectTypeDir {
+			objType = protocol.TypeTree
+		}
+	}
+
 	switch objType {
 	case protocol.TypeBlob:
 		notifyRemote, addErr = c.addLocalObjectToIndex(hash, EntryTypeBlob)
-		if sync := c.getSync(); sync != nil && c.config.EagerPush && !c.noRemotePush() && notifyRemote {
-			c.pushBlobsStat.Request.Add(1)
-			go sync.PutBlob(hash)
+		if notifyRemote {
+			c.pushObjectToSync(hash, objType)
 		}
 	case protocol.TypeTree:
 		notifyRemote, addErr = c.addLocalObjectToIndex(hash, EntryTypeTree)
-		if sync := c.getSync(); sync != nil && c.config.EagerPush && !c.noRemotePush() && notifyRemote {
-			c.pushTreesStat.Request.Add(1)
-			go sync.PutTree(hash)
+		if notifyRemote {
+			c.pushObjectToSync(hash, objType)
 		}
 	case protocol.TypeObject:
 		notifyRemote, addErr = c.addLocalObjectToIndex(hash, EntryTypeObject)
-		if sync := c.getSync(); sync != nil && c.config.EagerPush && !c.noRemotePush() && notifyRemote {
-			c.pushObjectsStat.Request.Add(1)
-			go sync.PutObject(hash)
+		if notifyRemote {
+			c.pushObjectToSync(hash, objType)
 		}
 	case protocol.TypeARI: // This only happens on maintenance runs. CASFS does not notify any ARI.
-		_, addErr = c.addLocalObjectToIndex(hash, EntryTypeARI)
+		_, addErr = c.addFetchedObjectToIndex(hash, EntryTypeARI)
 	default:
 		c.printer.Printf("NewObject(%s): Unknown object type %02x\n", hash, byte(objType))
 		return
@@ -2570,6 +3303,20 @@ func (c *CacheMan) MapResults(hash entities.Hash) []entities.Hash {
 		c.printer.Printf("failed to look maps for %v: %v\n", hash.String(), err)
 		return nil
 	}
+	// Local GC may have removed map targets, so filter those out.
+	// They fall out of map store eventually due to TTL.
+	if c.getConfig().LocalOnly && c.store != nil {
+		ctx := context.Background()
+		valid := make([]entities.Hash, 0, len(hashes))
+		for _, h := range hashes {
+			hasObj, _ := c.store.HasObject(ctx, h)
+			hasBlob, _ := c.store.HasBlob(ctx, h)
+			if hasObj || hasBlob {
+				valid = append(valid, h)
+			}
+		}
+		return valid
+	}
 	return hashes
 }
 
@@ -2578,7 +3325,7 @@ func (c *CacheMan) NewMap(from, to entities.Hash, localOnly bool) {
 	if err := c.maps.Put(from, to); err != nil {
 		c.printer.Printf("failed to put map for %v: %v\n", from.String(), err)
 	}
-	if sync := c.getSync(); sync != nil && !localOnly && !c.config.RemoteReadOnly {
+	if sync := c.getSync(); sync != nil && !localOnly && !c.getConfig().RemoteReadOnly {
 		go sync.AddMapResult(from, to)
 	}
 }
@@ -2587,16 +3334,17 @@ func (c *CacheMan) clean(req protocol.CleanReq) error {
 	c.maintenanceLock.Lock()
 	defer c.maintenanceLock.Unlock()
 
-	if c.isStopped(nil) {
+	if c.isStopped(context.Background()) {
 		return nil
 	}
 
-	if c.config.EnableIndex {
+	cfg := c.getConfig()
+	if cfg.EnableIndex {
 		unlockEviction := c.index.LockEviction()
 		defer unlockEviction()
 	}
 
-	cacheDir := c.config.CacheDir
+	cacheDir := cfg.CacheDir
 	if req.Blobs {
 		c.printer.Println("Cleaning blobs...")
 		if err := c.cleanDir(path.Join(cacheDir, "blobs")); err != nil {
@@ -2611,6 +3359,13 @@ func (c *CacheMan) clean(req protocol.CleanReq) error {
 		}
 	}
 
+	if req.Aris {
+		c.printer.Println("Cleaning aris...")
+		if err := c.cleanDir(path.Join(cacheDir, "aris")); err != nil {
+			return err
+		}
+	}
+
 	c.printer.Println("Cleaning hashes...")
 	// Hash cleanup is best effort and does not throw errors.
 	for _, h := range req.Hashes {
@@ -2620,12 +3375,12 @@ func (c *CacheMan) clean(req protocol.CleanReq) error {
 		postfix := h[:3] + "/" + h[3:]
 
 		// Maps don't get tracked by index and can be simply removed
-		if err := os.Remove(filepath.Join(c.config.CacheDir, "map", postfix)); err != nil {
+		if err := os.Remove(filepath.Join(cacheDir, "map", postfix)); err != nil {
 			log.Printf("Failed to remove map %q: %v", h, err)
 		}
 
 		if _, err := os.Stat(filepath.Join(cacheDir, "blobs", postfix)); err == nil { // if NO error
-			if c.config.EnableIndex {
+			if cfg.EnableIndex {
 				if err := c.index.Delete(entities.NewHash(h)); err != nil {
 					log.Printf("Failed to evict %q: %v", h, err)
 				}
@@ -2636,7 +3391,7 @@ func (c *CacheMan) clean(req protocol.CleanReq) error {
 		}
 
 		if _, err := os.Stat(filepath.Join(cacheDir, "objects", postfix)); err == nil { // if NO error
-			if c.config.EnableIndex {
+			if cfg.EnableIndex {
 				if err := c.index.Delete(entities.NewHash(h)); err != nil {
 					log.Printf("Failed to evict %q: %v", h, err)
 				}
@@ -2647,7 +3402,7 @@ func (c *CacheMan) clean(req protocol.CleanReq) error {
 		}
 
 		if _, err := os.Stat(filepath.Join(cacheDir, "aris", postfix)); err == nil { // if NO error
-			if c.config.EnableIndex {
+			if cfg.EnableIndex {
 				if err := c.index.Delete(entities.NewHash(h)); err != nil {
 					log.Printf("Failed to evict %q: %v", h, err)
 				}
@@ -2757,8 +3512,9 @@ func bytesUsed(rawSize, blockSize int64) int64 {
 }
 
 func (c *CacheMan) cleanDir(directory string) error {
+	enableIndex := c.getConfig().EnableIndex
 	beforeRemove := func(path string) error {
-		if !c.config.EnableIndex {
+		if !enableIndex {
 			return nil
 		}
 		s := strings.ReplaceAll(path, "/", "")
@@ -2776,13 +3532,23 @@ func (c *CacheMan) cleanDir(directory string) error {
 	return cleanDir(directory, beforeRemove)
 }
 
-func (c *CacheMan) putRefs(server, project string, refHashes []entities.RefHash, blocking bool) error {
-	if c.config.LocalOnly {
+func (c *CacheMan) putRefs(ctx context.Context, server, project string, refHashes []entities.RefHash, blocking bool) error {
+	cfg := c.getConfig()
+	if cfg.LocalOnly {
 		return errors.New("cannot putRefs in localOnly mode")
 	}
-	if c.config.RemoteReadOnly {
+	if cfg.RemoteReadOnly {
 		c.printer.Printf("skipping putRefs for %s@%s in remoteReadOnly mode\n", project, server)
 		return nil
+	}
+	if len(refHashes) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.isStopping() {
+		return errCachemanStopping
 	}
 	sync := c.getSync()
 	if sync == nil {
@@ -2799,6 +3565,10 @@ func (c *CacheMan) putRefs(server, project string, refHashes []entities.RefHash,
 
 	done := make(chan error, 1)
 	sync.PutRefs(server, project, refHashes, func(err error) {
+		var linkErr *remote.ErrObjectLinkValidation
+		if errors.As(err, &linkErr) && len(linkErr.MissingLinks) > 0 {
+			return
+		}
 		select {
 		case done <- err:
 		default:
@@ -2816,6 +3586,9 @@ func (c *CacheMan) putRefs(server, project string, refHashes []entities.RefHash,
 		return refs.String()
 	}
 
+	timer := time.NewTimer(cfg.RefUpdateTimeout)
+	defer timer.Stop()
+
 	select {
 	case err := <-done:
 		if err != nil {
@@ -2825,10 +3598,131 @@ func (c *CacheMan) putRefs(server, project string, refHashes []entities.RefHash,
 			)
 		}
 		return nil
-	case <-time.After(c.config.RefUpdateTimeout):
+	case <-c.closeChan:
+		return fmt.Errorf(
+			"failed to update refs %s for %s@%s: %w", csRefs(),
+			project, server, errCachemanStopping,
+		)
+	case <-ctx.Done():
+		return fmt.Errorf(
+			"failed to update refs %s for %s@%s: %w", csRefs(),
+			project, server, ctx.Err(),
+		)
+	case <-timer.C:
 		return fmt.Errorf(
 			"failed to update refs %s for %s@%s: timed out after %s", csRefs(),
-			project, server, c.config.RefUpdateTimeout,
+			project, server, cfg.RefUpdateTimeout,
+		)
+	}
+}
+
+func (c *CacheMan) xchgRefs(ctx context.Context, server, project string, refXchgs []entities.RefXchg, blocking bool) error {
+	cfg := c.getConfig()
+	if cfg.LocalOnly {
+		return errors.New("cannot xchgRefs in localOnly mode")
+	}
+	if cfg.RemoteReadOnly {
+		c.printer.Printf("skipping xchgRefs for %s@%s in remoteReadOnly mode\n", project, server)
+		return nil
+	}
+	if len(refXchgs) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.isStopping() {
+		return errCachemanStopping
+	}
+	sync := c.getSync()
+	if sync == nil {
+		return errors.New("sync client not initialized")
+	}
+	if debug {
+		c.printer.Printf("XchgRefs(server=%q, project=%q, refs=%v)\n", server, project, refXchgs)
+	}
+
+	if c.refs != nil {
+		if err := c.refs.Put(server, project, refXchgs); err != nil {
+			var mismatchErr *entities.ErrRefMismatch
+			if errors.As(err, &mismatchErr) {
+				return err
+			}
+			c.printer.Printf("Failed to persist refs to local store: %v\n", err)
+		}
+	}
+
+	onComplete := func(err error) {
+		if c.refs == nil {
+			return
+		}
+		if err == nil {
+			_ = c.refs.Delete(server, project, refXchgs)
+			return
+		}
+		if shouldDiscardPendingRef(err) {
+			_ = c.refs.Discard(server, project, refXchgs)
+		}
+	}
+
+	// Non-blocking mode queues asynchronously and drops any CAS mismatch error.
+	if !blocking {
+		sync.XchgRefs(server, project, refXchgs, onComplete)
+		return nil
+	}
+
+	done := make(chan error, 1)
+	sync.XchgRefs(server, project, refXchgs, func(err error) {
+		var linkErr *remote.ErrObjectLinkValidation
+		// Don't issue callback on link validation failure as dagsync will
+		// upload missing objects and retry.
+		if errors.As(err, &linkErr) && len(linkErr.MissingLinks) > 0 {
+			return
+		}
+		onComplete(err)
+		select {
+		case done <- err:
+		default:
+		}
+	})
+
+	csRefs := func() string {
+		refs := new(strings.Builder)
+		for i, r := range refXchgs {
+			if i > 0 {
+				refs.WriteByte(',')
+			}
+			fmt.Fprintf(refs, "%s=%s->%s", r.Ref, r.Current, r.Desired)
+		}
+		return refs.String()
+	}
+
+	timer := time.NewTimer(cfg.RefUpdateTimeout)
+	defer timer.Stop()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			return fmt.Errorf(
+				"failed to xchg refs %s for %s@%s: %w", csRefs(),
+				project, server, err,
+			)
+		}
+		return nil
+	case <-c.closeChan:
+		return fmt.Errorf(
+			"failed to xchg refs %s for %s@%s: %w", csRefs(),
+			project, server, errCachemanStopping,
+		)
+	case <-ctx.Done():
+		return fmt.Errorf(
+			"failed to xchg refs %s for %s@%s: %w", csRefs(),
+			project, server, ctx.Err(),
+		)
+	case <-timer.C:
+		return fmt.Errorf(
+			"failed to xchg refs %s for %s@%s: timed out after %s", csRefs(),
+			project, server, cfg.RefUpdateTimeout,
 		)
 	}
 }
@@ -2878,12 +3772,11 @@ func (c *CacheMan) reconcileDiskObject(hash entities.Hash, objType protocol.Requ
 			c.NewObject(hash, resolveObjType())
 		}
 	} else if !entry.Remote {
-		// 3. If object is on disk and in the index, but index says remote=false:
-		// This will add to the index, push to the remote,
-		// and receive the dagsync callbacks to update 'remote' tracking.
-		// The "add" to the index will be a NOP in the common case, but we want
-		// to go through this code path for the callbacks.
-		c.NewObject(hash, resolveObjType())
+		// 3. Object is on disk and already indexed as local=true, remote=false.
+		// Push directly via dagsync without re-indexing so LastAliveTime is not reset.
+		if !entry.Offline {
+			c.pushObjectToSync(hash, resolveObjType())
+		}
 	} else if entry.Local && entry.Remote {
 		// 4. Object is fully synced but might be missing from LRU tracking.
 		if _, tracked := trackedInLRU[hash]; !tracked {
@@ -2908,7 +3801,7 @@ func (c *CacheMan) maintenanceWalkDir(dir string, objType protocol.RequestObject
 	var mu sync.Mutex
 	seen := make(map[entities.Hash]struct{})
 
-	if err := cwalk.Walk(path.Join(c.config.CacheDir, dir), func(relPath string, info fs.FileInfo, err error) error {
+	if err := cwalk.Walk(path.Join(c.getConfig().CacheDir, dir), func(relPath string, info fs.FileInfo, err error) error {
 		if err != nil {
 			if entities.IsNotExist(err) {
 				// Return cwalkSkipFile (not nil) when info is nil, since cwalk treats
@@ -2953,17 +3846,24 @@ func (c *CacheMan) maintenance(ctx context.Context) error {
 	ticker := time.NewTicker(maintenanceDelay)
 	defer ticker.Stop()
 
-	for {
-		if err := c.maintenanceWork(); err != nil {
-			c.printer.Printf("Maintenance failed with error: %v\n", err)
-		}
+	if err := c.maintenanceWork(); err != nil {
+		c.printer.Printf("Maintenance failed with error: %v\n", err)
+	}
 
+	for {
 		select {
 		case <-ticker.C:
 		case <-c.closeChan:
 			return nil
 		case <-ctx.Done():
 			return nil
+		}
+
+		if err := c.maybeRunLocalGC(); err != nil {
+			c.printer.Printf("Local GC during maintenance failed with error: %v\n", err)
+		}
+		if err := c.maintenanceWork(); err != nil {
+			c.printer.Printf("Maintenance failed with error: %v\n", err)
 		}
 	}
 }
@@ -2972,7 +3872,7 @@ func (c *CacheMan) maintenanceWork() error {
 	c.maintenanceLock.Lock()
 	defer c.maintenanceLock.Unlock()
 
-	if !c.config.EnableIndex || c.isStopped(nil) {
+	if !c.getConfig().EnableIndex || c.isStopped(context.Background()) {
 		return nil
 	}
 
@@ -3083,8 +3983,6 @@ func (c *CacheMan) PrefetchGitObject(hash entities.Hash, callback func(error)) {
 
 func (c *CacheMan) prefetchGitObject(ctx context.Context) {
 	defer c.logPanic()
-	c.activeWorkers.Add(1)
-	defer c.activeWorkers.Done()
 
 	for req := range c.relFetchObjectReqs {
 		c.relFetchObjectStat.Output.Add(1)
@@ -3146,7 +4044,7 @@ func (c *CacheMan) prefetchGitObject(ctx context.Context) {
 }
 
 func (c *CacheMan) GetStat(h entities.Hash) (entities.StatInfo, error) {
-	if !c.config.GitPrefetching {
+	if !c.getConfig().GitPrefetching {
 		return c.store.Stat(context.Background(), h)
 	}
 

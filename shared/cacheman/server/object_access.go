@@ -34,9 +34,12 @@ func (a *dagSyncObjectAccessor) GetObject(ctx context.Context, key entities.Hash
 }
 func (a *dagSyncObjectAccessor) OpenBlob(ctx context.Context, key entities.Hash) (dagsync.ReadSizeCloser, error) {
 	rc, err := a.cache.OpenBlob(ctx, key)
+	if err != nil {
+		return nil, err
+	}
 	hdr, hdrErr := a.cache.ObjectHeader(ctx, key)
 
-	return blobReadSizeCloser{rc, hdr.Size, hdrErr}, err
+	return blobReadSizeCloser{rc, hdr.Size, hdrErr}, nil
 }
 
 func (a *dagSyncObjectAccessor) ObjectSize(ctx context.Context, objectHash entities.Hash) (int64, error) {
@@ -59,6 +62,9 @@ type blobReadSizeCloser struct {
 }
 
 func (b blobReadSizeCloser) Close() error {
+	if b.rc == nil {
+		return nil
+	}
 	return b.rc.Close()
 }
 

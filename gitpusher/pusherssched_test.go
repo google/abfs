@@ -134,10 +134,7 @@ func TestUpdateProject_Assigned(t *testing.T) {
 	require.NoError(t, err)
 
 	// Wait until the updated config has pushed
-	for {
-		if <-pushed == updatedProj {
-			break
-		}
+	for <-pushed != updatedProj {
 	}
 
 	require.NoError(t, sched.Stop())
@@ -325,10 +322,7 @@ func TestRemoveProject_MultiRepoRestartsWithRemainingConfig(t *testing.T) {
 	// Remove repo1; scheduler should switch active pusher to projRepo2
 	require.NoError(t, sched.RemoveProject(projRepo1, "repo1"))
 
-	for {
-		if <-pushed == projRepo2 {
-			break
-		}
+	for <-pushed != projRepo2 {
 	}
 
 	require.NoError(t, sched.Stop())

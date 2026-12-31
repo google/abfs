@@ -34,6 +34,7 @@ import (
 	"github.com/google/abfs/shared/cmd/root"
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/hashpath"
+	"github.com/google/abfs/shared/objects"
 	"github.com/google/abfs/shared/objects/gitobjects"
 )
 
@@ -218,17 +219,6 @@ func (c *inspectCmd) inspectObject(ctx context.Context, h entities.Hash) error {
 		}
 		c.Printf("%s", symref.Content)
 
-	case binding.ObjectTypeEnvVars, binding.ObjectTypeMountDetails,
-		binding.ObjectTypeBuildStart, binding.ObjectTypeBuildInfo, binding.ObjectTypeUnmountDetails,
-		binding.ObjectTypeDeepTreeRequest, binding.ObjectTypeBuildRequest, binding.ObjectTypeBuildResult,
-		binding.ObjectTypePackFiles, binding.ObjectTypeLFSRequest, binding.ObjectTypeLFSResult,
-		binding.ObjectTypeProjectStatus, binding.ObjectTypeWSSnapshot,
-		binding.ObjectTypeDigestMap, binding.ObjectTypeDigestMapRequest:
-
-		if err := c.prettyPrintJSON(rest, h, t); err != nil {
-			return err
-		}
-
 	case binding.ObjectTypeEvalRequest:
 		req := new(binding.EvalRequest)
 		if err := req.Decode(h, content); err != nil {
@@ -280,7 +270,16 @@ func (c *inspectCmd) inspectObject(ctx context.Context, h entities.Hash) error {
 		}
 
 	default:
-		return fmt.Errorf("unknown object type %s", t)
+		obj, err := objects.Factory.New(entities.ObjectType(t))
+		if err != nil {
+			return fmt.Errorf("unknown object type %s", t)
+		}
+		if _, isJSON := obj.(objects.JSONObject); !isJSON {
+			return fmt.Errorf("unknown object type %s", t)
+		}
+		if err := c.prettyPrintJSON(rest, h, t); err != nil {
+			return err
+		}
 	}
 
 	return nil

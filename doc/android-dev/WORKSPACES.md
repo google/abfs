@@ -5,8 +5,9 @@
 An ABFS workspace is a personal view of the
 Android source code at your chosen revision. Changes you make to files, git
 state, and repo state, are all saved in the workspace and persisted between
-sessions. A workspace could be mounted multiple times on the same machine or
-across different machines and the files will stay in sync.
+sessions. A workspace can be mounted multiple times on the same machine or
+across different machines, and changes in one mount show up in the others after a
+few seconds.
 
 ## Current limitations
 
@@ -33,10 +34,14 @@ Workspaces can have 0 or more mounted locations. In advanced use cases, mounts
 could exist without a workspace, but this isn't suggested for users. This
 section contains use cases where mounts and workspaces are linked.
 
+The mount point must be an existing directory, so create it with `mkdir -p`
+first.
+
 ### Mount with default workspace name
 
-By default, a workspace is named based on the directory where it is mounted. So
-the simplest way to use workspaces is to not even specify a workspace name.
+By default, a workspace is named after the path of its mount point relative to
+your home directory (e.g. `work/feature-a` for `~/work/feature-a`). So the
+simplest way to use workspaces is to not even specify a workspace name.
 
 ```sh
 abfs mount -b main ~/feature-a
@@ -57,6 +62,9 @@ abfs mount -b main --ws feature-a ~/my/android/dir
 This will unmount the workspace from the specified location to free up local
 resources. The workspace will be preserved in the ABFS store so it can be
 remounted later.
+
+This shouldn't replace proper version control, however. Large or valuable
+changes should be pushed to a remote version control server to avoid data loss.
 
 ```sh
 abfs unmount ~/feature-a
@@ -183,7 +191,7 @@ step.
 
 ### Remove a workspace
 
-Deletes the remote workspace from the ABFS store.
+Deletes the remote workspace from the ABFS store. Unmount it everywhere first.
 
 > [!WARNING]
 > You will lose your unsubmitted changes!

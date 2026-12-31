@@ -34,14 +34,12 @@ import (
 
 type scheduleCmd struct {
 	*buildmanSchedulerCmd
-	*cmd.ConfigProvider
 	*cmd.StoreProvider
 	project      string
 	topic        string
 	manifestHash string
 	buildCommand string
 	refPrefix    string
-	nsjail       bool
 }
 
 func NewScheduleCmd(c *buildmanSchedulerCmd) *scheduleCmd {
@@ -51,19 +49,18 @@ func NewScheduleCmd(c *buildmanSchedulerCmd) *scheduleCmd {
 func (c *scheduleCmd) Spec() cmd.CmdSpec {
 	return cmd.CmdSpec{
 		Name:    "schedule",
-		Usage:   "",
+		Usage:   "--project <project> --manifest-hash <hash> --build-command <command> [--ref-prefix <prefix>] [--topic <topic>]",
 		Aliases: []string{},
-		Desc:    `Send a single buildrequest for the given pinned manifest hash.`,
+		Desc:    `Send a single buildrequest.`,
 	}
 }
 
 func (c *scheduleCmd) RegisterFlags(fl *pflag.FlagSet) {
-	fl.StringVarP(&c.project, "project", "p", "", "The GCP project of the topic (defaults to the remote-project config)")
+	fl.StringVarP(&c.project, "project", "p", "", "The GCP project of the topic")
 	fl.StringVarP(&c.topic, "topic", "t", "build-request-local", "The name of the topic")
-	fl.StringVarP(&c.manifestHash, "manifest-hash", "m", "", "The hash of the pinned manifest to build (required)")
-	fl.StringVarP(&c.buildCommand, "build-command", "b", "source build/envsetup.sh && lunch aosp_cf_x86_64_phone-trunk_staging-userdebug && m droid dist", "The build command to run")
-	fl.StringVar(&c.refPrefix, "ref-prefix", "", "The ref prefix to record the build under")
-	fl.BoolVar(&c.nsjail, "nsjail", false, "Run the build inside nsjail")
+	fl.StringVarP(&c.manifestHash, "manifest-hash", "m", "", "The pinned manifest hash to build")
+	fl.StringVarP(&c.buildCommand, "build-command", "b", "", "The build command to run")
+	fl.StringVar(&c.refPrefix, "ref-prefix", "", "The ref prefix for the build results")
 }
 
 func (c *scheduleCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
@@ -72,15 +69,8 @@ func (c *scheduleCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 }
 
 func (c *scheduleCmd) run(ctx context.Context) (returnErr error) {
-	project := c.project
-	if project == "" {
-		project = c.Config.RemoteProject
-	}
-	if project == "" {
-		return fmt.Errorf("--project is required when remote-project is not configured")
-	}
-	if !entities.IsHash(c.manifestHash) {
-		return fmt.Errorf("--manifest-hash must be a valid hash, got %q", c.manifestHash)
+	if c.project == "" || c.manifestHash == "" || c.buildCommand == "" {
+		return fmt.Errorf("--project, --manifest-hash and --build-command are required")
 	}
 
 	currUser, err := user.CurrentUser()
@@ -105,28 +95,23 @@ func (c *scheduleCmd) run(ctx context.Context) (returnErr error) {
 		PinnedManifestHash: entities.NewHash(c.manifestHash),
 		BuildCommand:       c.buildCommand,
 		RefPrefix:          c.refPrefix,
-		NSJailBuild: binding.NSJailBuild{
-			Enabled: c.nsjail,
-		},
 	}
 
-	if err := req.Encode(); err != nil {
+	encoded, err := req.EncodeBytes()
+	if err != nil {
 		return fmt.Errorf("error encoding request %v: %v", req, err)
 	}
 
-	if err := c.Store.PutObject(ctx, req.Hash, req.Encoded); err != nil {
+	if err := c.Store.PutObject(ctx, req.Hash, encoded); err != nil {
 		return fmt.Errorf("failed to store request object %q: %v", req.Hash, err)
 	}
+	log.Printf("Sent request with hash %q", req.Hash)
 
-	p, err := scheduler.NewGCPPusher(ctx, project, c.topic)
+	p, err := scheduler.NewGCPPusher(ctx, c.project, c.topic)
 	if err != nil {
 		return err
 	}
 	defer ioutil.CheckClose(p, &returnErr)
 
-	if err := p.Push(ctx, req.Hash); err != nil {
-		return err
-	}
-	log.Printf("Sent build request with hash %q", req.Hash)
-	return nil
+	return p.Push(ctx, req.Hash)
 }

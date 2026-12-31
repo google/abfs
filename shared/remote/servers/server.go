@@ -25,7 +25,7 @@ import (
 
 type Hash = entities.Hash
 
-const ServerVersion = "0.1.1"
+const ServerVersion = "0.1.2"
 const ClientMinVersion = "0.1.2"
 
 type ZstdCompressor struct{}

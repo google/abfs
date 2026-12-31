@@ -34,14 +34,14 @@ func TestBuildResult01Decode(t *testing.T) {
 		Err:            "",
 	}
 
-	err := ObjectJSONEncode(oldType, ObjectTypeBuildResult)
+	encoded, err := ObjectJSONEncodeBytes(oldType, ObjectTypeBuildResult)
 	require.NoError(err, "shouldn't be an error from encoding old object")
 	require.Equal(entities.NewHash("a6a2698a2dd26c13a4d2ea6d430569639629755c"), oldType.Hash)
 
-	fmt.Printf("oldType content %v\n", string(oldType.Encoded))
+	fmt.Printf("oldType content %v\n", string(encoded))
 
 	newType := &BuildResult{}
-	err = newType.Decode(oldType.Hash, oldType.Encoded)
+	err = newType.Decode(oldType.Hash, encoded)
 	require.NoError(err, "shouldn't be an error decoding to new object")
 
 	require.Equal(CurrentBuildResultVersion, newType.Version)

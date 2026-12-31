@@ -62,6 +62,16 @@ func (c *sysReportCmd) captureCmd(cmd []string, outfile string) error {
 	return os.WriteFile(path.Join(c.reportDir, outfile), out, 0644)
 }
 
+func (c *sysReportCmd) buildInstanceCmd(subargs ...string) []string {
+	var instArgs []string
+	if c.RootCmd != nil {
+		if inst := c.ResolveInstance(); inst != nil && inst.Name != "" && inst.Name != "default" {
+			instArgs = []string{"--instance", inst.Name}
+		}
+	}
+	return append(append([]string{"abfs"}, instArgs...), subargs...)
+}
+
 func (c *sysReportCmd) RegisterFlags(fl *pflag.FlagSet) {
 }
 
@@ -86,6 +96,10 @@ func (c *sysReportCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 		fmt.Printf("Error capturing uname: %v\n", err)
 	}
 
+	if err := c.captureModinfo(); err != nil {
+		fmt.Printf("Error capturing modinfo: %v\n", err)
+	}
+
 	if err := c.captureCmd([]string{"sudo", "dmesg", "-T"}, "dmesg.txt"); err != nil {
 		fmt.Printf("Error capturing dmesg: %v\n", err)
 	}
@@ -106,8 +120,19 @@ func (c *sysReportCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 		fmt.Printf("Error capturing abfs config: %v\n", err)
 	}
 
-	if err := c.captureCmd([]string{"abfs", "cacheman", "tail", "--all"}, "cacheman.txt"); err != nil {
+	tailCmd := c.buildInstanceCmd("cacheman", "tail", "--all")
+	if err := c.captureCmd(tailCmd, "cacheman.txt"); err != nil {
 		fmt.Printf("Error capturing abfs cacheman tail: %v\n", err)
+	}
+
+	journalCmd := c.buildInstanceCmd("cacheman", "journal")
+	if err := c.captureCmd(journalCmd, "cacheman_journal.txt"); err != nil {
+		fmt.Printf("Error capturing abfs cacheman journal: %v\n", err)
+	}
+
+	restartInfoCmd := c.buildInstanceCmd("cacheman", "restart-info")
+	if err := c.captureCmd(restartInfoCmd, "cacheman_restartinfo.txt"); err != nil {
+		fmt.Printf("Error capturing abfs cacheman restart-info: %v\n", err)
 	}
 
 	if err := c.captureDaemonLog(); err != nil {
@@ -149,7 +174,10 @@ func (c *sysReportCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 
 func (c *sysReportCmd) journalctlReport() error {
 	abfsServiceUnits := []string{
+		"-u", "abfs-wait-datadisk.service",
+		"-u", "abfs-datadisk.service",
 		"-u", "abfs-server.service",
+		"-u", "abfs-docker-warmup.service",
 		"-u", "systemd-oomd",
 	}
 
@@ -366,4 +394,51 @@ func (c *sysReportCmd) captureDaemonLog() error {
 
 	_, err = io.Copy(dstFile, srcFile)
 	return err
+}
+
+func (c *sysReportCmd) captureModinfo() error {
+	return c.captureModinfoWith(
+		func() ([]byte, error) {
+			return exec.Command("sudo", "modinfo", "casfs").CombinedOutput()
+		},
+		"/proc/filesystems",
+	)
+}
+
+func (c *sysReportCmd) captureModinfoWith(runModinfo func() ([]byte, error), filesystemsPath string) error {
+	out, err := runModinfo()
+	if err != nil {
+		available, fsErr := casfsAvailable(filesystemsPath)
+		if fsErr != nil {
+			return fsErr
+		}
+		var b strings.Builder
+		if trimmed := strings.TrimSpace(string(out)); trimmed != "" {
+			b.WriteString(trimmed)
+			b.WriteString("\n")
+		}
+		if available {
+			b.WriteString("casfs is an available filesystem in /proc/filesystems (locally insmoded)\n")
+		} else {
+			b.WriteString("casfs is not loaded (not present in /proc/filesystems)\n")
+		}
+		out = []byte(b.String())
+	}
+
+	return os.WriteFile(path.Join(c.reportDir, "modinfo.txt"), out, 0644)
+}
+
+func casfsAvailable(filesystemsPath string) (bool, error) {
+	data, err := os.ReadFile(filesystemsPath)
+	if err != nil {
+		return false, err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		// Each line is an optional "nodev" flag followed by the filesystem name.
+		fields := strings.Fields(line)
+		if len(fields) > 0 && fields[len(fields)-1] == "casfs" {
+			return true, nil
+		}
+	}
+	return false, nil
 }

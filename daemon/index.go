@@ -27,7 +27,6 @@ import (
 
 	"github.com/google/abfs/binding"
 	"github.com/google/abfs/casgit"
-	"github.com/google/abfs/maps"
 	"github.com/google/abfs/shared/bindcas"
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/objects/gitobjects"
@@ -80,6 +79,14 @@ func (c *SnapshotService) currentSnapState(gitRepo *gitRepo) (*indexSnapCache, e
 	return cache, nil
 }
 
+func (c *SnapshotService) hasLocalObject(ctx context.Context, h entities.Hash) bool {
+	if c.localCache == nil {
+		return false
+	}
+	has, err := c.localCache.HasObject(ctx, h)
+	return err == nil && has
+}
+
 func (c *SnapshotService) SnapIndex(ctx context.Context, gitRepo *gitRepo) (entities.Hash, error) {
 	indexPath := gitRepo.IndexPath(c.mountPoint)
 
@@ -91,7 +98,17 @@ func (c *SnapshotService) SnapIndex(ctx context.Context, gitRepo *gitRepo) (enti
 	}
 
 	if cached.isValid(current) {
-		return cached.snapHash, nil
+		// Verify the cached IndexSnapObject was not swept by GC.
+		if c.hasLocalObject(ctx, cached.snapHash) {
+			return cached.snapHash, nil
+		}
+		if cached.snapHash == binding.EmptyIndexSnapObject.Hash {
+			// EmptyIndexSnapObject is already in memory; re-seed locally without a remote fetch.
+			if err := c.store.PutObject(ctx, binding.EmptyIndexSnapObject.Hash, binding.EmptyIndexSnapContent); err != nil {
+				return entities.Hash{}, fmt.Errorf("failed to put EmptyIndexSnapObject in store: %w", err)
+			}
+			return cached.snapHash, nil
+		}
 	}
 
 	snapObj, err := c.snapIndex(ctx, indexPath, current.headTreeHash)
@@ -124,13 +141,24 @@ func (c *SnapshotService) snapIndex(ctx context.Context, indexPath string, headT
 	}
 
 	headFiles := make(map[string]headFile)
-	mapObj, err := maps.Map(ctx, binding.NewDeepTreeRequest(headTreeHash, c.store))
+	deepTree, err := binding.DeepTreeForTree(ctx, headTreeHash, c.store)
 	if err != nil {
 		return nil, fmt.Errorf("failed to map HEAD deeptree for %s: %w", headTreeHash, err)
 	}
-	deepTree := mapObj.(*gitobjects.DeepTreeObject)
 	if err := collectDeepTreeFiles(ctx, c.store, "", deepTree.Entries, headFiles); err != nil {
-		return nil, fmt.Errorf("failed to collect files from deeptree: %w", err)
+		// Sub-deeptree map targets could have been swept by GC; recreate from HEAD tree.
+		if entities.IsNotExist(err) {
+			clear(headFiles)
+			deepTree, err = binding.CreateDeepTree(headTreeHash, c.store)
+			if err != nil {
+				return nil, fmt.Errorf("failed to recreate HEAD deeptree for %s: %w", headTreeHash, err)
+			}
+			if err := collectDeepTreeFiles(ctx, c.store, "", deepTree.Entries, headFiles); err != nil {
+				return nil, fmt.Errorf("failed to collect files from deeptree: %w", err)
+			}
+		} else {
+			return nil, fmt.Errorf("failed to collect files from deeptree: %w", err)
+		}
 	}
 
 	var entries []binding.IndexSnapEntry
@@ -173,11 +201,12 @@ func (c *SnapshotService) snapIndex(ctx context.Context, indexPath string, headT
 		Entries: entries,
 	}
 
-	if err := snapObj.Encode(); err != nil {
+	encoded, err := snapObj.EncodeBytes()
+	if err != nil {
 		return nil, fmt.Errorf("failed to encode IndexSnapObject: %w", err)
 	}
 
-	if err := c.store.PutObject(ctx, snapObj.Hash, snapObj.Encoded); err != nil {
+	if err := c.store.PutObject(ctx, snapObj.Hash, encoded); err != nil {
 		return nil, fmt.Errorf("failed to put IndexSnapObject in store: %w", err)
 	}
 	return snapObj, nil
@@ -195,16 +224,23 @@ func (c *SnapshotService) RestoreIndex(ctx context.Context, indexSnapHash entiti
 	if !gitRepo.cachedHeadTree.IsZero() {
 		deepTree, err := c.deepTreeForTree(ctx, gitRepo.cachedHeadTree)
 		if err != nil {
-			mapObj, err := maps.Map(ctx, binding.NewDeepTreeRequest(gitRepo.cachedHeadTree, c.store))
+			deepTree, err = binding.DeepTreeForTree(ctx, gitRepo.cachedHeadTree, c.store)
 			if err != nil {
 				return fmt.Errorf("failed to map HEAD deeptree for %s: %w", gitRepo.cachedHeadTree, err)
 			}
-			deepTree = mapObj.(*gitobjects.DeepTreeObject)
 		}
 
 		treeDir := casgit.NewDeepTreeDir(c.git, deepTree)
 		var scanErr error
 		res, scanErr = gitindex.ScanTree(ctx, workDir, treeDir, 64*1024)
+		// Sub-deeptree map targets could have been swept by GC; recreate from HEAD tree.
+		if scanErr != nil && entities.IsNotExist(scanErr) {
+			deepTree, err = binding.CreateDeepTree(gitRepo.cachedHeadTree, c.store)
+			if err == nil {
+				treeDir = casgit.NewDeepTreeDir(c.git, deepTree)
+				res, scanErr = gitindex.ScanTree(ctx, workDir, treeDir, 64*1024)
+			}
+		}
 		if scanErr != nil {
 			return fmt.Errorf("failed to scan tree for index restore: %w", scanErr)
 		}
@@ -215,9 +251,21 @@ func (c *SnapshotService) RestoreIndex(ctx context.Context, indexSnapHash entiti
 		}
 	}
 
-	snapObj, err := binding.FetchObject[binding.IndexSnapObject](ctx, c.store, indexSnapHash)
-	if err != nil {
-		return fmt.Errorf("failed to fetch IndexSnapObject %s: %w", indexSnapHash, err)
+	var snapObj *binding.IndexSnapObject
+	if indexSnapHash == binding.EmptyIndexSnapObject.Hash {
+		// EmptyIndexSnapObject is already in memory; check local store directly and re-seed without a remote fetch.
+		if !c.hasLocalObject(ctx, indexSnapHash) {
+			if putErr := c.store.PutObject(ctx, binding.EmptyIndexSnapObject.Hash, binding.EmptyIndexSnapContent); putErr != nil {
+				return fmt.Errorf("failed to put EmptyIndexSnapObject in store: %w", putErr)
+			}
+		}
+		snapObj = binding.EmptyIndexSnapObject
+	} else {
+		var err error
+		snapObj, err = binding.FetchObject[binding.IndexSnapObject](ctx, c.store, indexSnapHash)
+		if err != nil {
+			return fmt.Errorf("failed to fetch IndexSnapObject %s: %w", indexSnapHash, err)
+		}
 	}
 
 	if len(snapObj.Entries) > 0 {

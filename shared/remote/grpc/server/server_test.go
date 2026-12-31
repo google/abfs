@@ -422,3 +422,79 @@ func TestTokenValidator_SingleflightStampede(t *testing.T) {
 	// Verify the underlying validator was executed EXACTLY once
 	assert.Equal(t, 1, callCount)
 }
+
+type headerAuthenticator struct{}
+
+func (headerAuthenticator) Authenticate(ctx context.Context, md metadata.MD) (remote.User, bool, error) {
+	v := md.Get("x-test-user")
+	if len(v) == 0 {
+		return remote.User{}, false, nil
+	}
+	if v[0] == "" {
+		return remote.User{}, true, status.Error(codes.Unauthenticated, "empty user")
+	}
+	return remote.User{Email: v[0], Subject: "hdr-sub"}, true, nil
+}
+
+func TestNewGRPCServer_Authenticator(t *testing.T) {
+	oldValidator := tokenValidator
+	t.Cleanup(func() { tokenValidator = oldValidator })
+	tokenValidator = func(ctx context.Context, token string) (*idtoken.Payload, error) {
+		if token != "valid-token" {
+			return nil, fmt.Errorf("invalid token")
+		}
+		return &idtoken.Payload{
+			Claims:  map[string]interface{}{"email": "bearer@example.com", "email_verified": true},
+			Subject: "bearer-sub",
+		}, nil
+	}
+
+	_, err := NewGRPCServer(&GRPCServerOpts{
+		Server: &mockRemoteCloser{},
+		NewAuthenticator: func(o *GRPCServerOpts) (Authenticator, error) {
+			return nil, fmt.Errorf("needs auth")
+		},
+	})
+	require.ErrorContains(t, err, "needs auth")
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lis.Close() })
+	s, err := NewGRPCServer(&GRPCServerOpts{
+		Context:     t.Context(),
+		Server:      &mockRemoteCloser{},
+		AuthEnabled: true,
+		NewAuthenticator: func(o *GRPCServerOpts) (Authenticator, error) {
+			return headerAuthenticator{}, nil
+		},
+	})
+	require.NoError(t, err)
+	go func() { _ = s.Serve(lis) }()
+	t.Cleanup(s.GracefulStop)
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	client := pb.NewABFSClient(conn)
+
+	call := func(kv ...string) (*pb.WhoAmIReply, error) {
+		md := metadata.Pairs(append([]string{"client-version", "0.1.2"}, kv...)...)
+		return client.WhoAmI(metadata.NewOutgoingContext(t.Context(), md), &pb.WhoAmIRequest{})
+	}
+
+	// Handled by the authenticator, even with a valid bearer token.
+	resp, err := call("x-test-user", "hdr@example.com", "authorization", "Bearer valid-token")
+	require.NoError(t, err)
+	assert.Equal(t, "hdr@example.com", resp.Email)
+	assert.Equal(t, "hdr-sub", resp.Sub)
+
+	// A rejection by the authenticator does not fall back to the bearer token.
+	_, err = call("x-test-user", "", "authorization", "Bearer valid-token")
+	assert.Equal(t, codes.Unauthenticated, status.Code(err))
+
+	// Not handled: falls through to the bearer token check.
+	resp, err = call("authorization", "Bearer valid-token")
+	require.NoError(t, err)
+	assert.Equal(t, "bearer@example.com", resp.Email)
+	_, err = call()
+	assert.Equal(t, codes.Unauthenticated, status.Code(err))
+}

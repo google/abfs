@@ -40,7 +40,7 @@ func TestUpdateResultDataRace(t *testing.T) {
 			}, nil
 		},
 	}
-	s := newTapsPatch(snap, false, "")
+	s := newTapsPatch(snap, false, "", "")
 
 	// Populate the tracker with many directories and files to trigger a race.
 	// We want a mix of directories (handled synchronously in WalkFunc)

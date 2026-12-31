@@ -18,25 +18,49 @@ include makefiles/checks.mk
 include makefiles/version.mk
 include makefiles/destdir.mk
 
-VERSION_LDFLAGS := -X github.com/google/abfs/shared/version.version=$(VERSION)
+VERSION_LDFLAGS := -X github.com/google/abfs/shared/version.version=$(VERSION) \
+  -X github.com/google/abfs/shared/remote/servers/gcp.version=$(VERSION)
 
-# Optional: set EXPIRATION_EPOCH_SEC to build abfs binaries that expire at that
-# time (see `abfs expiration`). Empty means no expiration.
+.PHONY: all all-non-abfs abfs cacheman cacheman-static ninjago abfsbox abfs-wrap-no-cgo tap-no-cgo ninjago-no-cgo abfsbox-no-cgo casfs-mounter casfuse-mounter install install-dispatcher abfs-server abfs-standalone maybe-copy-license abfs-bazel-daemon abfs-bazel-daemon-no-cgo install-hooks abfs-resources rbetap rbetap-no-cgo test-version
 
-.PHONY: all all-non-abfs abfs build-abfs ninjago abfsbox abfs-wrap-no-cgo tap-no-cgo ninjago-no-cgo abfsbox-no-cgo casfs-mounter casfuse-mounter install install-client install-pusher install-server maybe-copy-license doc abfs-bazel-daemon abfs-bazel-daemon-no-cgo install-hooks abfs-resources rbetap rbetap-no-cgo abfs-rbe
-
-all: install-hooks abfs all-non-abfs
+all: install-hooks abfs all-non-abfs abfs-server
 	$(info )
+ifneq ($(BINDIR), )
+	$(info Installed versioned binaries in $(DESTDIR) and dispatcher in $(BINDIR)/abfs! Run 'abfs init' if this is your first time using abfs, otherwise run 'abfs cacheman restart'.)
+else
 	$(info Installed in $(DESTDIR)! Run 'abfs init' if this is your first time using abfs, otherwise run 'abfs cacheman restart'.)
+endif
 
-all-non-abfs: cacheman ninjago abfsbox abfs-wrap-no-cgo tap-no-cgo ninjago-no-cgo casfs-mounter casfuse-mounter abfsbox-no-cgo abfs-cmd-map-no-cgo abfs-bazel-daemon abfs-bazel-daemon-no-cgo abfs-resources rbetap-no-cgo abfs-rbe
+all-non-abfs: cacheman ninjago abfsbox abfs-wrap-no-cgo tap-no-cgo ninjago-no-cgo casfs-mounter casfuse-mounter abfsbox-no-cgo abfs-cmd-map-no-cgo abfs-bazel-daemon abfs-bazel-daemon-no-cgo abfs-resources rbetap-no-cgo
+
+install-dispatcher:
+ifneq ($(BINDIR), )
+	mkdir -p $(BINDIR)
+	sed -e "s|#LIB_PARENT_DIR#|$(LIB_PARENT_DIR)|g" scripts/abfs-dispatcher.sh > $(BINDIR)/abfs.tmp
+	chmod 755 $(BINDIR)/abfs.tmp
+	mv -f $(BINDIR)/abfs.tmp $(BINDIR)/abfs
+	ln -sfn abfs $(BINDIR)/ninjago
+	ln -sfn abfs $(BINDIR)/abfs-resources
+endif
+ifneq ($(BASH_COMPLETION_DIR), )
+	mkdir -p $(BASH_COMPLETION_DIR)
+	install -m 0644 scripts/abfs-bash-completion.sh $(BASH_COMPLETION_DIR)/abfs
+endif
 
 install-hooks:
-	@if [[ ! -f .git/hooks/pre-commit ]] || ! diff -q .git/hooks/pre-commit hooks/pre-commit; then \
+	@# Use the common git dir, which also works in submodules and worktrees.
+	@# Without .git here (e.g. a source tarball), there's nothing to do, even
+	@# if a parent directory is a git repo.
+	@set -e; \
+	if [ ! -e .git ] || ! git_dir="$$(git rev-parse --git-common-dir 2>/dev/null)"; then \
+		exit 0; \
+	fi; \
+	hooks_dir="$$git_dir/hooks"; \
+	if [[ ! -f "$$hooks_dir/pre-commit" ]] || ! diff -q "$$hooks_dir/pre-commit" hooks/pre-commit; then \
 		echo "Updating pre-commit hooks..."; \
-		mkdir -p .git/hooks; \
-		cp hooks/pre-commit .git/hooks/.; \
-		chmod +x .git/hooks/pre-commit; \
+		mkdir -p "$$hooks_dir"; \
+		cp hooks/pre-commit "$$hooks_dir/."; \
+		chmod +x "$$hooks_dir/pre-commit"; \
 	fi
 
 maybe-copy-license:
@@ -44,87 +68,75 @@ maybe-copy-license:
 		cp LICENSE cmd/abfs/license/LICENSE; \
 	fi
 
-cacheman: shared/cacheman/cmd/cacheman/cacheman.go
-	go install -ldflags="$(VERSION_LDFLAGS)" shared/cacheman/cmd/cacheman/cacheman.go
+cacheman:
+	go install -ldflags="$(VERSION_LDFLAGS)" ./shared/cacheman/cmd/cacheman
 
 MUSL_CC ?= $(shell which musl-gcc 2>/dev/null || echo musl-gcc)
 
 cacheman-static:
 	@if ! command -v $(MUSL_CC) >/dev/null 2>&1; then 		echo "ERROR: $(MUSL_CC) not found. Please install musl-tools ('sudo apt install musl-tools') or specify MUSL_CC=/path/to/musl-gcc"; 		exit 1; 	fi
-	CC=$(MUSL_CC) CGO_ENABLED=1 go build -ldflags="$(VERSION_LDFLAGS) -linkmode external -extldflags '-static' -s -w" 	  -o $(DESTDIR)/cacheman shared/cacheman/cmd/cacheman/cacheman.go
+	CC=$(MUSL_CC) CGO_ENABLED=1 go build -ldflags="$(VERSION_LDFLAGS) -linkmode external -extldflags '-static' -s -w" 	  -o $(DESTDIR)/cacheman ./shared/cacheman/cmd/cacheman
 
-# This rule is the can-do-it-all binary
-abfs: maybe-copy-license
-	go install -ldflags="$(VERSION_LDFLAGS) -X github.com/google/abfs/shared/version.expiration=$(EXPIRATION_EPOCH_SEC)" \
-	  cmd/abfs/abfs.go
+# This is the multi-version friendly rule.
+abfs: maybe-copy-license install-dispatcher
+	go install -ldflags="$(VERSION_LDFLAGS)" ./cmd/abfs
 
-abfs-client: maybe-copy-license
-	go install -ldflags="-X github.com/google/abfs/shared/version.version=$(VERSION)-client \
-	  -X github.com/google/abfs/shared/version.expiration=$(EXPIRATION_EPOCH_SEC) \
-	  -X github.com/google/abfs/shared/instance.forceFlavor=abfs.client" \
-	  cmd/abfs/abfs.go
+# Standalone abfs binary installed directly into $(BINDIR), without the
+# versioned abfs-<X.Y> layout or dispatcher script.
+abfs-standalone: maybe-copy-license
+	mkdir -p $(BINDIR)
+	go build -ldflags="$(VERSION_LDFLAGS)" \
+	  -o $(BINDIR)/abfs ./cmd/abfs
 
-abfs-pusher: maybe-copy-license
-	go install -ldflags="-X github.com/google/abfs/shared/version.version=$(VERSION)-pusher \
-	  -X github.com/google/abfs/shared/version.expiration=$(EXPIRATION_EPOCH_SEC) \
-	  -X github.com/google/abfs/shared/instance.forceFlavor=abfs.pusher" \
-	  cmd/abfs/abfs.go
+abfs-server: maybe-copy-license
+	mkdir -p $(BINDIR)
+	go build -ldflags="$(VERSION_LDFLAGS)" \
+	  -o $(BINDIR)/abfs-server ./cmd/abfs-server
 
-build-abfs: maybe-copy-license
-	go build -ldflags="$(VERSION_LDFLAGS)" cmd/abfs/abfs.go
-
-build-abfs-dbg: maybe-copy-license
-	$(info NOTE: It is recommended to 'export GODEBUG=asyncpreemptoff=1')
-	go build -gcflags=all="-N -l" -ldflags="$(VERSION_LDFLAGS)" cmd/abfs/abfs.go
-
-ninjago:
+ninjago: install-dispatcher
 #ninjago has its own version concept so we don't pass the VERSION_LDFLAGS
 	go install -ldflags="-X github.com/google/abfs/shared/instance.forceFlavor=abfs.ninjago" \
-	  cmd/ninjago/ninjago.go
+	  ./cmd/ninjago
 
 abfsbox:
 	go build -ldflags="$(VERSION_LDFLAGS) -X github.com/google/abfs/shared/instance.forceFlavor=abfs.abfsbox" \
-	  -o $(DESTDIR)/abfsbox cmd/abfsbox/*.go
+	  -o $(DESTDIR)/abfsbox ./cmd/abfsbox
 
 abfs-bazel-daemon:
 	go build -ldflags="$(VERSION_LDFLAGS) -X github.com/google/abfs/shared/instance.forceFlavor=abfs.bazel-daemon" \
-	  -o $(DESTDIR)/abfs-bazel-daemon cmd/abfs-bazel-daemon/abfs-bazel-daemon.go
+	  -o $(DESTDIR)/abfs-bazel-daemon ./cmd/abfs-bazel-daemon
 
 abfs-wrap-no-cgo:
 	CGO_ENABLED=0 go build -ldflags="$(VERSION_LDFLAGS) -X github.com/google/abfs/shared/instance.forceFlavor=abfs.wrap" \
-	  -o $(DESTDIR)/abfs-wrap-no-cgo cmd/abfs-wrap/abfs-wrap.go
+	  -o $(DESTDIR)/abfs-wrap-no-cgo ./cmd/abfs-wrap
 
 tap-no-cgo:
 	CGO_ENABLED=0 go build -ldflags="$(VERSION_LDFLAGS) -X github.com/google/abfs/shared/instance.forceFlavor=abfs.tap" \
-	  -o $(DESTDIR)/tap-no-cgo cmd/tap/tap.go
+	  -o $(DESTDIR)/tap-no-cgo ./cmd/tap
 
 rbetap:
 	go build -ldflags="$(VERSION_LDFLAGS) -X github.com/google/abfs/shared/instance.forceFlavor=abfs.rbetap" \
-	  -o $(DESTDIR)/rbetap cmd/rbetap/main.go
+	  -o $(DESTDIR)/rbetap ./cmd/rbetap
 
 rbetap-no-cgo:
 	CGO_ENABLED=0 go build -ldflags="$(VERSION_LDFLAGS) -X github.com/google/abfs/shared/instance.forceFlavor=abfs.rbetap" \
-	  -o $(DESTDIR)/rbetap-no-cgo cmd/rbetap/main.go
-
-abfs-rbe:
-	go build -ldflags="$(VERSION_LDFLAGS) -X github.com/google/abfs/shared/instance.forceFlavor=abfs.rbe" \
-	  -o $(DESTDIR)/abfs-rbe ./integration/rbe/*.go
+	  -o $(DESTDIR)/rbetap-no-cgo ./cmd/rbetap
 
 ninjago-no-cgo:
 	CGO_ENABLED=0 go build -ldflags="-X github.com/google/abfs/shared/instance.forceFlavor=abfs.ninjago" \
-	  -o $(DESTDIR)/ninjago-no-cgo cmd/ninjago/ninjago.go
+	  -o $(DESTDIR)/ninjago-no-cgo ./cmd/ninjago
 
 abfsbox-no-cgo:
 	CGO_ENABLED=0 go build -ldflags="$(VERSION_LDFLAGS) -X github.com/google/abfs/shared/instance.forceFlavor=abfs.abfsbox" \
-	  -o $(DESTDIR)/abfsbox-no-cgo cmd/abfsbox/*.go
+	  -o $(DESTDIR)/abfsbox-no-cgo ./cmd/abfsbox
 
 abfs-cmd-map-no-cgo:
 	CGO_ENABLED=0 go build -ldflags="$(VERSION_LDFLAGS) -X github.com/google/abfs/shared/instance.forceFlavor=abfs.cmd-map" \
-	  -o $(DESTDIR)/abfs-cmd-map-no-cgo cmd/abfs-cmd-map/abfs-cmd-map.go
+	  -o $(DESTDIR)/abfs-cmd-map-no-cgo ./cmd/abfs-cmd-map
 
 abfs-bazel-daemon-no-cgo:
 	CGO_ENABLED=0 go build -ldflags="$(VERSION_LDFLAGS) -X github.com/google/abfs/shared/instance.forceFlavor=abfs.bazel-daemon" \
-	  -o $(DESTDIR)/abfs-bazel-daemon-no-cgo cmd/abfs-bazel-daemon/abfs-bazel-daemon.go
+	  -o $(DESTDIR)/abfs-bazel-daemon-no-cgo ./cmd/abfs-bazel-daemon
 
 # Set SKIP_SETCAP=1 to skip granting permissions for binaries (e.g. when building as part of a
 # package).
@@ -145,7 +157,7 @@ fi
 endef
 
 casfs-mounter:
-	go install -ldflags="$(VERSION_LDFLAGS)" cmd/casfs-mounter/casfs-mounter.go
+	go install -ldflags="$(VERSION_LDFLAGS)" ./cmd/casfs-mounter
 ifeq ($(SKIP_SETCAP), )
 	$(check-setcap)
 	@"$(GETCAP)" $(DESTDIR)/casfs-mounter | grep --quiet --ignore-case "cap_sys_admin=ep" || \
@@ -154,7 +166,7 @@ ifeq ($(SKIP_SETCAP), )
 endif
 
 casfuse-mounter:
-	go install -ldflags="$(VERSION_LDFLAGS)" cmd/casfuse-mounter/casfuse-mounter.go
+	go install -ldflags="$(VERSION_LDFLAGS)" ./cmd/casfuse-mounter
 ifeq ($(SKIP_SETCAP), )
 	$(check-setcap)
 	@"$(GETCAP)" $(DESTDIR)/casfuse-mounter | grep --quiet --ignore-case "cap_sys_resource=ep" || \
@@ -162,8 +174,8 @@ ifeq ($(SKIP_SETCAP), )
 		sudo "$(SETCAP)" CAP_SYS_RESOURCE+ep $(DESTDIR)/casfuse-mounter)
 endif
 
-abfs-resources:
-	go install cmd/abfs-resources/abfs-resources.go
+abfs-resources: install-dispatcher
+	go install ./cmd/abfs-resources
 ifeq ($(SKIP_SETCAP), )
 	$(check-setcap)
 	@"$(GETCAP)" $(DESTDIR)/abfs-resources | grep --quiet --ignore-case "cap_dac_override,cap_syslog=ep" || \
@@ -173,22 +185,21 @@ endif
 
 install: all
 
-# Client uses all binaries.
-install-client: abfs-client all-non-abfs
-
-# Pusher only uses abfs binary
-install-pusher: abfs-pusher
-
-# Server only uses abfs binary
-install-server: abfs
+test-version:
+	makefiles/tests/get_version_test.sh
 
 clean:
-	rm -f $(DESTDIR)/abfs \
+	rm -f $(BINDIR)/abfs $(DESTDIR)/abfs $(BINDIR)/abfs-server $(DESTDIR)/abfs-server \
+	$(DESTDIR)/cacheman $(BINDIR)/abfs-resources $(DESTDIR)/abfs-resources \
 	$(DESTDIR)/casfs-mounter $(DESTDIR)/casfuse-mounter \
 	$(DESTDIR)/tap-no-cgo \
 	$(DESTDIR)/abfsbox $(DESTDIR)/abfsbox-no-cgo \
-	$(DESTDIR)/ninjago $(DESTDIR)/ninjago-no-cgo \
+	$(BINDIR)/ninjago $(DESTDIR)/ninjago $(DESTDIR)/ninjago-no-cgo \
 	$(DESTDIR)/abfs-wrap-no-cgo $(DESTDIR)/abfs-cmd-map-no-cgo \
 	$(DESTDIR)/abfs-bazel-daemon $(DESTDIR)/abfs-bazel-daemon-no-cgo \
-	$(DESTDIR)/abfs-rbe $(DESTDIR)/cacheman $(DESTDIR)/abfs-resources \
 	$(DESTDIR)/rbetap $(DESTDIR)/rbetap-no-cgo
+	rmdir --ignore-fail-on-non-empty $(DESTDIR) $(LIBDIR)/abfs-$(MAJOR_MINOR_VER) 2>/dev/null || true
+
+# Optional targets kept in makefiles/*.google.mk (Debian packaging and release
+# tooling). Included last so they never become the default goal.
+-include $(wildcard makefiles/*.google.mk)

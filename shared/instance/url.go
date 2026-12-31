@@ -15,6 +15,7 @@
 package instance
 
 import (
+	"net"
 	"net/url"
 	"path"
 	"strings"
@@ -49,6 +50,24 @@ func MaybeRemoveScheme(in string) string {
 	parsed.Scheme = ""
 
 	return path.Clean(strings.TrimPrefix(parsed.String(), "//"))
+}
+
+// DialAddress converts a remote server given as a URL (e.g. "https://host:443/"),
+// the form HTTPS proxies and tunnels use, into the host:port form gRPC dials.
+// Anything else, such as host:port or a gRPC target like dns:///host:443, is
+// returned unchanged.
+func DialAddress(server string) string {
+	u, err := url.Parse(server)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return server
+	}
+	if u.Port() != "" {
+		return u.Host
+	}
+	if u.Scheme == "http" {
+		return net.JoinHostPort(u.Hostname(), "80")
+	}
+	return net.JoinHostPort(u.Hostname(), "443")
 }
 
 // Adds a scheme to input URL if one does not exist.

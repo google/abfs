@@ -52,6 +52,7 @@ func (c *testClientCmd) subcommands() []cmd.ABFSCmd {
 		NewPutRefCmd(c),
 		NewGetRefCmd(c),
 		NewSearchRefCmd(c),
+		NewDeepTreeCmd(c),
 		NewHealthCheckCmd(c),
 		NewWhoAmICmd(c),
 	}

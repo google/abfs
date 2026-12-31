@@ -16,7 +16,9 @@ package entities
 
 import (
 	"context"
+	"errors"
 	"io"
+	"os"
 
 	"github.com/google/abfs/cas/cas"
 )
@@ -46,10 +48,18 @@ type MapStore interface {
 	AddMapResult(ctx context.Context, from, to Hash) error
 }
 
+// DeepTreeGenerator is an optional interface implemented by stores that can
+// request on-demand server-side DeepTree generation for a tree hash.
+type DeepTreeGenerator interface {
+	DeepTree(ctx context.Context, tree Hash) (Hash, error)
+}
+
 type RefStore interface {
-	GetRefs(server string, project string, refs []string) ([]Hash, error)
-	SearchRefs(server string, project string, refPrefix string, limit int) ([]ProjectRefHash, error)
-	PutRefs(server string, project string, refs []RefHash) error
+	GetRefs(ctx context.Context, server string, project string, refs []string) ([]Hash, error)
+	SearchRefs(ctx context.Context, server string, project string, refPrefix string, limit int) ([]ProjectRefHash, error)
+	PutRefs(ctx context.Context, server string, project string, refs []RefHash) error
+	XchgRef(ctx context.Context, server string, project string, ref string, desired Hash, current Hash) error
+	XchgRefs(ctx context.Context, server string, project string, refs []RefXchg) error
 }
 
 type CASStore interface {
@@ -59,12 +69,9 @@ type CASStore interface {
 	RefStore
 	io.Closer
 	CAS() cas.Store
-	// TODO: Optimize keep alive: change the interface to keys []entities.Hash
-	KeepAlive(ctx context.Context, key Hash) error
-	// IsObjectRemote is for both objects and blobs.
-	// It will firstly check the remote attribute if the object is in the local cache.
-	// If it's not, it will then check if it's on the remote server by requesting the header.
-	IsObjectRemote(ctx context.Context, key Hash) (bool, error)
+	// IsObjectLocalOnly reports whether an object or blob exists in the local cache
+	// and is not marked Remote.
+	IsObjectLocalOnly(ctx context.Context, key Hash) (bool, error)
 	StartGC(ctx context.Context) error
 	HealthCheck() error
 }
@@ -80,7 +87,8 @@ func FirstError(errs ...error) error {
 
 func CloseErrCheck(c io.Closer, err *error) {
 	closeErr := c.Close()
-	if closeErr == nil || *err != nil {
+	// Ignore os.ErrClosed so both callers and callees can safely defer closing the same resource.
+	if closeErr == nil || errors.Is(closeErr, os.ErrClosed) || *err != nil {
 		return
 	}
 	*err = closeErr

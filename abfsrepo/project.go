@@ -78,6 +78,59 @@ func (r *Repo) projectRevision(p *manifest.Project) (string, error) {
 	return revision, nil
 }
 
+func (r *Repo) projectTrackingBranch(project *manifest.Project, remote *manifest.Remote, revision string) string {
+	var defaultRev, remoteRev string
+	if r.flatMan != nil && r.flatMan.Default != nil {
+		defaultRev = r.flatMan.Default.Revision
+	}
+	if remote != nil {
+		remoteRev = remote.Revision
+	}
+	var upstream, destBranch string
+	if project != nil {
+		upstream = project.Upstream
+		destBranch = project.DestBranch
+	}
+	for _, b := range []string{revision, upstream, destBranch, remoteRev, defaultRev, r.manifestBranch} {
+		if strings.HasPrefix(b, "refs/tags/") {
+			continue
+		}
+		b = strings.TrimPrefix(b, "refs/heads/")
+		if b != "" && b != "HEAD" && !strings.HasPrefix(b, "refs/") && !entities.IsHash(b) {
+			return b
+		}
+	}
+	return ""
+}
+
+func (r *Repo) projectTrackingRefs(project *manifest.Project, remote *manifest.Remote, remoteName, revision string) []string {
+	var trackingRefs []string
+	if entities.IsHash(revision) {
+		var defaultRev, remoteRev string
+		if r.flatMan != nil && r.flatMan.Default != nil {
+			defaultRev = r.flatMan.Default.Revision
+		}
+		if remote != nil {
+			remoteRev = remote.Revision
+		}
+		var upstream, destBranch string
+		if project != nil {
+			upstream = project.Upstream
+			destBranch = project.DestBranch
+		}
+		for _, b := range []string{defaultRev, remoteRev, upstream, destBranch} {
+			b = strings.TrimPrefix(b, "refs/heads/")
+			if b != "" && b != "HEAD" && !strings.HasPrefix(b, "refs/") && !entities.IsHash(b) {
+				trackingRefs = append(trackingRefs, fmt.Sprintf("refs/remotes/%s/%s", remoteName, b))
+			}
+		}
+	}
+	if mBranch := strings.TrimPrefix(r.manifestBranch, "refs/heads/"); mBranch != "" && mBranch != "HEAD" && !strings.HasPrefix(mBranch, "refs/") && !entities.IsHash(mBranch) {
+		trackingRefs = append(trackingRefs, fmt.Sprintf("refs/remotes/m/%s", mBranch))
+	}
+	return trackingRefs
+}
+
 func (r *Repo) cloneProject(ctx context.Context, project *manifest.Project, opts SyncOpts) error {
 	projectPath := path.Join(r.repoRoot, project.GetPath())
 
@@ -113,17 +166,22 @@ func (r *Repo) cloneProject(ctx context.Context, project *manifest.Project, opts
 	// If the project's git directory already exists, this is a re-sync; update
 	// the existing project rather than re-cloning it.
 	if _, err := os.Stat(gitDir); err == nil {
-		return r.updateProject(ctx, project, projectPath, gitDir, objDir, remoteName, revision, opts)
+		return r.updateProject(ctx, project, remote, projectPath, gitDir, objDir, remoteName, revision, opts)
 	} else if !entities.IsNotExist(err) {
 		return fmt.Errorf("cannot stat git dir %s: %w", gitDir, err)
 	}
+
+	trackingBranch := r.projectTrackingBranch(project, remote, revision)
+	trackingRefs := r.projectTrackingRefs(project, remote, remoteName, revision)
 
 	var cloneBranch string
 	var cloneCommit entities.Hash
 	if entities.IsHash(revision) {
 		cloneCommit = entities.NewHash(revision)
+		cloneBranch = trackingBranch
 	} else {
-		cloneBranch = revision
+		cloneBranch = strings.TrimPrefix(revision, "refs/heads/")
+		cloneBranch = strings.TrimPrefix(cloneBranch, "refs/tags/")
 	}
 	err = r.Git.Clone(ctx, casgit.CloneOptions{
 		RemoteRepo:       projectURL.String(),
@@ -132,6 +190,7 @@ func (r *Repo) cloneProject(ctx context.Context, project *manifest.Project, opts
 		ObjectsDir:       objDir,
 		Origin:           remoteName,
 		Branch:           cloneBranch,
+		TrackingRefs:     trackingRefs,
 		Commit:           cloneCommit,
 		PrefetchIndices:  r.PrefetchIndices,
 		PrefetchSymlinks: r.PrefetchSymlinks,
@@ -161,16 +220,8 @@ func (r *Repo) cloneProject(ctx context.Context, project *manifest.Project, opts
 		}
 	}
 
-	if err := r.symlink(gitDir, filepath.Join(projectPath, ".git"), true); err != nil {
+	if err := r.ensureGitSymlinks(projectPath, gitDir, objDir); err != nil {
 		return err
-	}
-
-	if _, err := os.Stat(objDir); err == nil {
-		if err := r.symlink(objDir, filepath.Join(gitDir, "objects"), true); err != nil {
-			return err
-		}
-	} else if !entities.IsNotExist(err) {
-		return fmt.Errorf("failed to stat objects dir %s: %w", objDir, err)
 	}
 
 	//TODO: LFS
@@ -254,9 +305,8 @@ func (r *Repo) tryOptimizedFallback(ctx context.Context, project *manifest.Proje
 	}
 
 	// Ensure worktree and symlinks are configured so git checkout FETCH_HEAD works into projectPath
-	_ = r.symlink(gitDir, filepath.Join(projectPath, ".git"), true)
-	if _, statErr := os.Stat(objDir); statErr == nil {
-		_ = r.symlink(objDir, filepath.Join(gitDir, "objects"), true)
+	if err := r.ensureGitSymlinks(projectPath, gitDir, objDir); err != nil {
+		return fmt.Errorf("configuring git symlinks: %w", err)
 	}
 	_ = r.shellGit.AddConfig(gitDir, "core.worktree", projectPath)
 
@@ -302,7 +352,11 @@ func (r *Repo) updateManifest(ctx context.Context, fallbackToGit bool) error {
 	objDir := path.Join(gitDir, "objects")
 	// origin should be the remote name because manifest itself couldn't specify remote name
 	gitRepo := casgit.NewGitRepo(r.Git, r.manifestsDir, gitDir, objDir)
-	err := r.updateGitRepo(ctx, gitRepo, "manifests", r.manifestsDir, gitDir, objDir, "origin", r.manifestBranch, SyncOpts{})
+	trackingBranch := strings.TrimPrefix(r.manifestBranch, "refs/heads/")
+	if strings.HasPrefix(trackingBranch, "refs/tags/") || entities.IsHash(trackingBranch) || trackingBranch == "HEAD" {
+		trackingBranch = ""
+	}
+	err := r.updateGitRepo(ctx, gitRepo, "manifests", r.manifestsDir, gitDir, objDir, "origin", r.manifestBranch, trackingBranch, nil, SyncOpts{})
 	if err != nil && fallbackToGit {
 		log.Printf("ABFS update for manifests failed (%v), falling back to git...", err)
 		if fetchErr := r.shellGit.Fetch(gitDir); fetchErr != nil {
@@ -313,11 +367,25 @@ func (r *Repo) updateManifest(ctx context.Context, fallbackToGit bool) error {
 	return err
 }
 
-func (r *Repo) updateProject(ctx context.Context, project *manifest.Project, workDir, gitDir, objDir, remoteName, revision string, opts SyncOpts) error {
+func (r *Repo) updateProject(ctx context.Context, project *manifest.Project, remote *manifest.Remote, workDir, gitDir, objDir, remoteName, revision string, opts SyncOpts) error {
+	gitObjects := filepath.Join(gitDir, "objects")
+	if info, statErr := os.Lstat(gitObjects); statErr == nil && info.IsDir() {
+		if err := r.setExcluded(gitObjects, true); err != nil {
+			return fmt.Errorf("excluding %s: %w", gitObjects, err)
+		}
+		objDir = gitObjects
+	} else if statErr != nil && !entities.IsNotExist(statErr) {
+		return statErr
+	}
 	gitRepo := casgit.NewGitRepo(r.Git, workDir, gitDir, objDir)
-	err := r.updateGitRepo(ctx, gitRepo, project.Name, workDir, gitDir, objDir, remoteName, revision, opts)
+	trackingBranch := r.projectTrackingBranch(project, remote, revision)
+	trackingRefs := r.projectTrackingRefs(project, remote, remoteName, revision)
+	err := r.updateGitRepo(ctx, gitRepo, project.Name, workDir, gitDir, objDir, remoteName, revision, trackingBranch, trackingRefs, opts)
 	if err != nil && opts.FallbackToGit {
 		log.Printf("ABFS update for %s failed (%v), falling back to git...", project.Name, err)
+		if symErr := r.ensureGitSymlinks(workDir, gitDir, objDir); symErr != nil {
+			return symErr
+		}
 		if fetchErr := r.shellGit.Fetch(gitDir); fetchErr != nil {
 			log.Printf("Warning: git fetch fallback for %s failed: %v", project.Name, fetchErr)
 		}
@@ -326,20 +394,43 @@ func (r *Repo) updateProject(ctx context.Context, project *manifest.Project, wor
 	return err
 }
 
-func (r *Repo) updateGitRepo(ctx context.Context, gitRepo *casgit.GitRepo, projectName, workDir, gitDir, objDir, remoteName, revision string, opts SyncOpts) error {
+func (r *Repo) updateGitRepo(ctx context.Context, gitRepo *casgit.GitRepo, projectName, workDir, gitDir, objDir, remoteName, revision, trackingBranch string, trackingRefs []string, opts SyncOpts) error {
 	if err := gitRepo.Load(); err != nil {
 		return fmt.Errorf("failed to load git repo: %w", err)
 	}
 
+	if trackingBranch != "" {
+		fetchKey := fmt.Sprintf("remote.%s.fetch", remoteName)
+		wildcardSpec := fmt.Sprintf("refs/heads/*:refs/remotes/%s/*", remoteName)
+		if specs, err := gitRepo.GetAllConfig(fetchKey); err == nil && len(specs) == 1 && strings.TrimPrefix(specs[0], "+") == wildcardSpec {
+			singleSpec := fmt.Sprintf("refs/heads/%s:refs/remotes/%s/%s", trackingBranch, remoteName, trackingBranch)
+			if err := gitRepo.SetConfig(fetchKey, singleSpec); err != nil {
+				log.Printf("warning: failed to update %s for %s: %v", fetchKey, projectName, err)
+			}
+		}
+	}
+
+	fetchOpts := casgit.FetchOptions{
+		Remote:       remoteName,
+		TrackingRefs: trackingRefs,
+		GitDir:       gitDir,
+		ObjectDir:    objDir,
+		NoTags:       true,
+		Quiet:        true,
+	}
+	if entities.IsHash(revision) {
+		fetchOpts.Commit = entities.NewHash(revision)
+	} else if strings.HasPrefix(revision, "refs/tags/") {
+		tag := strings.TrimPrefix(revision, "refs/tags/")
+		fetchOpts.RefSpecs = []string{fmt.Sprintf("+refs/tags/%s:refs/tags/%s", tag, tag)}
+	} else {
+		branch := strings.TrimPrefix(revision, "refs/heads/")
+		fetchOpts.RefSpecs = []string{fmt.Sprintf("+refs/heads/%s:refs/remotes/%s/%s", branch, remoteName, branch)}
+	}
+
 	fetch := &casgit.GitFetch{
-		FetchOptions: casgit.FetchOptions{
-			Remote:    remoteName,
-			GitDir:    gitDir,
-			ObjectDir: objDir,
-			NoTags:    true,
-			Quiet:     true,
-		},
-		GitRepo: gitRepo,
+		FetchOptions: fetchOpts,
+		GitRepo:      gitRepo,
 	}
 
 	if err := fetch.Fetch(ctx); err != nil {
@@ -347,11 +438,12 @@ func (r *Repo) updateGitRepo(ctx context.Context, gitRepo *casgit.GitRepo, proje
 	}
 
 	if !entities.IsHash(revision) {
-		if strings.HasPrefix(revision, "refs") {
+		if strings.HasPrefix(revision, "refs/tags/") {
+			revision = fmt.Sprintf("refs/tags/%s", strings.TrimPrefix(revision, "refs/tags/"))
+		} else {
 			revision = strings.TrimPrefix(revision, "refs/heads/")
-			revision = strings.TrimPrefix(revision, "refs/tags/")
+			revision = fmt.Sprintf("refs/remotes/%s/%s", remoteName, revision)
 		}
-		revision = fmt.Sprintf("refs/remotes/%s/%s", remoteName, revision)
 	}
 
 	localCommits := []string{}
@@ -377,6 +469,21 @@ func (r *Repo) updateGitRepo(ctx context.Context, gitRepo *casgit.GitRepo, proje
 		return fmt.Errorf("project %s contains uncommitted changes", projectName)
 	}
 
+	if localBranchName != "" && len(localCommits) > 0 {
+		baseCommit, err := gitRepo.RevParse(localCommits[0] + "^")
+		if err == nil {
+			revCommit, err := gitRepo.RevParse(revision)
+			if err == nil && baseCommit == revCommit {
+				// Upstream has no new commits, keep local branch and local commits as-is.
+				return r.ensureGitSymlinks(workDir, gitDir, objDir)
+			}
+		}
+
+		if !opts.Rebase {
+			return fmt.Errorf("branch %s has %d local commits and is behind %s; use --rebase to rebase or fix manually", localBranchName, len(localCommits), revision)
+		}
+	}
+
 	checkout := &casgit.GitCheckout{
 		CheckoutOptions: casgit.CheckoutOptions{
 			Target:    revision,
@@ -394,20 +501,9 @@ func (r *Repo) updateGitRepo(ctx context.Context, gitRepo *casgit.GitRepo, proje
 		return fmt.Errorf("failed to checkout project %s at %s: %w", projectName, revision, err)
 	}
 
-	// Ensure the .git and objects symlinks are still in place (idempotent).
-	tuple := [][]string{
-		{gitDir, filepath.Join(workDir, ".git")},
-		{objDir, filepath.Join(gitDir, "objects")},
-	}
-	for _, t := range tuple {
-		target, path := t[0], t[1]
-		if _, err := os.Lstat(path); err != nil && !entities.IsNotExist(err) {
-			return err
-		} else if entities.IsNotExist(err) {
-			if err := r.symlink(target, path, true); err != nil {
-				return err
-			}
-		}
+	// Ensure the .git and objects symlinks are in place and excluded (idempotent).
+	if err := r.ensureGitSymlinks(workDir, gitDir, objDir); err != nil {
+		return err
 	}
 
 	if localBranchName != "" {
@@ -458,12 +554,30 @@ func (r *Repo) linkShareableDir(project *manifest.Project) error {
 			return err
 		}
 
+		if dir == "objects" {
+			info, err := os.Lstat(newPath)
+			if err != nil && !entities.IsNotExist(err) {
+				return err
+			}
+			if err == nil && info.IsDir() {
+				if err := r.setExcluded(newPath, true); err != nil {
+					return fmt.Errorf("excluding %s: %w", newPath, err)
+				}
+				continue
+			}
+		}
+
 		rel, err := filepath.Rel(filepath.Dir(newPath), old)
 		if err != nil {
 			return err
 		}
 
 		if existing, err := os.Readlink(newPath); err == nil && existing == rel {
+			if dir == "objects" {
+				if err := r.setExcluded(newPath, true); err != nil {
+					return fmt.Errorf("excluding %s: %w", newPath, err)
+				}
+			}
 			continue
 		}
 
@@ -472,6 +586,11 @@ func (r *Repo) linkShareableDir(project *manifest.Project) error {
 		}
 		if err := os.Symlink(rel, newPath); err != nil {
 			return err
+		}
+		if dir == "objects" {
+			if err := r.setExcluded(newPath, true); err != nil {
+				return fmt.Errorf("excluding %s: %w", newPath, err)
+			}
 		}
 	}
 	return nil
@@ -517,6 +636,49 @@ func (r *Repo) copyFiles(project *manifest.Project) error {
 	return nil
 }
 
+func (r *Repo) ensureGitSymlinks(workDir, gitDir, objDir string) error {
+	dotGit := filepath.Join(workDir, ".git")
+	if filepath.Clean(gitDir) != filepath.Clean(dotGit) {
+		info, err := os.Lstat(dotGit)
+		if err != nil && !entities.IsNotExist(err) {
+			return err
+		}
+		if err == nil && info.IsDir() {
+			if err := r.setExcluded(dotGit, true); err != nil {
+				return fmt.Errorf("excluding %s: %w", dotGit, err)
+			}
+		} else if err := r.symlink(gitDir, dotGit, true); err != nil {
+			return err
+		}
+	}
+	gitObjects := filepath.Join(gitDir, "objects")
+	if filepath.Clean(objDir) != filepath.Clean(gitObjects) {
+		info, err := os.Lstat(gitObjects)
+		if err != nil && !entities.IsNotExist(err) {
+			return err
+		}
+		if err == nil && info.IsDir() {
+			if err := r.setExcluded(gitObjects, true); err != nil {
+				return fmt.Errorf("excluding %s: %w", gitObjects, err)
+			}
+		} else if _, err := os.Stat(objDir); err == nil {
+			if err := r.symlink(objDir, gitObjects, true); err != nil {
+				return err
+			}
+		} else if !entities.IsNotExist(err) {
+			return fmt.Errorf("stat objects dir: %w", err)
+		}
+	}
+	return nil
+}
+
+func (r *Repo) setExcluded(path string, excluded bool) error {
+	if r.CASFS != nil {
+		return r.CASFS.SetExcluded(path, excluded)
+	}
+	return bindcas.SetExcluded(path, excluded)
+}
+
 func (r *Repo) symlink(target, path string, exclude bool) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
@@ -524,30 +686,58 @@ func (r *Repo) symlink(target, path string, exclude bool) error {
 	if !filepath.IsAbs(target) {
 		target = filepath.Join(r.repoRoot, target)
 	}
-	rel, err := filepath.Rel(filepath.Dir(path), target)
+	absTarget, err := filepath.Abs(target)
 	if err != nil {
 		return err
 	}
-	if existing, err := os.Readlink(path); err == nil {
-		if existing == rel {
-			return nil
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	if absTarget == absPath {
+		if exclude {
+			if err := r.setExcluded(path, true); err != nil {
+				return fmt.Errorf("excluding %s: %w", path, err)
+			}
 		}
+		return nil
+	}
+	rel, err := filepath.Rel(filepath.Dir(absPath), absTarget)
+	if err != nil {
+		return err
+	}
+	if info, err := os.Lstat(path); err == nil {
+		if info.IsDir() {
+			return fmt.Errorf("cannot replace directory %s with symlink to %s: %w", path, target, entities.ErrEntryADirectory)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			existing, rerr := os.Readlink(path)
+			if rerr != nil {
+				return rerr
+			}
+			if existing == rel {
+				if exclude {
+					if err := r.setExcluded(path, true); err != nil {
+						return fmt.Errorf("excluding %s: %w", path, err)
+					}
+				}
+				return nil
+			}
+		}
+		// path exists as a non-directory entry; remove it so we can replace it.
 		if err := os.Remove(path); err != nil {
 			return err
 		}
 	} else if !entities.IsNotExist(err) {
-		// path exists but is not a symlink; remove it so we can replace it.
-		if err := os.Remove(path); err != nil {
-			return err
-		}
+		return err
 	}
 
 	if err := os.Symlink(rel, path); err != nil {
 		return err
 	}
 	if exclude {
-		if err := bindcas.SetExcluded(path, true); err != nil {
-			return fmt.Errorf("failed to exclude file %s: %w", path, err)
+		if err := r.setExcluded(path, true); err != nil {
+			return fmt.Errorf("excluding %s: %w", path, err)
 		}
 	}
 	return nil

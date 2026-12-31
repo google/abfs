@@ -16,11 +16,15 @@ package cacheman
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"os"
 	"time"
 
 	"github.com/spf13/pflag"
 
+	"github.com/google/abfs/shared/cacheman/protocol"
 	"github.com/google/abfs/shared/cmd"
 	"github.com/google/abfs/shared/cmd/clierr"
 )
@@ -30,8 +34,11 @@ var errNotTried = errors.New("not tried yet")
 type waitCmd struct {
 	*cachemanCmd
 	*cmd.CachemanProvider
-	timeout int64
-	noRetry bool
+	timeout       int64
+	noRetry       bool
+	ignoreBlocked bool
+	ignoreFailed  bool
+	out           io.Writer
 }
 
 func NewWaitCmd(c *cachemanCmd) *waitCmd {
@@ -41,7 +48,7 @@ func NewWaitCmd(c *cachemanCmd) *waitCmd {
 func (c *waitCmd) Spec() cmd.CmdSpec {
 	return cmd.CmdSpec{
 		Name:    "wait",
-		Usage:   "[-t <timeout in seconds>]",
+		Usage:   "[-t <timeout in seconds>] [-n] [--ignore-blocked] [--ignore-failed]",
 		Aliases: []string{},
 		Desc:    `Waits for cacheman dagsync to be idle.`,
 	}
@@ -50,6 +57,8 @@ func (c *waitCmd) Spec() cmd.CmdSpec {
 func (c *waitCmd) RegisterFlags(fl *pflag.FlagSet) {
 	fl.Int64VarP(&c.timeout, "timeout", "t", 10, "Number of seconds before timing out")
 	fl.BoolVarP(&c.noRetry, "no-retry", "n", false, "Do not retry if cacheman is not available")
+	fl.BoolVar(&c.ignoreBlocked, "ignore-blocked", false, "Ignore blocked nodes when checking if dagsync is idle")
+	fl.BoolVar(&c.ignoreFailed, "ignore-failed", false, "Ignore failed nodes when checking if dagsync is idle")
 }
 
 func (c *waitCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
@@ -64,12 +73,21 @@ func (c *waitCmd) run(ctx context.Context) error {
 
 	endTime := time.Now().Add(time.Duration(c.timeout) * time.Second)
 
-	for err := errNotTried; err != nil; {
+	var (
+		res     protocol.WaitResult
+		haveRes bool
+		err     = errNotTried
+	)
+	for err != nil {
 		timeout := time.Until(endTime)
 		if timeout < 0 || (c.noRetry && err != errNotTried) {
-			return err
+			break
 		}
-		err = c.Cacheman.WaitIdle(timeout)
+		res, err = c.Cacheman.WaitIdle(timeout)
+		haveRes = err == nil
+		if err == nil {
+			err = res.Check(c.ignoreBlocked, c.ignoreFailed)
+		}
 		if err != nil {
 			select {
 			case <-ctx.Done():
@@ -79,5 +97,15 @@ func (c *waitCmd) run(ctx context.Context) error {
 		}
 	}
 
-	return nil
+	if haveRes {
+		out := c.out
+		if out == nil {
+			out = os.Stdout
+		}
+		if encErr := json.NewEncoder(out).Encode(res); encErr != nil {
+			return encErr
+		}
+	}
+
+	return err
 }

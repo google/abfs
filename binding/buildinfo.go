@@ -55,6 +55,11 @@ func init() {
 	})
 }
 
+func (e *BuildStart) EncodeBytes() ([]byte, error) {
+	e.Hash = Hash{}
+	return ObjectJSONEncodeBytes(e, ObjectTypeBuildStart)
+}
+
 func (e *BuildStart) Encode() error {
 	return ObjectJSONEncode(e, ObjectTypeBuildStart)
 }
@@ -64,7 +69,7 @@ func (e *BuildStart) Decode(hash Hash, content []byte) error {
 }
 
 func (e *BuildStart) Links() []Hash {
-	// TODO: Add links
+	//TODO Add links b/322030516
 	return []Hash{}
 }
 
@@ -153,6 +158,11 @@ func init() {
 	})
 }
 
+func (e *BuildInfo) EncodeBytes() ([]byte, error) {
+	e.Hash = Hash{}
+	return ObjectJSONEncodeBytes(e, ObjectTypeBuildInfo)
+}
+
 func (e *BuildInfo) Encode() error {
 	return ObjectJSONEncode(e, ObjectTypeBuildInfo)
 }
@@ -162,6 +172,6 @@ func (e *BuildInfo) Decode(hash Hash, content []byte) error {
 }
 
 func (e *BuildInfo) Links() []Hash {
-	// TODO: Add links
+	//TODO Add links b/322030516
 	return []Hash{}
 }

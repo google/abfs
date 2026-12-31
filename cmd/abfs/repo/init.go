@@ -19,16 +19,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path"
-	"path/filepath"
 
 	"github.com/spf13/pflag"
 
 	"github.com/google/abfs/abfsrepo"
-	"github.com/google/abfs/daemon"
 	"github.com/google/abfs/shared/cmd"
 	"github.com/google/abfs/shared/cmd/args"
 	"github.com/google/abfs/shared/cmd/clierr"
+	"github.com/google/abfs/shared/cmd/optflags"
 )
 
 const (
@@ -68,6 +66,9 @@ func (c *initCmd) RegisterFlags(fl *pflag.FlagSet) {
 	fl.StringVarP(&c.ManifestURL, "manifest-url", "u", "", "manifest repository location")
 	fl.StringSliceVarP(&c.Groups, "groups", "g", nil, "restrict manifest projects to ones with specified group(s)")
 	fl.BoolVar(&c.FallbackToGit, "fallback-to-git", false, "Fallback to git operation directly if clone fails on manifest.")
+	optflags.OptBool(fl, &c.SmartSync, smartSyncFlag, "s", "Default to smart sync when syncing projects")
+	optflags.OptBoolNegated(fl, &c.SmartSync, noSmartSyncFlag, "", "Do not default to smart sync when syncing projects")
+	optflags.OptBoolNegated(fl, &c.SmartSync, headFlag, "", "Alias for --no-smart-sync")
 }
 
 func (c *initCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
@@ -117,34 +118,14 @@ func (c *initCmd) exec(ctx context.Context) error {
 		return err
 	}
 
+	if err := c.writeABFSArgs(repo); err != nil {
+		return fmt.Errorf("failed to write abfs args: %w", err)
+	}
+
 	// Soong expects the mount-details file to be at .repo/mount-details, so create a symlink to it in the repo directory.
 	if err := c.createMountDetailsSym(repo); err != nil {
 		return fmt.Errorf("failed to create symlink for mount details file: %w", err)
 	}
 
-	return nil
-}
-
-func (c *initCmd) createMountDetailsSym(repo *abfsrepo.Repo) error {
-	target, err := filepath.Abs(path.Join(c.client.Root(), daemon.MountDetailsFileName))
-	if err != nil {
-		return err
-	}
-	link := path.Join(repo.Root(), ".repo", "mount-details")
-	if _, err := os.Lstat(link); err == nil {
-		// Symlink already exists, no need to create it again.
-		return nil
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("failed to stat existing mount details symlink: %w", err)
-	}
-
-	// Create a relative symlink from the repo directory to the mount details file in the CASFS root.
-	target, err = filepath.Rel(path.Dir(link), target)
-	if err != nil {
-		return err
-	}
-	if err := os.Symlink(target, link); err != nil {
-		return fmt.Errorf("failed to create symlink from %s to %s: %w", link, target, err)
-	}
 	return nil
 }

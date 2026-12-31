@@ -21,13 +21,17 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path"
 	"strings"
+	"time"
 
+	"github.com/google/abfs/casgit"
+	"github.com/google/abfs/shared/cmd/clierr"
 	"github.com/google/abfs/shared/entities"
 )
 
@@ -80,15 +84,37 @@ func xmlEscape(s string) string {
 	return buf.String()
 }
 
+const smartSyncRetryMaxAttempts = 3
+
+var smartSyncRetryInitialBackoff = time.Second
+
+// isRetryableSmartSyncStatus reports transient gateway/availability statuses.
+// Generic 500 is excluded to avoid amplifying non-transient backend failures.
+func isRetryableSmartSyncStatus(code int) bool {
+	switch code {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
 func callXMLRPC(ctx context.Context, serverURL string, helper string, requestBody string, username, password string) (xmlResp *xmlrpcResponse, retErr error) {
-	req, err := http.NewRequestWithContext(ctx, "POST", serverURL, strings.NewReader(requestBody))
+	newReq := func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, serverURL, strings.NewReader(requestBody))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "text/xml")
+		if username != "" || password != "" {
+			req.SetBasicAuth(username, password)
+		}
+		return req, nil
+	}
+
+	req, err := newReq()
 	if err != nil {
 		return nil, err
-	}
-	req.Header.Set("Content-Type", "text/xml")
-
-	if username != "" || password != "" {
-		req.SetBasicAuth(username, password)
 	}
 
 	proxy, err := smartSyncProxy(ctx, serverURL, helper)
@@ -98,22 +124,60 @@ func callXMLRPC(ctx context.Context, serverURL string, helper string, requestBod
 
 	client := http.DefaultClient
 	if proxy != nil {
+		transport := &http.Transport{
+			Proxy: http.ProxyURL(proxy),
+		}
+		defer transport.CloseIdleConnections()
 		client = &http.Client{
-			Transport: &http.Transport{
-				Proxy: http.ProxyURL(proxy),
-			},
+			Transport: transport,
 		}
 	}
 
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("XML-RPC request failed: %w", err)
+	var resp *http.Response
+	backoff := smartSyncRetryInitialBackoff
+	// Both SmartSync XML-RPC calls (GetApprovedManifest, GetManifest) are read-only
+	// despite using HTTP POST, so retrying transient proxy/backend failures is safe.
+	for attempt := 1; ; attempt++ {
+		if attempt > 1 {
+			req, err = newReq()
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		resp, err = client.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("XML-RPC request failed: %w", err)
+		}
+		if resp.StatusCode == http.StatusOK {
+			break
+		}
+
+		status := resp.Status
+		statusCode := resp.StatusCode
+		_ = resp.Body.Close()
+		displayURL := req.URL.Redacted()
+
+		if !isRetryableSmartSyncStatus(statusCode) || attempt >= smartSyncRetryMaxAttempts {
+			if attempt > 1 {
+				return nil, fmt.Errorf("XML-RPC request to %s failed with status: %s (after %d attempts)", displayURL, status, attempt)
+			}
+			return nil, fmt.Errorf("XML-RPC request to %s failed with status: %s", displayURL, status)
+		}
+
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("XML-RPC request to %s failed with status: %s (retry canceled: %w)", displayURL, status, err)
+		}
+
+		log.Printf("warning: XML-RPC request to %s failed with status %s (attempt %d/%d); retrying in %s", displayURL, status, attempt, smartSyncRetryMaxAttempts, backoff)
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("XML-RPC request to %s failed with status: %s (retry canceled: %w)", displayURL, status, ctx.Err())
+		case <-time.After(backoff):
+			backoff *= 2
+		}
 	}
 	defer entities.CloseErrCheck(resp.Body, &retErr)
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("XML-RPC request failed with status: %s", resp.Status)
-	}
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -146,11 +210,18 @@ func callXMLRPC(ctx context.Context, serverURL string, helper string, requestBod
 	return xmlResp, nil
 }
 
+// defaultSmartSyncProxy returns the proxy for the manifest server when no
+// smart sync proxy helper is configured. A nil URL means no proxy.
+var defaultSmartSyncProxy = func(ctx context.Context, serverURL string) (*url.URL, error) {
+	return nil, nil
+}
+
 func smartSyncProxy(ctx context.Context, serverURL, helper string) (*url.URL, error) {
 	if helper != "" {
 		return smartSyncProxyFromHelper(ctx, serverURL, helper)
 	}
-	return nil, nil
+
+	return defaultSmartSyncProxy(ctx, serverURL)
 }
 
 func runWithOutput(cmd *exec.Cmd) (string, error) {
@@ -222,7 +293,14 @@ func extractManifestResponse(resp *xmlrpcResponse) (bool, string, error) {
 }
 
 func (r *Repo) fetchSmartSyncManifest(ctx context.Context, serverURL, helper string, opts SyncOpts) (string, error) {
-	branch := strings.TrimPrefix(r.manifestBranch, "refs/heads/")
+	manifestBranch := strings.TrimPrefix(r.manifestBranch, "refs/heads/")
+	branch, ok := os.LookupEnv("SYNC_BRANCH")
+	if !ok {
+		branch = opts.SyncBranch[manifestBranch]
+	}
+	if branch == "" {
+		branch = manifestBranch
+	}
 	target := getSyncTarget()
 
 	var requestBody string
@@ -269,7 +347,7 @@ func callManifestRPC(ctx context.Context, serverURL, helper string, requestBody 
 	return manifestXML, nil
 }
 
-func (r *Repo) applySmartManifest(ctx context.Context, opts SyncOpts) error {
+func (r *Repo) applySmartManifest(ctx context.Context, smartSync bool, opts SyncOpts) error {
 	if r.flatMan.ManifestServer == nil || r.flatMan.ManifestServer.URL == "" {
 		return fmt.Errorf("error: manifest server not defined in manifest")
 	}
@@ -278,7 +356,7 @@ func (r *Repo) applySmartManifest(ctx context.Context, opts SyncOpts) error {
 
 	var manifestXML string
 	var err error
-	if opts.SmartSync {
+	if smartSync {
 		manifestXML, err = r.fetchSmartSyncManifest(ctx, serverURL, helper, opts)
 	} else if opts.SmartTag != "" {
 		manifestXML, err = r.fetchSmartTagManifest(ctx, serverURL, helper, opts)
@@ -288,7 +366,7 @@ func (r *Repo) applySmartManifest(ctx context.Context, opts SyncOpts) error {
 	}
 
 	// Write to .repo/manifests/smart_sync_override.xml
-	overridePath := path.Join(r.manifestsDir, "smart_sync_override.xml")
+	overridePath := r.smartSyncOverridePath()
 	if err := os.WriteFile(overridePath, []byte(manifestXML), 0644); err != nil {
 		return fmt.Errorf("failed to write smart manifest: %w", err)
 	}
@@ -297,7 +375,7 @@ func (r *Repo) applySmartManifest(ctx context.Context, opts SyncOpts) error {
 }
 
 func getSyncTarget() string {
-	if t := os.Getenv("SYNC_TARGET"); t != "" {
+	if t, ok := os.LookupEnv("SYNC_TARGET"); ok {
 		return t
 	}
 	product := os.Getenv("TARGET_PRODUCT")
@@ -311,4 +389,110 @@ func getSyncTarget() string {
 		return fmt.Sprintf("%s-%s", product, variant)
 	}
 	return ""
+}
+
+const smartSyncOverrideFile = "smart_sync_override.xml"
+
+func (r *Repo) smartSyncOverridePath() string {
+	return path.Join(r.manifestsDir, smartSyncOverrideFile)
+}
+
+func parseConfigBool(s string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "true", "yes", "on", "1":
+		return true, true
+	case "false", "no", "off", "0":
+		return false, true
+	}
+	return false, false
+}
+
+func readBoolConfig(cfg *casgit.GitConfig, key, source string) *bool {
+	s, found, err := cfg.Get(key)
+	if err != nil || !found {
+		return nil
+	}
+	v, ok := parseConfigBool(s)
+	if !ok {
+		log.Printf("warning: expected %s in %s to represent a boolean, got %q instead", key, source, s)
+		return nil
+	}
+	return &v
+}
+
+func userSmartSyncPref() *bool {
+	p, err := userRepoConfigPath()
+	if err != nil {
+		return nil
+	}
+	cfg := readGitConfigFile(p)
+	if cfg == nil {
+		return nil
+	}
+	return readBoolConfig(cfg, ConfigUserSmartSync, p)
+}
+
+func (r *Repo) checkoutSmartSyncPref() *bool {
+	s, err := r.manifestProject.GetConfig(ConfigCheckoutSmartSync, "")
+	if err != nil || s == "" {
+		return nil
+	}
+	v, ok := parseConfigBool(s)
+	if !ok {
+		log.Printf("warning: expected %s to represent a boolean, got %q instead", ConfigCheckoutSmartSync, s)
+		return nil
+	}
+	return &v
+}
+
+// SmartSyncByDefault makes syncs without any smart sync setting use the
+// manifest server if the manifest has one. It's off by default because the
+// server may not be reachable: the AOSP main manifest names one that only works
+// inside Google.
+var SmartSyncByDefault = false
+
+// resolveSmartSync decides whether to smart sync, with precedence (highest to
+// lowest):
+//  1. Command line flags (-s, --no-smart-sync/--head, or flags that select an
+//     explicit target such as -t, -m or -l).
+//  2. The checkout setting from `repo init --[no-]smart-sync`.
+//  3. The per-user sync.smartsync setting in ~/.repoconfig/config.
+//  4. Disabled when opts.DisableDefaultSmartSync is set (e.g. GCP service
+//     account authentication, where manifest server proxy helpers are
+//     unavailable).
+//  5. The sync-smartsync attribute of the manifest <default> element.
+//  6. Enabled when SmartSyncByDefault is set and the manifest defines a
+//     <manifest-server>.
+//
+// Unlike git-repo, ABFS always performs an explicit smart sync (never
+// best-effort or falling back to ToT on manifest server error), since ABFS
+// relies on pre-warmed artifacts from the configured warmup branch.
+func resolveSmartSync(opts SyncOpts, checkoutPref, userPref, manifestPref *bool, hasManifestServer bool) (bool, error) {
+	defaultAllowed := opts.SmartSync == nil &&
+		opts.SmartTag == "" &&
+		!opts.ExplicitManifest &&
+		!opts.LocalOnly
+
+	var smartSync bool
+	switch {
+	case opts.SmartSync != nil:
+		smartSync = *opts.SmartSync
+	case !defaultAllowed:
+		smartSync = false
+	case checkoutPref != nil:
+		smartSync = *checkoutPref
+	case userPref != nil:
+		smartSync = *userPref
+	case opts.DisableDefaultSmartSync:
+		smartSync = false
+	case manifestPref != nil:
+		smartSync = *manifestPref
+	default:
+		smartSync = SmartSyncByDefault && hasManifestServer
+	}
+
+	if (opts.ManifestServerUsername != "" || opts.ManifestServerPassword != "") && !smartSync && opts.SmartTag == "" {
+		return false, clierr.CLIErr("-u/--manifest-server-username and -p/--manifest-server-password may only be combined with -s or -t")
+	}
+	return smartSync, nil
 }

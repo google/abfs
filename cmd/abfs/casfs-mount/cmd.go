@@ -100,6 +100,10 @@ func (c *casfsMountCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 	}
 	c.mountPoint = mntPt
 
+	if err := bindcas.CheckMaxMounts(c.Config); err != nil {
+		return err
+	}
+
 	if !c.useDaemon || isDaemon() {
 		return c.runForeground(ctx)
 	}
@@ -147,11 +151,12 @@ func (c *casfsMountCmd) runForeground(ctx context.Context) (retErr error) {
 	}
 
 	info := filesystem.MountInfo{
-		CacheDir:       c.Config.CacheDir,
-		LocalOnly:      c.Config.LocalOnly,
-		FetchTimeout:   c.Config.FetchTimeout,
-		PartialClone:   c.Config.PartialClone,
-		RemoteReadOnly: c.Config.RemoteReadOnly,
+		CacheDir:             c.Config.CacheDir,
+		LocalOnly:            c.Config.LocalOnly,
+		FetchTimeout:         c.Config.FetchTimeout,
+		PartialClone:         c.Config.PartialClone,
+		RemoteReadOnly:       c.Config.RemoteReadOnly,
+		DisableKeepAliveScan: c.Config.DisableKeepAliveScan,
 	}
 
 	casfsMntOpts := &daemon.CASFSMountOpts{

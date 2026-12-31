@@ -41,6 +41,11 @@ func init() {
 	})
 }
 
+func (d *DigestMapRequest) EncodeBytes() ([]byte, error) {
+	d.Hash = Hash{}
+	return ObjectJSONEncodeBytes(d, ObjectTypeDigestMapRequest)
+}
+
 func (d *DigestMapRequest) Encode() error {
 	return ObjectJSONEncode(d, ObjectTypeDigestMapRequest)
 }
@@ -77,6 +82,11 @@ func init() {
 	objects.Factory.Register(ObjectTypeDigestMap, func() Object {
 		return new(DigestMap)
 	})
+}
+
+func (d *DigestMap) EncodeBytes() ([]byte, error) {
+	d.Hash = Hash{}
+	return ObjectJSONEncodeBytes(d, ObjectTypeDigestMap)
 }
 
 func (d *DigestMap) Encode() error {

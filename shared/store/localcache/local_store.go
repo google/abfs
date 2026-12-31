@@ -287,7 +287,7 @@ func (c *LocalStore) Write(ctx context.Context, id entities.Hash, r io.Reader, b
 	if err := c.NotifyWrite(ctx, id); err != nil {
 		return err
 	}
-	if err == nil && sz == 0 && id != entities.EmptyFileHash {
+	if err == nil && sz == 0 && id != entities.EmptyFileHash && id != entities.EmptyARIRBEHash {
 		log.Printf("Wrote hash %s with zero size but not empty hash\n", id)
 	}
 	return err

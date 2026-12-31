@@ -28,7 +28,6 @@ import (
 	"github.com/google/abfs/binding"
 	"github.com/google/abfs/casgit"
 	"github.com/google/abfs/git"
-	"github.com/google/abfs/maps"
 	"github.com/google/abfs/shared/bindcas"
 	"github.com/google/abfs/shared/cmd"
 	"github.com/google/abfs/shared/cmd/args"
@@ -96,12 +95,10 @@ func (c *setIndexCmd) writeTreeishIndex(ctx context.Context, treeish string) (re
 	}
 	c.treeHash = entities.NewHash(hash)
 
-	mapObj, err := maps.Map(ctx, binding.NewDeepTreeRequest(c.treeHash, c.Store))
+	deepTree, err := binding.DeepTreeForTree(ctx, c.treeHash, c.Store)
 	if err != nil {
 		return err
 	}
-
-	deepTree := mapObj.(*gitobjects.DeepTreeObject)
 
 	index, err := c.calculateIndex(deepTree)
 	if err != nil {

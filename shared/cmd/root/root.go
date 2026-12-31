@@ -80,3 +80,11 @@ func (c *RootCmd) ResolveInstance() *instance.Instance {
 	instances := instance.NewInstances(flavor)
 	return instances.ResolveNewInstance(c.instanceOverride, c.instancesBaseDirOverride, &c.flagConfig, c.kvConfigs)
 }
+
+func (c *RootCmd) InstanceOverride() string {
+	return c.instanceOverride
+}
+
+func (c *RootCmd) InstancesBaseDirOverride() string {
+	return c.instancesBaseDirOverride
+}

@@ -37,26 +37,36 @@ type FetchReq struct {
 	callback  func(error)
 }
 
-type fetchReqHeap []FetchReq
-
-func (h fetchReqHeap) Len() int { return len(h) }
-func (h fetchReqHeap) Less(i, j int) bool {
-	if h[i].Priority != h[j].Priority {
-		return h[i].Priority > h[j].Priority // Higher priority first
-	}
-	return h[i].Time.Before(h[j].Time) // Earlier time first
+type fetchReqHeap struct {
+	reqs  []FetchReq
+	index map[entities.Hash]int
 }
-func (h fetchReqHeap) Swap(i, j int) {
-	h[i], h[j] = h[j], h[i]
+
+func (h *fetchReqHeap) Len() int { return len(h.reqs) }
+func (h *fetchReqHeap) Less(i, j int) bool {
+	if h.reqs[i].Priority != h.reqs[j].Priority {
+		return h.reqs[i].Priority > h.reqs[j].Priority // Higher priority first
+	}
+	return h.reqs[i].Time.Before(h.reqs[j].Time) // Earlier time first
+}
+func (h *fetchReqHeap) Swap(i, j int) {
+	h.reqs[i], h.reqs[j] = h.reqs[j], h.reqs[i]
+	h.index[h.reqs[i].Hash] = i
+	h.index[h.reqs[j].Hash] = j
 }
 func (h *fetchReqHeap) Push(x any) {
-	*h = append(*h, x.(FetchReq))
+	req := x.(FetchReq)
+	h.index[req.Hash] = len(h.reqs)
+	h.reqs = append(h.reqs, req)
 }
 func (h *fetchReqHeap) Pop() any {
-	old := *h
+	old := h.reqs
 	n := len(old)
 	x := old[n-1]
-	*h = old[0 : n-1]
+	h.reqs = old[0 : n-1]
+	if h.index[x.Hash] == n-1 {
+		delete(h.index, x.Hash)
+	}
 	return x
 }
 
@@ -68,7 +78,11 @@ type FetchReqQueue struct {
 }
 
 func NewFetchReqQueue() *FetchReqQueue {
-	q := &FetchReqQueue{}
+	q := &FetchReqQueue{
+		heap: fetchReqHeap{
+			index: make(map[entities.Hash]int),
+		},
+	}
 	q.cond = sync.NewCond(&q.mu)
 	return q
 }
@@ -81,6 +95,19 @@ func (q *FetchReqQueue) Push(req FetchReq) {
 	}
 	heap.Push(&q.heap, req)
 	q.cond.Signal()
+}
+
+// UpdatePriority increases the priority of a queued request if it is currently
+// in the heap with a lower priority.
+func (q *FetchReqQueue) UpdatePriority(hash entities.Hash, priority float64) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	idx, ok := q.heap.index[hash]
+	if !ok || priority <= q.heap.reqs[idx].Priority {
+		return
+	}
+	q.heap.reqs[idx].Priority = priority
+	heap.Fix(&q.heap, idx)
 }
 
 func (q *FetchReqQueue) Pop() (FetchReq, bool) {

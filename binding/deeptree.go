@@ -16,14 +16,16 @@ package binding
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log"
 	"runtime"
-	"sync"
 	"sync/atomic"
 
 	"golang.org/x/sync/errgroup"
 
 	"github.com/google/abfs/maps"
+	"github.com/google/abfs/shared/deeptree"
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/objects"
 	"github.com/google/abfs/shared/objects/gitobjects"
@@ -32,7 +34,7 @@ import (
 const (
 	CurrentDeepTreeRequestVersion                     = objects.CurrentDeepTreeRequestVersion
 	ObjectTypeDeepTreeRequest     entities.ObjectType = objects.ObjectTypeDeepTreeRequest
-	DeepTreeThreshold                                 = 1000
+	DeepTreeThreshold                                 = deeptree.Threshold
 )
 
 type FileEntry = entities.FileEntry
@@ -40,168 +42,11 @@ type FileEntry = entities.FileEntry
 type DeepTreeRequest = objects.DeepTreeRequest
 
 func PutDeepTree(ctx context.Context, entries []*entities.DeepEntry, store entities.CASStore) (entities.Hash, error) {
-	deepTree := &gitobjects.DeepTreeObject{DeepTree: entities.DeepTree{Entries: entries}}
-	if err := deepTree.Encode(); err != nil {
-		return entities.Hash{}, err
-	}
-	if err := store.PutObject(ctx, deepTree.Hash, deepTree.Encoded); err != nil {
-		return entities.Hash{}, err
-	}
-	//TODO add map
-	return deepTree.Hash, nil
-}
-
-type treePromise struct {
-	sync.Once
-	entries []FileEntry
-}
-
-type treeFetcher struct {
-	lock  sync.Mutex
-	store entities.CASStore
-	trees map[entities.Hash]*treePromise
-	sem   chan struct{}
-	err   error
-}
-
-func newTreeFetcher(store entities.CASStore) *treeFetcher {
-	return &treeFetcher{
-		store: store,
-		sem:   make(chan struct{}, runtime.NumCPU()),
-		trees: make(map[entities.Hash]*treePromise),
-	}
-}
-
-func (f *treeFetcher) setError(err error) {
-	f.lock.Lock()
-	defer f.lock.Unlock()
-	if f.err != nil {
-		return
-	}
-
-	f.err = err
-}
-
-func (f *treeFetcher) error() error {
-	f.lock.Lock()
-	defer f.lock.Unlock()
-
-	return f.err
-}
-
-func (f *treeFetcher) treePromise(hash entities.Hash) *treePromise {
-	f.lock.Lock()
-	defer f.lock.Unlock()
-
-	promise, exists := f.trees[hash]
-	if exists {
-		return promise
-	}
-	promise = new(treePromise)
-	f.trees[hash] = promise
-	return promise
-}
-
-func (f *treeFetcher) tree(hash entities.Hash) ([]FileEntry, error) {
-	promise := f.treePromise(hash)
-	promise.Do(func() {
-		if f.error() != nil {
-			return
-		}
-		entries, err := f.handle(hash)
-		if err != nil {
-			f.setError(fmt.Errorf("hash: %v err: %w", hash, err))
-		}
-		promise.entries = entries
-	})
-	return promise.entries, f.err
-}
-
-func (f *treeFetcher) fetchTree(hash entities.Hash) ([]byte, entities.TreeMeta, error) {
-	f.sem <- struct{}{}
-	defer func() { <-f.sem }()
-
-	return f.store.GetTree(context.Background(), hash)
-}
-
-func (f *treeFetcher) handle(hash entities.Hash) ([]FileEntry, error) {
-	treeBytes, sizes, err := f.fetchTree(hash)
-	if err != nil {
-		return nil, err
-	}
-
-	entries, err := entities.DecodeDir(treeBytes, sizes)
-	if err != nil {
-		return nil, err
-	}
-	var group errgroup.Group
-	for _, ent := range entries {
-		if ent.Mode == entities.FileModeDir {
-			group.Go(func() error {
-				_, err := f.tree(ent.Hash)
-				return err
-			})
-		}
-	}
-	return entries, group.Wait()
+	return deeptree.Put(ctx, entries, store)
 }
 
 func CreateDeepTree(tree entities.Hash, store entities.CASStore) (*gitobjects.DeepTreeObject, error) {
-	fetcher := newTreeFetcher(store)
-
-	entries := []*entities.DeepEntry{{
-		Mode: entities.FileModeDir,
-		Hash: tree,
-	}}
-
-	ctx := context.Background()
-	var dfs func(treeEnt *entities.DeepEntry) error
-	dfs = func(treeEnt *entities.DeepEntry) error {
-		treeEntries, err := fetcher.tree(treeEnt.Hash)
-		if err != nil {
-			return err
-		}
-		treeEnt.Size++
-		for _, ent := range treeEntries {
-			start := len(entries)
-			child := &entities.DeepEntry{
-				Name: ent.Name,
-				Mode: ent.Mode,
-				Hash: ent.Hash,
-			}
-			entries = append(entries, child)
-			if ent.Mode == entities.FileModeDir {
-				if err := dfs(child); err != nil {
-					return err
-				}
-				if child.Size > DeepTreeThreshold {
-					child.Name = ""
-					hash, err := PutDeepTree(ctx, entries[start:], store)
-					if err != nil {
-						return err
-					}
-					entries = append(entries[:start], &entities.DeepEntry{
-						Name: ent.Name,
-						Mode: entities.FileModeDeepTree,
-						Hash: hash,
-					})
-					treeEnt.Size++
-				} else {
-					treeEnt.Size += child.Size
-				}
-			} else {
-				child.Size = ent.Size
-				treeEnt.Size++
-			}
-		}
-		return nil
-	}
-	if err := dfs(entries[0]); err != nil {
-		return nil, err
-	}
-	return &gitobjects.DeepTreeObject{
-		DeepTree: entities.DeepTree{Entries: entries},
-	}, nil
+	return deeptree.Create(context.Background(), tree, store)
 }
 
 func NewDeepTreeRequest(tree entities.Hash, store entities.CASStore) *maps.MapRequest {
@@ -308,10 +153,95 @@ func UnpackDeepTree(ctx context.Context, deeptree *gitobjects.DeepTreeObject, st
 	return deepTreeCount.Load(), dirCount.Load(), nil
 }
 
+func lookupMappedDeepTree(ctx context.Context, reqHash entities.Hash, store entities.CASStore) (*gitobjects.DeepTreeObject, error) {
+	hashes, err := store.MapResults(ctx, reqHash)
+	if err != nil {
+		return nil, fmt.Errorf("failed to find the map result for %s: %w", reqHash, err)
+	}
+	for _, h := range hashes {
+		dt, err := FetchObject[gitobjects.DeepTreeObject](ctx, store, h)
+		if err == nil {
+			return dt, nil
+		}
+		// Map entries can point to target objects swept by local GC; treat as a miss.
+		if entities.IsNotExist(err) {
+			continue
+		}
+		return nil, fmt.Errorf("failed to load deeptree %s mapped from %s: %w", h, reqHash, err)
+	}
+	return nil, nil
+}
+
+// DeepTreeForTree resolves the DeepTree for tree:
+//  1. Check the store's currently cached map entries.
+//  2. If the store supports server-side DeepTree generation, call it directly
+//     (the server checks its own map cache before generating).
+//  3. Otherwise, or if the server call is unsupported or fails (except for
+//     NotExist, where the server already checked its map), refresh map results
+//     from remote and check again.
+//  4. Fall back to generating, storing, and mapping the DeepTree locally.
 func DeepTreeForTree(ctx context.Context, tree entities.Hash, store entities.CASStore) (*gitobjects.DeepTreeObject, error) {
-	mapObj, err := maps.Map(ctx, NewDeepTreeRequest(tree, store))
+	req, reqBytes, err := deeptree.EncodeRequest(tree)
+	if err != nil {
+		return nil, fmt.Errorf("cannot encode deeptree request: %w", err)
+	}
+
+	if dt, err := lookupMappedDeepTree(ctx, req.Hash, store); err != nil || dt != nil {
+		return dt, err
+	}
+
+	dtGen, hasServerDeepTree := store.(entities.DeepTreeGenerator)
+	refreshRemoteMap := !hasServerDeepTree
+	if hasServerDeepTree {
+		dtHash, err := dtGen.DeepTree(ctx, tree)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil {
+			refreshRemoteMap = !entities.IsNotExist(err)
+			if !errors.Is(err, errors.ErrUnsupported) && !entities.IsNotExist(err) {
+				log.Printf("failed to generate deeptree for %s, falling back to client generation: %v", tree, err)
+			}
+		} else if !dtHash.IsZero() {
+			dt, fetchErr := FetchObject[gitobjects.DeepTreeObject](ctx, store, dtHash)
+			if fetchErr == nil {
+				return dt, nil
+			}
+			if ctx.Err() != nil {
+				return nil, fetchErr
+			}
+			log.Printf("failed to fetch server-generated deeptree %s for %s, falling back to client generation: %v", dtHash, tree, fetchErr)
+		}
+	}
+
+	if refreshRemoteMap {
+		if err := store.RefreshMapResults(ctx, req.Hash); err != nil {
+			return nil, fmt.Errorf("failed to refresh map result for %s: %w", req.Hash, err)
+		}
+		if dt, err := lookupMappedDeepTree(ctx, req.Hash, store); err != nil || dt != nil {
+			return dt, err
+		}
+	}
+
+	return calcAndSaveDeepTree(ctx, store, req, reqBytes)
+}
+
+func calcAndSaveDeepTree(ctx context.Context, store entities.CASStore, req *objects.DeepTreeRequest, reqBytes []byte) (*gitobjects.DeepTreeObject, error) {
+	dt, err := deeptree.Create(ctx, req.Tree, store)
 	if err != nil {
 		return nil, err
 	}
-	return mapObj.(*gitobjects.DeepTreeObject), nil
+	if err := dt.Encode(); err != nil {
+		return nil, fmt.Errorf("cannot encode deeptree for %s: %w", req.Hash, err)
+	}
+	if err := store.PutObject(ctx, dt.Hash, dt.Encoded); err != nil {
+		return nil, fmt.Errorf("cannot store deeptree %s for %s: %w", dt.Hash, req.Hash, err)
+	}
+	if err := store.PutObject(ctx, req.Hash, reqBytes); err != nil {
+		return nil, fmt.Errorf("cannot store deeptree request %s: %w", req.Hash, err)
+	}
+	if err := store.AddMapResult(ctx, req.Hash, dt.Hash); err != nil {
+		return nil, fmt.Errorf("cannot add deeptree map %s -> %s: %w", req.Hash, dt.Hash, err)
+	}
+	return dt, nil
 }

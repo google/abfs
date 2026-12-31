@@ -291,34 +291,60 @@ func (c *CASStore) RefreshMapResults(ctx context.Context, id entities.Hash) erro
 	return c.provider.FetchMapResults(ctx, id)
 }
 
+// DeepTree implements entities.DeepTreeGenerator.
+func (c *CASStore) DeepTree(ctx context.Context, tree entities.Hash) (entities.Hash, error) {
+	if c.localOnly {
+		return entities.ZeroHash, errors.ErrUnsupported
+	}
+	return c.provider.DeepTree(ctx, tree)
+}
+
 // GetRefs implements entities.CASStore.
-func (c *CASStore) GetRefs(server string, project string, refs []string) ([]entities.Hash, error) {
+func (c *CASStore) GetRefs(ctx context.Context, server string, project string, refs []string) ([]entities.Hash, error) {
 	if c.localOnly {
 		return nil, errors.New("cannot get refs in localOnly mode")
 	}
-	return c.provider.GetRefs(server, project, refs)
+	return c.provider.GetRefs(ctx, server, project, refs)
 }
 
 // PutRefs implements entities.CASStore.
-func (c *CASStore) PutRefs(server string, project string, refs []entities.RefHash) error {
+func (c *CASStore) PutRefs(ctx context.Context, server string, project string, refs []entities.RefHash) error {
 	if c.localOnly {
 		return errors.New("cannot put refs in localOnly mode")
 	}
-	return c.provider.PutRefs(server, project, refs, false)
+	return c.provider.PutRefs(ctx, server, project, refs, false)
+}
+
+// XchgRef implements entities.CASStore.
+// Always blocks so CAS mismatch errors are returned to the caller (non-blocking drops errors).
+func (c *CASStore) XchgRef(ctx context.Context, server string, project string, ref string, desired entities.Hash, current entities.Hash) error {
+	if c.localOnly {
+		return errors.New("cannot xchg ref in localOnly mode")
+	}
+	return c.provider.XchgRef(ctx, server, project, ref, desired, current, true)
+}
+
+// XchgRefs implements entities.CASStore.
+// Always blocks so CAS mismatch errors are returned to the caller (non-blocking drops errors).
+func (c *CASStore) XchgRefs(ctx context.Context, server string, project string, refs []entities.RefXchg) error {
+	if c.localOnly {
+		return errors.New("cannot xchg refs in localOnly mode")
+	}
+	return c.provider.XchgRefs(ctx, server, project, refs, true)
 }
 
 // SearchRefs implements entities.CASStore.
-func (c *CASStore) SearchRefs(server string, project string, refPrefix string, limit int) ([]entities.ProjectRefHash, error) {
+func (c *CASStore) SearchRefs(ctx context.Context, server string, project string, refPrefix string, limit int) ([]entities.ProjectRefHash, error) {
 	if c.localOnly {
 		return nil, errors.New("cannot search refs in localOnly mode")
 	}
 
-	return c.provider.SearchRefs(server, project, refPrefix, limit)
+	return c.provider.SearchRefs(ctx, server, project, refPrefix, limit)
 }
 
-// IsObjectRemote implements entities.CASStore
-func (c *CASStore) IsObjectRemote(ctx context.Context, key entities.Hash) (bool, error) {
-	return c.provider.IsObjectRemote(ctx, key)
+// IsObjectLocalOnly implements entities.CASStore
+func (c *CASStore) IsObjectLocalOnly(ctx context.Context, key entities.Hash) (bool, error) {
+	return c.provider.IsObjectLocalOnly(ctx, key)
 }
 
 // StartGC implements entities.CASStore

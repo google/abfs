@@ -22,10 +22,12 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"path"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -45,7 +47,11 @@ import (
 const (
 	printStatusInterval     = 1 * time.Minute
 	minStatusReportCooldown = 20 * time.Minute
+	uploadTimeout           = 48 * time.Hour
 	pushedRefsFile          = "pushed-refs"
+	scopedExcludeMaxCommits = 1000
+	maxPatchsetLookback     = 1000
+	pushedRefsWriteBufSize  = 1 << 20
 )
 
 type PushState int
@@ -111,7 +117,7 @@ type pusher struct {
 	newRefs         map[string]entities.Hash
 	newBlobs        []entities.Hash
 	newObjects      []entities.Hash
-	newCommits      map[entities.Hash]string
+	newCommits      map[entities.Hash]string // refs/heads/* commits that need helper objects
 	deepTreeMapLock sync.Mutex
 	deepTreeMap     map[entities.Hash]entities.Hash // from tree hash to its deeptree hash
 
@@ -120,6 +126,17 @@ type pusher struct {
 	// On process restart, already pushed LFS objects will get retried but the
 	// server will short circuit.
 	pushedLFSRefs map[string]struct{}
+
+	// headTarget is the ref the remote HEAD points to.
+	headTarget string
+	// startupHelpersDone is set once the helper objects of the default branch
+	// tips have been checked after the pusher started. The check repairs tips
+	// whose helper objects were never saved or were lost, for example because
+	// the pusher restarted while saving them. It costs two MapResults calls per
+	// tip that already has them, and is retried up to maxStartupHelperAttempts
+	// times on transient errors.
+	startupHelpersDone    bool
+	startupHelperAttempts int
 }
 
 func newPusher(config *ProjectConfig, g *GitPusher, pusherName string) *pusher {
@@ -355,10 +372,11 @@ func (s *pusher) putProjectStatus(ctx context.Context) error {
 	if !s.shouldStoreNewStatus(status) {
 		return nil
 	}
-	if err := status.Encode(); err != nil {
+	encoded, err := status.EncodeBytes()
+	if err != nil {
 		return fmt.Errorf("encode: %w", err)
 	}
-	if err := s.abfsClient.PutObject(ctx, status.Hash, remote.ContentReaderFromBytes(status.Encoded)); err != nil {
+	if err := s.abfsClient.PutObject(ctx, status.Hash, remote.ContentReaderFromBytes(encoded)); err != nil {
 		return fmt.Errorf("put %s: %w", status.Hash, err)
 	}
 	if err := s.abfsClient.PutRefs(ctx, s.config.Server, s.config.Project, []entities.RefHash{{Ref: binding.ProjectStatusRef, Hash: status.Hash}}); err != nil {
@@ -373,7 +391,11 @@ func (s *pusher) syncSymRefs(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	s.headTarget = ""
 	for i, ref := range refs {
+		if ref == "HEAD" {
+			s.headTarget = targets[i]
+		}
 		if err := s.updateSymRef(ctx, ref, targets[i]); err != nil {
 			return err
 		}
@@ -440,19 +462,21 @@ func (s *pusher) pushSingleLFSObject(ctx context.Context, client remote.RemotePr
 
 	// Create and push the LFS request.
 	lfsReq := &binding.LFSRequest{LFSOID: lfsOID}
-	if err := lfsReq.Encode(); err != nil {
+	lfsReqBytes, err := lfsReq.EncodeBytes()
+	if err != nil {
 		return err
 	}
-	if err := client.PutObject(ctx, entities.Hash(lfsReq.Hash), remote.ContentReaderFromBytes(lfsReq.Encoded)); err != nil {
+	if err := client.PutObject(ctx, entities.Hash(lfsReq.Hash), remote.ContentReaderFromBytes(lfsReqBytes)); err != nil {
 		return err
 	}
 
 	// Create and push the LFS response.
 	lfsRsp := &binding.LFSResult{ABFSOID: abfsHash, LFSRequest: lfsReq.Hash}
-	if err := lfsRsp.Encode(); err != nil {
+	lfsRspBytes, err := lfsRsp.EncodeBytes()
+	if err != nil {
 		return err
 	}
-	if err := client.PutObject(ctx, entities.Hash(lfsRsp.Hash), remote.ContentReaderFromBytes(lfsRsp.Encoded)); err != nil {
+	if err := client.PutObject(ctx, entities.Hash(lfsRsp.Hash), remote.ContentReaderFromBytes(lfsRspBytes)); err != nil {
 		return err
 	}
 
@@ -551,8 +575,8 @@ func (s *pusher) pushObjectRefs(ctx context.Context, newBlobs, newObjects []enti
 		}
 	}
 
-	if err := ds.Wait(48 * time.Hour); err != nil {
-		return fmt.Errorf("timed out waiting for uploads to complete: %w", err)
+	if err := ds.Wait(uploadTimeout).Err(); err != nil {
+		return fmt.Errorf("timed out waiting for uploads to complete after %v: %w", uploadTimeout, err)
 	}
 
 	s.state = PushStatePushObjects
@@ -567,8 +591,8 @@ func (s *pusher) pushObjectRefs(ctx context.Context, newBlobs, newObjects []enti
 	log.Printf("%s refs: %d refs need to be updated", s, len(refHashes))
 	ds.PutRefs(s.config.Server, s.config.Project, refHashes)
 
-	if err := ds.Wait(48 * time.Hour); err != nil {
-		return fmt.Errorf("timed out waiting for uploads to complete: %w", err)
+	if err := ds.Wait(uploadTimeout).Err(); err != nil {
+		return fmt.Errorf("timed out waiting for uploads to complete after %v: %w", uploadTimeout, err)
 	}
 	return nil
 }
@@ -618,31 +642,34 @@ func (s *pusher) doRefreshRefObjects() error {
 	}
 	s.newRefs = newRefs
 
+	s.newCommits = changedBranchTips(pushedRefs, newRefs)
+
 	if refsEqual(pushedRefs, newRefs) {
 		log.Printf("%s had no ref changes", s)
-		s.newCommits = make(map[entities.Hash]string)
 		return nil
 	}
 
-	oldHashes := make(map[entities.Hash]struct{}, 0)
+	oldHashes := make(map[entities.Hash]struct{}, len(pushedRefs))
 	for _, h := range pushedRefs {
 		oldHashes[h] = struct{}{}
 	}
-	newHashes := make(map[entities.Hash]string, 0)
-	for ref, h := range newRefs {
+	newHashes := make(map[entities.Hash]struct{})
+	for _, h := range newRefs {
 		if _, ok := oldHashes[h]; !ok {
-			newHashes[h] = ref
+			newHashes[h] = struct{}{}
 		}
 	}
-	s.newCommits = newHashes
+	if len(newHashes) == 0 {
+		return nil
+	}
 
-	includedHashes := make([]entities.Hash, 0)
+	includedHashes := make([]entities.Hash, 0, len(newHashes))
 	for hash := range newHashes {
 		includedHashes = append(includedHashes, hash)
 	}
-	excludedHashes := make([]entities.Hash, 0)
-	for hash := range oldHashes {
-		excludedHashes = append(excludedHashes, hash)
+	excludedHashes, err := s.selectExcludedHashes(pushedRefs, newRefs, oldHashes, includedHashes)
+	if err != nil {
+		return err
 	}
 
 	rev, err := s.shgit.RevListObjects(s.dirPath, includedHashes, excludedHashes)
@@ -652,6 +679,114 @@ func (s *pusher) doRefreshRefObjects() error {
 	s.newBlobs = rev.Blobs
 	s.newObjects = rev.Objects
 	return nil
+}
+
+func (s *pusher) selectExcludedHashes(pushedRefs, newRefs map[string]entities.Hash, oldHashes map[entities.Hash]struct{}, includedHashes []entities.Hash) ([]entities.Hash, error) {
+	if len(oldHashes) == 0 {
+		return nil, nil
+	}
+	scoped := scopedExcludedHashes(pushedRefs, newRefs)
+	if len(scoped) == 0 {
+		return hashSetToSlice(oldHashes), nil
+	}
+	if len(scoped) >= len(oldHashes) {
+		return scoped, nil
+	}
+
+	// Probe commit reachability without walking trees/blobs. Fall back to the full
+	// pushed-ref set when an update branches off history unreachable from scoped tips
+	// (e.g., an old tag or deleted branch).
+	reached, err := s.shgit.RevListReachesLimit(s.dirPath, includedHashes, scoped, scopedExcludeMaxCommits)
+	if err != nil {
+		return nil, err
+	}
+	if reached {
+		log.Printf("%s: scoped rev-list reached %d commits (scoped=%d, total=%d); falling back to all pushed refs",
+			s, scopedExcludeMaxCommits, len(scoped), len(oldHashes))
+		return hashSetToSlice(oldHashes), nil
+	}
+	return scoped, nil
+}
+
+// scopedExcludedHashes returns a subset of pushedRefs hashes that blocks rev-list
+// walks for normal ref updates without piping millions of historical refs/changes/*
+// tips into git rev-list. Because every returned hash is already in pushedRefs,
+// omitting other old refs can never drop objects missing from ABFS; any extra
+// already-uploaded objects are deduplicated by missingHashes.
+func scopedExcludedHashes(pushedRefs, newRefs map[string]entities.Hash) []entities.Hash {
+	seen := make(map[entities.Hash]struct{})
+	for ref, newHash := range newRefs {
+		if oldHash, ok := pushedRefs[ref]; ok {
+			if oldHash != newHash {
+				seen[oldHash] = struct{}{}
+			}
+			continue
+		}
+		addPreviousPatchsetHashes(pushedRefs, ref, seen)
+	}
+	for ref, oldHash := range pushedRefs {
+		if strings.HasPrefix(ref, "refs/heads/") {
+			seen[oldHash] = struct{}{}
+		}
+	}
+	return hashSetToSlice(seen)
+}
+
+func addPreviousPatchsetHashes(pushedRefs map[string]entities.Hash, ref string, dst map[entities.Hash]struct{}) {
+	if !strings.HasPrefix(ref, "refs/changes/") {
+		return
+	}
+	lastSlash := strings.LastIndexByte(ref, '/')
+	ps, err := strconv.Atoi(ref[lastSlash+1:])
+	if err != nil || ps <= 1 {
+		return
+	}
+	prefix := ref[:lastSlash+1]
+	minPS := max(1, ps-maxPatchsetLookback)
+	for prev := ps - 1; prev >= minPS; prev-- {
+		if h, ok := pushedRefs[prefix+strconv.Itoa(prev)]; ok {
+			dst[h] = struct{}{}
+		}
+	}
+}
+
+func hashSetToSlice(set map[entities.Hash]struct{}) []entities.Hash {
+	hashes := make([]entities.Hash, 0, len(set))
+	for h := range set {
+		hashes = append(hashes, h)
+	}
+	return hashes
+}
+
+// changedBranchTips returns the commits that branches (refs/heads/*) moved to
+// since the last push, each mapped to one branch that points to it. Helper
+// objects are needed for these commits even if another ref, such as a Gerrit
+// change ref, already pointed to them.
+func changedBranchTips(pushedRefs, newRefs map[string]entities.Hash) map[entities.Hash]string {
+	moved := make(map[entities.Hash]string)
+	for ref, commit := range newRefs {
+		if !strings.HasPrefix(ref, "refs/heads/") {
+			continue // change refs and tags never get helper objects
+		}
+		if pushedRefs[ref] == commit {
+			continue // branch did not move
+		}
+		moved[commit] = ref
+	}
+	return moved
+}
+
+// defaultBranchTips returns the commits that headTarget and refs/heads/main
+// point to in refs, each mapped to its branch. A headTarget outside refs/heads/
+// is ignored.
+func defaultBranchTips(refs map[string]entities.Hash, headTarget string) map[entities.Hash]string {
+	branchTips := make(map[entities.Hash]string)
+	for _, ref := range []string{headTarget, "refs/heads/main"} {
+		if commit, ok := refs[ref]; ok && strings.HasPrefix(ref, "refs/heads/") {
+			branchTips[commit] = ref
+		}
+	}
+	return branchTips
 }
 
 func refsEqual(a, b map[string]entities.Hash) bool {
@@ -674,11 +809,14 @@ func writePushedRefs(fileName string, pushedRefs map[string]entities.Hash) (retE
 		}
 	}()
 
+	bw := bufio.NewWriterSize(file, pushedRefsWriteBufSize)
 	for ref, hash := range pushedRefs {
-		_, err = fmt.Fprintln(file, hash, ref)
-		if err != nil {
+		if _, err = fmt.Fprintln(bw, hash, ref); err != nil {
 			return err
 		}
+	}
+	if err := bw.Flush(); err != nil {
+		return err
 	}
 
 	closed = true
@@ -734,21 +872,37 @@ func (s *pusher) SyncValidate(ctx context.Context, w io.Writer, nodeStaleTimeout
 	s.dagSync.Validate(ctx, w, nodeStaleTimeout)
 }
 
-// saveTreeHelperObjects saves deep-tree and digest-map helper objects
+const maxStartupHelperAttempts = 3
+
+// saveTreeHelperObjects saves deep-tree and digest-map helper objects for the
+// new branch tips and, once after the pusher starts (retried up to
+// maxStartupHelperAttempts times on error), for the tips of the default
+// branches. Trees that already have results are skipped.
 func (s *pusher) saveTreeHelperObjects(ctx context.Context) error {
-	commits := make([]entities.Hash, 0, len(s.newRefs))
-	refs := make([]string, 0, len(s.newRefs))
-	for h, ref := range s.newCommits {
-		if h == entities.ZeroHash || !strings.HasPrefix(string(ref), "refs/heads/") {
+	pending := make(map[entities.Hash]string)
+	maps.Copy(pending, s.newCommits)
+	checkingStartup := !s.startupHelpersDone && s.startupHelperAttempts < maxStartupHelperAttempts
+	if checkingStartup {
+		s.startupHelperAttempts++
+		maps.Copy(pending, defaultBranchTips(s.newRefs, s.headTarget))
+	}
+	commits := make([]entities.Hash, 0, len(pending))
+	refs := make([]string, 0, len(pending))
+	for commit, ref := range pending {
+		if commit == entities.ZeroHash || !strings.HasPrefix(string(ref), "refs/heads/") {
 			continue
 		}
 		refs = append(refs, ref)
-		commits = append(commits, h)
+		commits = append(commits, commit)
 	}
 	treeHashes, err := s.shgit.CommitTreeHashes(s.dirPath, commits)
 	if err != nil {
 		return err
 	}
+	if len(treeHashes) != len(refs) {
+		return fmt.Errorf("commit tree count mismatch: got %d for %d commits", len(treeHashes), len(commits))
+	}
+	refs, treeHashes = dedupTreeHashes(refs, treeHashes)
 
 	start := time.Now()
 	if err := s.saveDeepTree(ctx, refs, treeHashes); err != nil {
@@ -762,7 +916,28 @@ func (s *pusher) saveTreeHelperObjects(ctx context.Context) error {
 	}
 	log.Printf("Saving digest-map for %s took %s", s.config.Name(), time.Since(start))
 
+	if checkingStartup {
+		s.startupHelpersDone = true
+	}
 	return nil
+}
+
+func dedupTreeHashes(refs []string, treeHashes []entities.Hash) ([]string, []entities.Hash) {
+	if len(treeHashes) < 2 {
+		return refs, treeHashes
+	}
+	seen := make(map[entities.Hash]struct{}, len(treeHashes))
+	uniqueRefs := refs[:0]
+	uniqueTrees := treeHashes[:0]
+	for i, th := range treeHashes {
+		if _, dup := seen[th]; dup {
+			continue
+		}
+		seen[th] = struct{}{}
+		uniqueRefs = append(uniqueRefs, refs[i])
+		uniqueTrees = append(uniqueTrees, th)
+	}
+	return uniqueRefs, uniqueTrees
 }
 
 func (s *pusher) saveDigestMap(ctx context.Context, refs []string, treeHashes []entities.Hash) error {
@@ -787,7 +962,8 @@ func (s *pusher) saveDigestMap(ctx context.Context, refs []string, treeHashes []
 				Version: binding.CurrentDigestMapRequestVersion,
 				Tree:    t,
 			}
-			if err := request.Encode(); err != nil {
+			reqBytes, err := request.EncodeBytes()
+			if err != nil {
 				return fmt.Errorf("failed to encode digest map request for ref %s (%s): %w", refs[i], t, err)
 			}
 			result, err := s.store.MapResults(ctx, request.Hash)
@@ -801,13 +977,14 @@ func (s *pusher) saveDigestMap(ctx context.Context, refs []string, treeHashes []
 			if err != nil {
 				return fmt.Errorf("failed to build digest map for ref %s (%s): %w", refs[i], t, err)
 			}
-			if err := digestMap.Encode(); err != nil {
+			dmBytes, err := digestMap.EncodeBytes()
+			if err != nil {
 				return fmt.Errorf("failed to encode digest map for ref %s (%s): %w", refs[i], t, err)
 			}
-			if err := s.store.PutObject(ctx, digestMap.Hash, digestMap.Encoded); err != nil {
+			if err := s.store.PutObject(ctx, digestMap.Hash, dmBytes); err != nil {
 				return fmt.Errorf("failed to store digest map %s for ref %s: %w", digestMap.Hash, refs[i], err)
 			}
-			if err := s.store.PutObject(ctx, request.Hash, request.Encoded); err != nil {
+			if err := s.store.PutObject(ctx, request.Hash, reqBytes); err != nil {
 				return fmt.Errorf("failed to store digest map request %s for ref %s: %w", request.Hash, refs[i], err)
 			}
 			if err := s.abfsClient.AddMapResult(ctx, request.Hash, digestMap.Hash); err != nil {
@@ -838,7 +1015,8 @@ func (s *pusher) saveDeepTree(ctx context.Context, refs []string, treeHashes []e
 				Version: binding.CurrentDeepTreeRequestVersion,
 				Tree:    t,
 			}
-			if err := request.Encode(); err != nil {
+			reqBytes, err := request.EncodeBytes()
+			if err != nil {
 				return fmt.Errorf("failed to encode deeptree request for ref %s (%s): %w", refs[i], t, err)
 			}
 			result, err := s.store.MapResults(ctx, request.Hash)
@@ -860,7 +1038,7 @@ func (s *pusher) saveDeepTree(ctx context.Context, refs []string, treeHashes []e
 			if err != nil {
 				return fmt.Errorf("failed to add deep-tree %s for ref %s: %w", dt, refs[i], err)
 			}
-			if err := s.store.PutObject(ctx, request.Hash, request.Encoded); err != nil {
+			if err := s.store.PutObject(ctx, request.Hash, reqBytes); err != nil {
 				return fmt.Errorf("failed to add deep-tree request %s for ref %s: %w", request.Hash, refs[i], err)
 			}
 			if err := s.abfsClient.AddMapResult(ctx, request.Hash, dt); err != nil {
@@ -1002,10 +1180,11 @@ func (s *pusher) digestMapForTree(ctx context.Context, tree entities.Hash, sha25
 			}
 			if len(digestMap.Digests) >= binding.DigestMapThreshold {
 				// digest map full, so store the current and create new one
-				if err := digestMap.Encode(); err != nil {
+				dmBytes, err := digestMap.EncodeBytes()
+				if err != nil {
 					return fmt.Errorf("failed to encode full digest map: %w", err)
 				}
-				if err := s.store.PutObject(ctx, digestMap.Hash, digestMap.Encoded); err != nil {
+				if err := s.store.PutObject(ctx, digestMap.Hash, dmBytes); err != nil {
 					return fmt.Errorf("failed to store full digest map: %w", err)
 				}
 				previousDigestMaps = append(previousDigestMaps, digestMap.Hash)

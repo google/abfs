@@ -114,22 +114,6 @@ func (s *LoggingServer) Headers(ctx context.Context, keys []remote.Hash) ([]enti
 	return headers, err
 }
 
-// SHA256s implements remote.RemoteProvider.
-func (s *LoggingServer) SHA256(ctx context.Context, keys []remote.Hash) ([]entities.SHA256, error) {
-	start := time.Now()
-
-	shas, err := s.server.SHA256(ctx, keys)
-
-	notFounds := 0
-	for _, sha := range shas {
-		if sha.IsZero() {
-			notFounds++
-		}
-	}
-	s.logFunc(ctx, start, "SHA256(%s): not-found=%d", err, s.hashesToLog(keys), notFounds)
-	return shas, err
-}
-
 // GetObject implements remote.RemoteProvider.
 func (s *LoggingServer) GetObject(ctx context.Context, key remote.Hash) (remote.ContentReadCloser, error) {
 	start := time.Now()
@@ -213,6 +197,55 @@ func (s *LoggingServer) PutRefs(ctx context.Context, server string, project stri
 	s.logFunc(ctx, start, "PutRefs(%s,%s,[%d])", err, server, project, len(refs))
 
 	return err
+}
+
+// XchgRef implements remote.RemoteProvider.
+func (s *LoggingServer) XchgRef(ctx context.Context, server string, project string, ref string, desired remote.Hash, current remote.Hash) error {
+	start := time.Now()
+
+	err := s.server.XchgRef(ctx, server, project, ref, desired, current)
+
+	s.logFunc(ctx, start, "XchgRef(%s,%s,%s,%s->%s)", err, server, project, ref, current, desired)
+
+	return err
+}
+
+// XchgRefs implements remote.RemoteProvider.
+func (s *LoggingServer) XchgRefs(ctx context.Context, server string, project string, refs []remote.RefXchg) error {
+	start := time.Now()
+
+	err := s.server.XchgRefs(ctx, server, project, refs)
+
+	s.logFunc(ctx, start, "XchgRefs(%s,%s,[%d])", err, server, project, len(refs))
+
+	return err
+}
+
+// SHA256 implements remote.RemoteProvider.
+func (s *LoggingServer) SHA256(ctx context.Context, keys []remote.Hash) ([]entities.SHA256, error) {
+	start := time.Now()
+
+	shas, err := s.server.SHA256(ctx, keys)
+
+	notFounds := 0
+	for _, sha := range shas {
+		if sha.IsZero() {
+			notFounds++
+		}
+	}
+	s.logFunc(ctx, start, "SHA256(%s): not-found=%d", err, s.hashesToLog(keys), notFounds)
+	return shas, err
+}
+
+// DeepTree implements remote.RemoteProvider.
+func (s *LoggingServer) DeepTree(ctx context.Context, tree remote.Hash) (remote.Hash, error) {
+	start := time.Now()
+
+	result, err := s.server.DeepTree(ctx, tree)
+
+	s.logFunc(ctx, start, "DeepTree(%s): result=%s", err, tree, result)
+
+	return result, err
 }
 
 // Mark implements remote.RemoteProvider.

@@ -52,8 +52,14 @@ func TestConfigFromFlags(t *testing.T) {
 		"--no-object-compression",
 		"--rbe-instance", "rbe-inst",
 		"--rbe-remote", "rbe-rem",
+		"--rbe-cred-helper", "/usr/bin/sso-cred-helper",
+		"--rbe-cred-helper-args", "-scopes=a,b",
+		"--rbe-cred-helper-args", "-debug",
 		"--disable-tls",
 		"--eager-push",
+		"--disable-keep-alive-scan",
+		"--disable-local-gc-sweep",
+		"--max-mounts", "30",
 	}
 
 	err := fl.Parse(args)
@@ -116,12 +122,26 @@ func TestConfigFromFlags(t *testing.T) {
 	require.NotNil(overrides.RBERemote)
 	require.Equal("rbe-rem", *overrides.RBERemote)
 
+	require.NotNil(overrides.RBECredHelper)
+	require.Equal("/usr/bin/sso-cred-helper", *overrides.RBECredHelper)
+
+	require.NotNil(overrides.RBECredHelperArgs)
+	require.Equal([]string{"-scopes=a,b", "-debug"}, *overrides.RBECredHelperArgs)
+
 	require.NotNil(overrides.DisableTLS)
 	require.True(*overrides.DisableTLS)
 
 	require.NotNil(overrides.EagerPush)
 	require.True(*overrides.EagerPush)
 
+	require.NotNil(overrides.DisableKeepAliveScan)
+	require.True(*overrides.DisableKeepAliveScan)
+
+	require.NotNil(overrides.DisableLocalGCSweep)
+	require.True(*overrides.DisableLocalGCSweep)
+
+	require.NotNil(overrides.MaxMounts)
+	require.Equal(uint64(30), *overrides.MaxMounts)
 	// Unset fields
 	require.Nil(overrides.AuthType)
 }

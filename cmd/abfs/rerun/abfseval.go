@@ -146,6 +146,15 @@ func (c *rerunCmd) evalABFS() (*binding.EvalResponse, error) {
 	tapBinPath := "/tap"
 	localTap, err := exec.LookPath(tapNoCGo)
 	if err != nil {
+		if abfsBin, exeErr := os.Executable(); exeErr == nil {
+			tryPath := filepath.Join(filepath.Dir(abfsBin), tapNoCGo)
+			if info, statErr := os.Stat(tryPath); statErr == nil && !info.IsDir() {
+				localTap = tryPath
+				err = nil
+			}
+		}
+	}
+	if err != nil {
 		return nil, fmt.Errorf("binary %q not found in PATH", tapNoCGo)
 	}
 	if err := copyFile(localTap, path.Join(c.rootDir, tapBinPath)); err != nil {

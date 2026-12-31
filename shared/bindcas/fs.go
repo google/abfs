@@ -25,6 +25,7 @@ import (
 
 	"github.com/google/abfs/cas/cas"
 	"github.com/google/abfs/cas/fs"
+	"github.com/google/abfs/cas/fs/casmount"
 	"github.com/google/abfs/cas/fs/gitindex"
 	"github.com/google/abfs/cas/fs/xattr"
 	"github.com/google/abfs/cas/hash"
@@ -34,6 +35,7 @@ import (
 
 	"github.com/google/abfs/shared/cmd/clierr"
 	"github.com/google/abfs/shared/entities"
+	"github.com/google/abfs/shared/instance"
 )
 
 // Binding to underlying CAS filesystem, present a CAS FS/FSAPI interface for ABFS
@@ -79,17 +81,20 @@ type CASFS interface {
 	CreateGitIndexFromTree(ctx context.Context, path, directory, worktree string, root gitindex.TreeDirectory) error
 	WriteGitIndex(indexPath string, res *gitindex.Result) error
 	Tap(cmd *exec.Cmd) (*fs.TapCmdResult, error)
+	TapStream(cmd *exec.Cmd, eventHandler func(*fs.TapFSEntry)) (*fs.TapInfo, error)
 	TapResolved(cmd *exec.Cmd) (*fs.TapCmdResolvedResult, error)
 	Status() (*fs.Status, error)
 	SetDefaultTap()
+	SetTap(dir string)
 }
 
 type CASBackendStat = fs.BackendStat
 type CASHashStat = fs.HashStat
 
 type casfs struct {
-	casapi fs.FS
-	fsapi  fs.FSAPI
+	casapi  fs.FS
+	fsapi   fs.FSAPI
+	tapPath string
 }
 
 var _ CASFS = (*casfs)(nil)
@@ -273,6 +278,18 @@ func (c *casfs) Tap(cmd *exec.Cmd) (*fs.TapCmdResult, error) {
 	return c.casapi.Tap(cmd)
 }
 
+// TapStream runs cmd under tap tracing and streams each event to eventHandler.
+func (c *casfs) TapStream(cmd *exec.Cmd, eventHandler func(*fs.TapFSEntry)) (*fs.TapInfo, error) {
+	if eventHandler == nil {
+		eventHandler = func(*fs.TapFSEntry) {}
+	}
+	tapPath := c.tapPath
+	if tapPath == "" && c.casapi != nil {
+		tapPath = path.Join(c.casapi.MountPath(), ControlDirName, "tap")
+	}
+	return xattr.RunTap(cmd, hashers.CreateHasher(hashers.HasherTypeSHA1), tapPath, nil, eventHandler)
+}
+
 // Tap the input command and resolve the files when complete
 func (c *casfs) TapResolved(cmd *exec.Cmd) (*fs.TapCmdResolvedResult, error) {
 	return c.casapi.TapResolved(cmd)
@@ -283,7 +300,11 @@ func (c *casfs) Status() (*fs.Status, error) {
 	return c.casapi.Status()
 }
 func (c *casfs) SetDefaultTap() {
-	xattr.SetTapPath(c.casapi, path.Join(c.casapi.MountPath(), ControlDirName, "tap"))
+	c.SetTap(c.casapi.MountPath())
+}
+func (c *casfs) SetTap(dir string) {
+	c.tapPath = path.Join(dir, ControlDirName, "tap")
+	xattr.SetTapPath(c.casapi, c.tapPath)
 }
 
 // For most clients within ABFS provide a single interface to an external mounted
@@ -420,6 +441,11 @@ func Tap(cmd *exec.Cmd) (*fs.TapCmdResult, error) {
 	return gCas.Tap(cmd)
 }
 
+// TapStream runs cmd under tap tracing on the global CASFS instance.
+func TapStream(cmd *exec.Cmd, eventHandler func(*fs.TapFSEntry)) (*fs.TapInfo, error) {
+	return gCas.TapStream(cmd, eventHandler)
+}
+
 func TapResolved(cmd *exec.Cmd) (*fs.TapCmdResolvedResult, error) {
 	return gCas.TapResolved(cmd)
 }
@@ -478,6 +504,19 @@ func addSlash(p string) string {
 		return p
 	}
 	return p + "/"
+}
+
+func MountPointsForType(mntType string) ([]string, error) {
+	cmd := exec.Command("findmnt", "-t", mntType, "-n", "-o", "TARGET")
+	b, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+	s := strings.TrimSpace(string(b))
+	if s == "" {
+		return []string{}, nil
+	}
+	return strings.Split(s, "\n"), nil
 }
 
 func MountInfoForPath(path string) (*procfs.Mount, error) {
@@ -566,5 +605,39 @@ func CheckMountPoint(mountPoint string, force bool) error {
 		return clierr.CLIErr("Cannot use current working directory as a mount point.")
 	}
 
+	return nil
+}
+
+// CheckMaxMounts verifies that mounting a new casfs filesystem for cfg.CacheDir
+// will not exceed cfg.MaxMounts. A MaxMounts of 0 disables the limit, and
+// non-kmod filesystem types (e.g. ext) are skipped because they attach to an
+// existing mount rather than creating a new one.
+func CheckMaxMounts(cfg *instance.Config) error {
+	if cfg == nil || cfg.FSType != instance.CASFSTypeKmod {
+		return nil
+	}
+	return checkMaxMounts(cfg.CacheDir, cfg.MaxMounts, casmount.ActiveScratches)
+}
+
+func checkMaxMounts(
+	cacheDir string,
+	maxMounts uint64,
+	activeFn func(string) (map[string]bool, error),
+) error {
+	if maxMounts == 0 || cacheDir == "" {
+		return nil
+	}
+
+	active, err := activeFn(cacheDir)
+	if err != nil {
+		return fmt.Errorf("failed to check active mounts: %w", err)
+	}
+
+	if uint64(len(active)) >= maxMounts {
+		return clierr.CLIErr(
+			"Maximum number of active mounts reached (%d/%d). Unmount an unused mount with `abfs unmount <mount-point>` or increase `max-mounts` in config.",
+			len(active), maxMounts,
+		)
+	}
 	return nil
 }

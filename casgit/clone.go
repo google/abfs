@@ -27,7 +27,6 @@ import (
 	"strings"
 
 	"github.com/google/abfs/binding"
-	"github.com/google/abfs/maps"
 	"github.com/google/abfs/shared/cmd/clierr"
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/objects/gitobjects"
@@ -37,6 +36,10 @@ const (
 	RepoPacksDir = "packs"
 	RepoDirName  = ".repo"
 )
+
+// ErrRemoteBranchNotFound indicates that the requested branch ref was not found
+// on the remote server.
+var ErrRemoteBranchNotFound = errors.New("remote branch not found")
 
 type cloneSource int
 
@@ -53,6 +56,7 @@ type CloneOptions struct {
 	Commit           entities.Hash
 	TreeHash         entities.Hash
 	Branch           string
+	TrackingRefs     []string
 	SingleBranch     bool
 	NoTags           bool
 	GitDir           string
@@ -137,6 +141,9 @@ func (c *GitClone) clone(ctx context.Context) (returnErr error) {
 	if err := c.casgit.casfs.SetExcluded(c.gitDir, true); err != nil {
 		return err
 	}
+	if err := WriteABFSInitializedMarker(c.GitDir); err != nil {
+		return err
+	}
 
 	if !c.Quiet {
 		fmt.Printf("Cloning %s branch %s into %q...\n", c.RemoteRepo, c.Branch, c.Directory)
@@ -172,19 +179,8 @@ func (c *GitClone) clone(ctx context.Context) (returnErr error) {
 		treeHash = c.TreeHash
 	}
 
-	mapObj, err := maps.Map(ctx, binding.NewDeepTreeRequest(treeHash, c.casgit.store))
+	deepTree, err := c.initWorktree(ctx, c.absDirectory, treeHash)
 	if err != nil {
-		return fmt.Errorf("cannot create deeptree for project %s (tree=%s): %w", c.Directory, treeHash, err)
-	}
-
-	deepTree := mapObj.(*gitobjects.DeepTreeObject)
-
-	if err := c.casgit.casfs.SetDeepTree(c.Directory, mapObj.GetHash()); err != nil {
-		return err
-	}
-
-	indexPath := path.Join(c.GitDir, "index")
-	if err := c.casgit.WriteIndexFromDeepTree(c.absDirectory, deepTree, indexPath); err != nil {
 		return err
 	}
 
@@ -203,7 +199,7 @@ func (c *GitClone) clone(ctx context.Context) (returnErr error) {
 		return err
 	}
 
-	if err := c.writeRefs(); err != nil {
+	if err := c.writeRefs(ctx); err != nil {
 		return err
 	}
 
@@ -227,6 +223,23 @@ func (c *GitClone) clone(ctx context.Context) (returnErr error) {
 	return nil
 }
 
+func (r *GitRepo) initWorktree(ctx context.Context, absWorkDir string, treeHash entities.Hash) (*gitobjects.DeepTreeObject, error) {
+	deepTree, err := binding.DeepTreeForTree(ctx, treeHash, r.casgit.store)
+	if err != nil {
+		return nil, fmt.Errorf("cannot create deeptree for project %s (tree=%s): %w", r.workDir, treeHash, err)
+	}
+
+	if err := r.casgit.casfs.SetDeepTree(r.workDir, deepTree.GetHash()); err != nil {
+		return nil, err
+	}
+
+	indexPath := path.Join(r.gitDir, "index")
+	if err := r.casgit.WriteIndexFromDeepTree(absWorkDir, deepTree, indexPath); err != nil {
+		return nil, err
+	}
+	return deepTree, nil
+}
+
 func (c *GitClone) resolveBranch(ctx context.Context) error {
 	hash, branchRef, err := c.casgit.ResolveRef(ctx, c.server, c.project, c.Branch)
 	if err != nil {
@@ -244,7 +257,7 @@ func (c *GitClone) resolveBranch(ctx context.Context) error {
 		hash = entities.ZeroHash
 	}
 	if hash.IsZero() {
-		return fmt.Errorf("remote branch %s not found in upstream %s/%s", c.Branch, c.server, c.project)
+		return fmt.Errorf("%w: remote branch %s not found in upstream %s/%s", ErrRemoteBranchNotFound, c.Branch, c.server, c.project)
 	}
 	if c.cloneSource == cloneSourceBranch && !strings.HasPrefix(c.branchRef, "refs/heads/") {
 		return fmt.Errorf("remote branch %s is not a branch", c.Branch)
@@ -259,7 +272,16 @@ func (c *GitClone) setDefaultBranch(ctx context.Context) error {
 	}
 
 	if ref == "" {
-		// TODO: git checks global config for `init.defaultBranch` first.
+		if defaultBranch := c.casgit.DefaultBranchFromGitConfig(); defaultBranch != "" {
+			if h, _, err := c.casgit.ResolveRef(ctx, c.server, c.project, defaultBranch); err == nil && !h.IsZero() {
+				c.Branch = defaultBranch
+				return nil
+			}
+		}
+		if h, _, err := c.casgit.ResolveRef(ctx, c.server, c.project, "main"); err == nil && !h.IsZero() {
+			c.Branch = "main"
+			return nil
+		}
 		c.Branch = "master"
 	} else {
 		c.Branch = strings.TrimPrefix(ref, "refs/heads/")
@@ -295,14 +317,14 @@ func checkDirForClone(dir string, requireEmpty bool) (bool, error) {
 	return false, nil
 }
 
-func (c *GitClone) writeRefs() error {
+func (c *GitClone) writeRefs(ctx context.Context) error {
 	if err := os.Mkdir(path.Join(c.GitDir, "refs"), 0755); err != nil {
 		if !errors.Is(err, fs.ErrExist) {
 			return err
 		}
 	}
 
-	refs, err := c.getRefs()
+	refs, err := c.getRefs(ctx)
 	if err != nil {
 		return err
 	}
@@ -324,11 +346,11 @@ func (c *GitClone) writeRefs() error {
 	return nil
 }
 
-func (c *GitClone) getRefs() (map[string]string, error) {
+func (c *GitClone) getRefs(ctx context.Context) (map[string]string, error) {
 	refs := make(map[string]string)
 
 	if !c.SingleBranch {
-		heads, err := c.casgit.client.Store().SearchRefs(c.server, c.project, "refs/heads/", 0)
+		heads, err := c.casgit.store.SearchRefs(ctx, c.server, c.project, "refs/heads/", 0)
 		if err != nil {
 			return nil, err
 		}
@@ -336,12 +358,17 @@ func (c *GitClone) getRefs() (map[string]string, error) {
 			refName := strings.TrimPrefix(ref.Ref, "refs/heads/")
 			refs[fmt.Sprintf("refs/remotes/%s/%s", c.Origin, refName)] = ref.Hash.String()
 		}
-	} else if c.Branch != "" {
-		refs[fmt.Sprintf("refs/remotes/%s/%s", c.Origin, c.Branch)] = c.commitHash.String()
+	} else if branch := strings.TrimPrefix(c.Branch, "refs/heads/"); branch != "" {
+		refs[fmt.Sprintf("refs/remotes/%s/%s", c.Origin, branch)] = c.commitHash.String()
+	}
+	for _, ref := range c.TrackingRefs {
+		if ref != "" {
+			refs[ref] = c.commitHash.String()
+		}
 	}
 
 	if !c.NoTags {
-		tags, err := c.casgit.client.Store().SearchRefs(c.server, c.project, "refs/tags/", 0)
+		tags, err := c.casgit.store.SearchRefs(ctx, c.server, c.project, "refs/tags/", 0)
 		if err != nil {
 			return nil, err
 		}
@@ -392,6 +419,8 @@ func (c *GitClone) writeConfig() (returnErr error) {
 		fetchSpec = fmt.Sprintf("%s:%s", c.branchRef, c.branchRef)
 	} else if c.SingleBranch && c.cloneSource != cloneSourceCommit {
 		fetchSpec = fmt.Sprintf("%s:refs/remotes/%s/%s", c.branchRef, c.Origin, c.Branch)
+	} else if branch := strings.TrimPrefix(c.Branch, "refs/heads/"); c.SingleBranch && branch != "" {
+		fetchSpec = fmt.Sprintf("refs/heads/%s:refs/remotes/%s/%s", branch, c.Origin, branch)
 	} else {
 		fetchSpec = fmt.Sprintf("refs/heads/*:refs/remotes/%s/*", c.Origin)
 	}

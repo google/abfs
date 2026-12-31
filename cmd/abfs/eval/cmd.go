@@ -20,6 +20,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 
 	"github.com/spf13/pflag"
 
@@ -88,6 +89,15 @@ func (c *evalCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 
 func (c *evalCmd) run(ctx context.Context) error {
 	localTap, err := exec.LookPath(tapNoCGo)
+	if err != nil {
+		if abfsBin, exeErr := os.Executable(); exeErr == nil {
+			tryPath := filepath.Join(filepath.Dir(abfsBin), tapNoCGo)
+			if info, statErr := os.Stat(tryPath); statErr == nil && !info.IsDir() {
+				localTap = tryPath
+				err = nil
+			}
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("binary %q not found in PATH", tapNoCGo)
 	}

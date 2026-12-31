@@ -21,8 +21,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/google/abfs/manifest"
+	"github.com/go-git/go-git/v5/plumbing/object"
 
 	"github.com/google/abfs/binding"
 	"github.com/google/abfs/casgit"
@@ -98,11 +98,12 @@ type HTTPMount interface {
 }
 
 type MountInfo struct {
-	CacheDir       string
-	LocalOnly      bool
-	FetchTimeout   time.Duration
-	PartialClone   bool
-	RemoteReadOnly bool
+	CacheDir             string
+	LocalOnly            bool
+	FetchTimeout         time.Duration
+	PartialClone         bool
+	RemoteReadOnly       bool
+	DisableKeepAliveScan bool
 }
 
 type Mount interface {

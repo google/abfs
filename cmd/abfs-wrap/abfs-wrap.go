@@ -25,6 +25,7 @@ import (
 	"os/exec"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 
@@ -87,6 +88,10 @@ var allowedVars = []string{
 	"TOP",
 	"UNZIP_DISABLE_ZIPBOMB_DETECTION",
 }
+
+// extraAllowedVars are additional allowed environment variables, for example
+// vendor-specific build variables.
+var extraAllowedVars []string
 
 // User provided ':' separated list of environment variables to allow
 const (
@@ -200,7 +205,7 @@ func fetchInputs(inputPaths, inputLists []string) (entities.Patch, error) {
 func allAllowedVars() []string {
 	value := strings.TrimSpace(os.Getenv(allowedEnvVar))
 	if value == "" {
-		return allowedVars
+		return slices.Concat(allowedVars, extraAllowedVars)
 	}
 
 	splits := strings.Split(value, ":")
@@ -208,9 +213,10 @@ func allAllowedVars() []string {
 		splits[idx] = strings.TrimSpace(splits[idx])
 	}
 
-	sz := len(splits) + len(allowedVars)
+	sz := len(splits) + len(allowedVars) + len(extraAllowedVars)
 	all := make([]string, 0, sz)
 	all = append(all, allowedVars...)
+	all = append(all, extraAllowedVars...)
 	all = append(all, splits...)
 
 	return all

@@ -67,7 +67,7 @@ func (p *Pusher) Push(obj *shellgit.ObjectTypeName) (retErr error) {
 		}
 		sizes := make([]int64, len(tree.Entries))
 		for i, ent := range tree.Entries {
-			// there might be invalid git mode 100744, so we couldn't use IsFile() to check
+			// b/314698435: there might be invalid git mode 100744, so we couldn't use IsFile() to check
 			if ent.Mode != filemode.Dir && ent.Mode != filemode.Submodule {
 				size, err := p.repo.Storer.EncodedObjectSize(ent.Hash)
 				if err != nil {

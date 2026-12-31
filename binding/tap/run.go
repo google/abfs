@@ -16,6 +16,7 @@ package tap
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -79,7 +80,6 @@ func RunTapCmd(cmd *exec.Cmd, tapPath string, showRaw bool, prefix string, stric
 	if err := syscall.Setpgid(0, 0); err != nil {
 		return nil, err
 	}
-
 	if tapPath == "" {
 		// Search for tap path
 		tapDir, err := baseTapDir(outDir)
@@ -118,7 +118,7 @@ func RunTapCmd(cmd *exec.Cmd, tapPath string, showRaw bool, prefix string, stric
 		decodeErr = TapDecode(tapReader, taps)
 	}()
 	snap := &snapshot{prefix: prefix, hashStat: bindcas.HashStat}
-	tapsPatch := newTapsPatch(snap, strict, outDir)
+	tapsPatch := newTapsPatch(snap, strict, outDir, tmpDirFromCmd(cmd))
 
 	go func() {
 		defer wg.Done()
@@ -161,6 +161,18 @@ func RunTapCmd(cmd *exec.Cmd, tapPath string, showRaw bool, prefix string, stric
 	}
 
 	return tapResult, nil
+}
+
+func tmpDirFromCmd(cmd *exec.Cmd) string {
+	if cmd != nil && cmd.Env != nil {
+		for i := len(cmd.Env) - 1; i >= 0; i-- {
+			if val, ok := strings.CutPrefix(cmd.Env[i], "TMPDIR="); ok {
+				return val
+			}
+		}
+		return ""
+	}
+	return os.Getenv("TMPDIR")
 }
 
 func entriesToPatch(entries map[string]*entities.PatchEntry) entities.Patch {
@@ -209,12 +221,18 @@ func updateResult(tapResult *entities.TapCmdResult, s *tapsPatch, snap *snapshot
 	grp.SetLimit(concurrency)
 
 	for i, item := range items {
+		state := defState
+		if s.isTempPath(item.path) {
+			state = entities.PatchEntryInfoTempPath
+		}
+
 		if item.mode.IsDir() {
 			tapResult.WritePatch[i] = &entities.PatchEntry{
-				Path: item.path,
-				Mode: entities.ModeToFileMode(item.mode),
-				Hash: entities.ZeroHash,
-				Size: 0,
+				Path:  item.path,
+				Mode:  entities.ModeToFileMode(item.mode),
+				Hash:  entities.ZeroHash,
+				Size:  0,
+				State: state,
 			}
 			continue
 		}
@@ -224,6 +242,7 @@ func updateResult(tapResult *entities.TapCmdResult, s *tapsPatch, snap *snapshot
 			if err != nil {
 				return err
 			}
+			pe.State = state
 			tapResult.WritePatch[i] = pe
 			return nil
 		})
@@ -267,6 +286,9 @@ func TapCommand(cmd string, chroot, outDir string, strictTappingOff bool, snapsh
 	}
 	r := run.RunCommand(tapCmd)
 	if r.Err != nil {
+		if msg := strings.TrimSpace(r.Stderr); msg != "" && len(r.Stdout) == 0 {
+			return result, errors.New(msg)
+		}
 		return result, r.Err
 	}
 

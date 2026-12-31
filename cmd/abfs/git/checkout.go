@@ -36,6 +36,7 @@ type checkoutCmd struct {
 	*cmd.CachemanProvider
 
 	casgit.CheckoutOptions
+	NoRefUpdate bool
 
 	track    string
 	noTrack  bool
@@ -89,6 +90,10 @@ func (c *checkoutCmd) RegisterFlags(fl *pflag.FlagSet) {
 	fl.BoolVarP(&c.quiet, "quiet", "q", false, "suppress progress reporting")
 	fl.BoolVar(&c.progress, "progress", false, "force progress reporting")
 	fl.BoolVar(&c.noProg, "no-progress", false, "suppress progress reporting")
+	fl.BoolVar(&c.NoRefUpdate, "no-ref-update", false, "only materialize tree and index, do not update HEAD or refs")
+	if err := fl.MarkHidden("no-ref-update"); err != nil {
+		panic(err)
+	}
 
 	fl.BoolVar(&c.detach, "detach", false, "detach HEAD at named commit")
 
@@ -183,9 +188,13 @@ func (c *checkoutCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 }
 
 func (c *checkoutCmd) run(ctx context.Context) error {
-	pwd, err := os.Getwd()
-	if err != nil {
-		return err
+	var err error
+	pwd := c.dir
+	if pwd == "" {
+		pwd, err = os.Getwd()
+		if err != nil {
+			return err
+		}
 	}
 
 	gitDir, err := casgit.FindGitDir(pwd)
@@ -222,6 +231,8 @@ func (c *checkoutCmd) run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+
+	c.CheckoutOptions.NoRefUpdate = c.NoRefUpdate
 
 	return casgitObj.Checkout(ctx, c.CheckoutOptions)
 }

@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2025 Google LLC
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -166,6 +166,19 @@ func TestTapTrack(t *testing.T) {
 		want := []fileOp{
 			{"/f/g/c/d/e", 0644},
 			{"/f/g/h", 0644},
+		}
+		verifyWalk(t, tr, want)
+	})
+
+	t.Run("add-dir-preserves-children", func(t *testing.T) {
+		tr := NewTapTrack()
+		tr.Add("/a/b", fs.ModeDir|0755)
+		tr.Add("/a/b/c", 0644)
+		tr.Add("/a/b", fs.ModeDir|0700)
+
+		want := []fileOp{
+			{"/a/b", fs.ModeDir | 0700},
+			{"/a/b/c", 0644},
 		}
 		verifyWalk(t, tr, want)
 	})

@@ -59,13 +59,8 @@ func (s *Service) RunAction(ctx context.Context, action string) error {
 	return cmd.Run()
 }
 
-// UnitFile returns the path of the service's systemd user unit file.
-func (s *Service) UnitFile() string {
-	return fmt.Sprintf("%s/.config/systemd/user/%s.service", os.ExpandEnv("$HOME"), s.Name)
-}
-
 func (s *Service) writeServiceFile() (retErr error) {
-	serviceFile := s.UnitFile()
+	serviceFile := fmt.Sprintf("%s/.config/systemd/user/%s.service", os.ExpandEnv("$HOME"), s.Name)
 	if err := os.MkdirAll(path.Dir(serviceFile), 0700); err != nil {
 		return err
 	}
@@ -79,6 +74,11 @@ func (s *Service) writeServiceFile() (retErr error) {
 	stdoutFile := s.StdoutFile
 	if stdoutFile == "" {
 		stdoutFile = s.LogFile
+	}
+	if stdoutFile != "" {
+		if err := os.MkdirAll(path.Dir(stdoutFile), 0700); err != nil {
+			return err
+		}
 	}
 
 	execBin := ""

@@ -50,6 +50,11 @@ func init() {
 	})
 }
 
+func (e *MountDetails) EncodeBytes() ([]byte, error) {
+	e.Hash = Hash{}
+	return ObjectJSONEncodeBytes(e, ObjectTypeMountDetails)
+}
+
 func (e *MountDetails) Encode() error {
 	return ObjectJSONEncode(e, ObjectTypeMountDetails)
 }
@@ -83,12 +88,18 @@ type UnmountDetails struct {
 	ABFSKillDuration float64
 	UnmountDuration  float64
 	UnmountBusy      float64
+	Reason           WSMountInactiveReason `json:",omitzero"`
 }
 
 func init() {
 	objects.Factory.Register(ObjectTypeUnmountDetails, func() Object {
 		return new(UnmountDetails)
 	})
+}
+
+func (e *UnmountDetails) EncodeBytes() ([]byte, error) {
+	e.Hash = Hash{}
+	return ObjectJSONEncodeBytes(e, ObjectTypeUnmountDetails)
 }
 
 func (e *UnmountDetails) Encode() error {

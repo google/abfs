@@ -31,6 +31,11 @@ import (
 	pb "github.com/google/abfs/shared/remote/grpc/proto"
 )
 
+const (
+	streamRetryMaxAttempts    = transientRetryMaxAttempts
+	streamRetryInitialBackoff = transientRetryInitialBackoff
+)
+
 var chunkBufferPool = sync.Pool{
 	New: func() any {
 		buf := make([]byte, MaxMessageSize)
@@ -45,6 +50,9 @@ type Stream interface {
 }
 
 type recvStream struct {
+	// ctx allows us to cancel the stream like if it is sleeping before a retry. We
+	// can't use stream.Context() because we are replacing the internal stream on failure.
+	ctx            context.Context
 	key            entities.Hash
 	encoding       string
 	stream         Stream
@@ -64,15 +72,20 @@ type Chunker interface {
 var _ remote.ContentReadCloser = (*recvStream)(nil)
 
 func newSimpleRecvStream(stream Stream, newChunker func() Chunker, releaseChunker func(Chunker)) (*recvStream, error) {
-	return newRecvStream(stream, nil, newChunker, releaseChunker)
+	// A simple stream is never reopened, so it never waits on a context.
+	return newRecvStream(context.Background(), stream, nil, newChunker, releaseChunker)
 }
 
-func newResumableRecvStream(openStream func() (Stream, error), newChunker func() Chunker, releaseChunker func(Chunker)) (*recvStream, error) {
-	return newRecvStream(nil, openStream, newChunker, releaseChunker)
+// newResumableRecvStream reopens the stream with openStream to resume it after a retryable error. ctx should be the
+// context of the streams that openStream opens. Not the stream's own Context(), which gRPC cancels when the stream
+// fails.
+func newResumableRecvStream(ctx context.Context, openStream func() (Stream, error), newChunker func() Chunker, releaseChunker func(Chunker)) (*recvStream, error) {
+	return newRecvStream(ctx, nil, openStream, newChunker, releaseChunker)
 }
 
-func newRecvStream(stream Stream, openStream func() (Stream, error), newChunker func() Chunker, releaseChunker func(Chunker)) (*recvStream, error) {
+func newRecvStream(ctx context.Context, stream Stream, openStream func() (Stream, error), newChunker func() Chunker, releaseChunker func(Chunker)) (*recvStream, error) {
 	s := &recvStream{
+		ctx:            ctx,
 		stream:         stream,
 		openStream:     openStream,
 		newChunker:     newChunker,
@@ -140,7 +153,19 @@ func (s *recvStream) Read(p []byte) (n int, err error) {
 	return n, nil
 }
 
+func isRetryableStreamError(err error, last bool) bool {
+	if isTransientProxyError(err) {
+		return true
+	}
+	switch status.Code(err) {
+	case codes.Unavailable, codes.ResourceExhausted:
+		return true
+	}
+	return errors.Is(err, io.EOF) && !last
+}
+
 func (s *recvStream) receive() error {
+	failures := 0 // per receive() call: reset once a chunk is returned to Read
 	for {
 		if len(s.buf) > 0 {
 			return nil
@@ -154,6 +179,7 @@ func (s *recvStream) receive() error {
 		chunker := s.newChunker()
 		err := s.stream.RecvMsg(chunker)
 		if err == nil {
+			// success/expected case
 			chunk := chunker.GetChunk()
 			if len(chunk.Key) > 0 {
 				s.key = HashFromInputBytes(chunk.Key)
@@ -173,19 +199,25 @@ func (s *recvStream) receive() error {
 			s.releaseChunker(chunker)
 		}
 
-		// Check if retryable
-		code := status.Code(err)
-		shouldRetry := code == codes.Unavailable || code == codes.ResourceExhausted || (err == io.EOF && !s.last)
+		// we only get here if err != nil
+		for {
+			if !isRetryableStreamError(err, s.last) || s.openStream == nil || failures+1 >= streamRetryMaxAttempts {
+				return rewrapNotFound(err)
+			}
+			backoff := streamRetryInitialBackoff << failures
+			failures++
 
-		if !shouldRetry || s.openStream == nil {
-			return rewrapNotFound(err)
+			select {
+			case <-s.ctx.Done():
+				return status.FromContextError(s.ctx.Err()).Err()
+			case <-time.After(backoff):
+			}
+			if err = s.reopenAndSkip(); err == nil {
+				break // stream was reopened, so break out of error retry loop
+			}
+			// if reopening errors, we loop back through with failures incremented
 		}
 
-		// Retry logic
-		time.Sleep(100 * time.Millisecond) // Simple backoff
-		if err := s.reopenAndSkip(); err != nil {
-			return err
-		}
 		if len(s.buf) > 0 || s.last {
 			return nil
 		}

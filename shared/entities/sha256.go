@@ -16,10 +16,9 @@ package entities
 
 import (
 	"encoding"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
-
-	"github.com/google/abfs/third_party/go-git/plumbing"
 )
 
 var _ json.Marshaler = (*SHA256)(nil)
@@ -28,42 +27,45 @@ var _ json.Unmarshaler = (*SHA256)(nil)
 var _ encoding.TextMarshaler = (*SHA256)(nil)
 var _ encoding.TextUnmarshaler = (*SHA256)(nil)
 
-// The basic SHA-256 helpers below delegate to the go-git-derived code in
-// third_party/go-git.
-
 const (
 	// SHA256Size is the number of bytes in a SHA256.
-	SHA256Size = plumbing.SHA256Size
+	SHA256Size = 32
 	// SHA256HexSize is the length of a SHA256 in hexadecimal notation.
-	SHA256HexSize = plumbing.SHA256HexSize
+	SHA256HexSize = 64
 )
 
 // SHA256 is a SHA-256 content hash.
 type SHA256 [SHA256Size]byte
 
-var (
-	ZeroSHA256 = SHA256(plumbing.ZeroSHA256)
-)
+// ZeroSHA256 is the zero value of SHA256.
+var ZeroSHA256 SHA256
 
 // String returns h in hexadecimal notation.
 func (h SHA256) String() string {
-	return plumbing.SHA256(h).String()
+	return hex.EncodeToString(h[:])
 }
 
 // IsZero reports whether h is the zero hash.
 func (h SHA256) IsZero() bool {
-	return plumbing.SHA256(h).IsZero()
+	return h == ZeroSHA256
 }
 
 // NewSHA256 parses a hexadecimal SHA-256 hash. Invalid input yields a zero or
 // partial hash; use IsSHA256 to validate first.
 func NewSHA256(s string) SHA256 {
-	return SHA256(plumbing.NewSHA256(s))
+	var h SHA256
+	b, _ := hex.DecodeString(s)
+	copy(h[:], b)
+	return h
 }
 
 // IsSHA256 reports whether s is a valid hexadecimal SHA-256 hash.
 func IsSHA256(s string) bool {
-	return plumbing.IsSHA256(s)
+	if len(s) != SHA256HexSize {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
 }
 
 // MarshalJSON implements the json.Marshaler interface for SHA256.

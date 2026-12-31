@@ -6,22 +6,35 @@ At its core, the ABFS remote service runs a Content-Addressable Storage (CAS) se
 
 The source is pulled from your Gerrit (or other Git) host and pushed to the CAS server. Our component **Git-pusher** accomplishes this. It fetches new changes using git, pushes blobs, objects, refs, etc. to the CAS server, and sleeps before the next fetch. It supports horizontally scaling and is usually run with 3 pushers in the pool.
 
+## Choose a CAS server
+
+**ABFS doesn't require a cloud provider.** This guide walks you through running a [file-based server](#file-based-server) on a single machine. This server works and is actively tested, but it hasn't been scaled and used at Google as much as the Google Cloud implementation.
+
+If you want to run on Google Cloud or need to scale horizontally, see the [Google Cloud setup guide](GCP.md). Google uses this backend internally. Both backends work with the same ABFS clients and git-pushers.
+
+| | File-based | Google Cloud |
+| --- | --- | --- |
+| Storage | A directory on the CAS server's disk | Spanner, Bigtable and Cloud Storage |
+| Scaling | Scale up one machine by adding disk capacity, memory or CPU. | Scale out by adding stateless CAS servers behind a load balancer. Scale storage separately. |
+| Availability | If the server goes down, clients must wait for it to come back or for you to restore its data. | With multiple replicas, a load balancer can route requests to healthy servers. The replicas share the same storage. |
+| Operations | You manage the host, disk space and backups. | You manage the server fleet, cloud permissions, service capacity and costs. |
+
 ## First Time Setup
 
 ### Prerequisites
 
 These instructions assume that you have installed ABFS on all of the machines you are working on. The client machine also needs CASFS installed. See the [main README doc](../../README.md) for installation instructions.
 
-We suggest 5 machines total:
+For a file-based deployment, we suggest 5 machines total:
 
-* 1 CAS server that needs a large disk. This will store a clone of your entire Android source history and also all build artifacts you produce. This initial release doesn’t contain any garbage collection features so this will need to be discarded when it is full. We run a 64 core VM with 512GB of RAM, but the CPU utilization is low and the minimum specs haven’t been tested here.  
-* 3 git-pusher servers. We run 3 96 core VMs with 768GB of RAM, but again the CPU utilization is low. The initial run where they need to push your entire git history is more demanding than the maintenance running where only new changes are fetched and pushed. It’s possible to downsize the VMs after the initial push is complete, but the minimum has not been tested.  
+* 1 CAS server with enough disk space for your Git history and build artifacts.
+* 3 git-pusher servers. We run 3 96 core VMs with 768GB of RAM, but again the CPU utilization is low. The initial run where they need to push your entire git history is more demanding than the maintenance running where only new changes are fetched and pushed. It’s possible to downsize the VMs after the initial push is complete, but the minimum has not been tested.
 * 1 client machine used for configuring and testing out the CAS server
 
 <details>
-<summary>CAS Server</summary>
+<summary>CAS server sizing and storage</summary>
 
-The current release stores all source code, developer code changes, intermediate and build artifacts, etc. on a single server. This will need to be periodically wiped and started over since the contents are not garbage collected. The plan is to make this smoother in upcoming releases. There is a warning for developers in [WORKSPACES.md](../android-dev/WORKSPACES.md#not-for-permanent-source-control) that their changes should be merged or backed up to a different source control system since the ABFS server won't live forever.
+For the file-based server, we run a 64-core VM with 512 GB of RAM. CPU utilization is low, but we haven't tested the minimum requirements. With either backend, plan for storage growth. The CAS server doesn't garbage collect unused build artifacts. Developers should [back up their changes](../android-dev/WORKSPACES.md#not-for-permanent-source-control) in version control before you replace a full store.
 
 Depending on your Android history, the full git-pusher source code run could take 2 TB or more. An initial full Android build can add around 150 GB with all intermediates, images, and zip files. If another ABFS build is done with the same exact source, it will take close to 0 GB incremental storage and just store some user metadata. As the source code changes, ABFS will deduplicate all of the intermediates that it can. But full builds on top of changed source code will still lead to changed images and zips. So you can still expect 25-40 GB of new data per full build that has source code changes.
 
@@ -30,29 +43,29 @@ Depending on your Android history, the full git-pusher source code run could tak
 
 ### CAS server
 
-Start the main CAS gRPC server with an existing backing directory.
+Choose a transport mode before starting the server. The same transport options apply to both backends.
 
 > [!WARNING]
-> This release is missing authentication and authorization. Anyone who has network access to the CAS server can read and write any data. Please ensure it is firewalled appropriately.
+> The examples below don't enable client authentication or authorization. Anyone who can reach the gRPC port can read and write data. Restrict access to trusted machines before starting the server.
+>
+> The server also opens a second port for HTTP (metrics and debugging) on all interfaces, without TLS even if you enable TLS below. The port is random unless you set it with `abfs server --http-port <port>`. Firewall it too.
 
 #### Choose a transport mode
 
-You should choose a transport mode that satisfies your company's security requirements. You might choose to go without TLS if you are running everything inside the same isolated network. 
+You should choose a transport mode that satisfies your company's security requirements. You might choose to go without TLS if you are running everything inside the same isolated network.
 
 | | **With TLS** | **Without TLS** |
 | --- | --- | --- |
 | Traffic between clients, git-pushers, and CAS server | Encrypted and clients verify the server's identity | Plaintext |
 | Setup | A server certificate (ideally from a CA your clients already trust) | No certificates |
-| Client authentication/authorization | **None** (TLS doesn't identify clients) | **None** |
+| Client authentication and authorization in these examples | **None** (TLS doesn't identify clients) | **None** |
 
 Based on your selection, you will need to provide different initialization instructions to your developers or anyone else using an ABFS client. So you should decide before onboarding clients because existing clients would all need to modify their configuration.
 
 If you run a reverse proxy or other similar service that terminates TLS, you would still need to instruct clients to use the "With TLS" setup regardless of if you run TLS on the CAS server itself or not.
 
 <details>
-<summary>With TLS</summary>
-
-**Get a server certificate**
+<summary>Get a server certificate (both backends)</summary>
 
 ABFS clients will trust the operating system's CA store by default. If you use a server certificate that your client machines already trust, you won't need to distribute a certificate to all of the clients. Common sources:
 
@@ -66,9 +79,20 @@ Whichever option you use, the certificate must:
 * Include the hostname that clients will use in their `--remote-servers` client configuration to connect to the CAS server. It's easiest to use a fully qualified name that all clients can use instead of a short name that only works within a specific network segment.
 * Be a PEM file containing the server certificate followed by any intermediate certificates, plus a PEM private key.
 
-**Start the CAS Server with TLS**
+The server only reads certificates at startup so it needs to be restarted when the certificates are renewed.
 
-Fill in empty env vars and start the server:
+</details>
+
+#### File-based server
+
+Choose a directory on the server's disk for the CAS. Run only one CAS server process per directory. Each process keeps its own index of refs in memory, so pointing multiple servers at the same directory won't keep them in sync.
+
+Start the server using one of the commands below, then continue with [Configuration](#configuration).
+
+<details>
+<summary>With TLS</summary>
+
+Fill in the empty variables and start the server:
 
 ```sh
 TLS_CERT_FILE=
@@ -82,8 +106,6 @@ abfs server --port 50051 --log-sample-rate $LOG_SAMPLE_RATE --tls-cert-file "$TL
 ```
 
 The output should include "TLS enabled." If you pass an empty `TLS_CERT_FILE` or `TLS_KEY_FILE`, it will fall back to running without TLS.
-
-The server only reads certificates at startup so it needs to be restarted when the certificates are renewed.
 </details>
 
 <details>
@@ -142,16 +164,18 @@ abfs cacheman remote-ok
 echo $?
 ```
 
-If there are issues, you need to inspect `abfs cacheman tail` and debug.
+If there are issues, you need to inspect `abfs cacheman tail` and debug. If `init` fails because `systemctl --user` failed, see [Troubleshooting](../android-dev/README.md#abfs-init-says-systemctl---user-failed).
 
 #### Create required Hashpaths
 
 This is run on the client you set up above.
 
-Create the main config ref for storing hashpaths
+Create the main config ref for storing hashpaths, then wait for cacheman to
+upload it before adding files to it:
 
 ```sh
 abfs edit --add config:.
+abfs cacheman wait
 ```
 
 Replace the default values in the YAML below and then run this command to create the git-pusher config. Read about the many configuration options in the [git-pusher doc](../../gitpusher/README.md).
@@ -180,11 +204,24 @@ repos:
       files:
         - branch: android-latest-release
           file: default.xml
-    # uncomment the below 3 lines and use your manifest's default revision instead of "android17-release" if you only want limited branches pushed
+    # uncomment the lines below if you only want limited branches pushed. Use your manifest's default revision
+    # instead of "android17-qpr2-release" and your manifest branch instead of "android-latest-release".
+    # Projects that set their own revision in the manifest need an override too.
     # project-defaults:
     #   fetch-ref-spec:
-    #     - +refs/heads/android17-release:refs/heads/android17-release
+    #     - +refs/heads/android17-qpr2-release:refs/heads/android17-qpr2-release
+    # overrides:
+    #   - name: platform/manifest
+    #     fetch-ref-spec:
+    #       - +refs/heads/android-latest-release:refs/heads/android-latest-release
 EOF
+```
+
+Before starting the git-pushers, wait for cacheman to finish uploading the configuration, then read it back directly from the CAS server. You should see the YAML you just entered:
+
+```sh
+abfs cacheman wait
+abfs --no-local-cache cat config:git-pusher/default
 ```
 
 ### Git-pusher servers
@@ -303,7 +340,7 @@ mkdir $MOUNT
 abfs mount --branch android-latest-release --tmp-ws $MOUNT
 ```
 
-Projects that haven't been pushed yet are reported as `project <name>: remote branch <revision> not found in upstream <server>/<name>`, followed by a `Failing projects:` list.
+Projects that haven't been pushed yet are reported as `project <name>: remote branch not found: remote branch <revision> not found in upstream <server>/<name>`, followed by a `Failing projects:` list.
 
 A failed mount stays mounted, so unmount it before you try again:
 
@@ -315,13 +352,13 @@ If you want more details, each git-pusher exposes an HTTP `/info` endpoint that 
 
 ```sh
 curl -s localhost:9998/info | jq '{
-  total:   (.AllProjects | length),
-  done:    ([.Projects[] | select(.State=="sleep" and .LastError=="")] | length),
-  failed:  [.Projects[] | select(.LastError!="") | {Name, LastError}],
-  repos:   [.Repos[] | {Name, State, LastSuccess, LastError}]
+  assigned: (.Projects | length),
+  done:     ([.Projects[] | select(.State=="sleep" and .LastError=="")] | length),
+  failed:   [.Projects[] | select(.LastError!="") | {Name, LastError}],
+  repos:    [.Repos[] | {Name, State, LastSuccess, LastError}]
 }'
 ```
 
-Then it's ready when `done == total`, `failed` is empty and every repo has a `LastSuccess`.
+Each git-pusher pushes its own share of the projects. The push is complete when this is true on every git-pusher: `done == assigned`, `failed` is empty, and every repo has a real `LastSuccess` date (it is `0001-01-01T00:00:00Z` until the manifest has been read).
 
 Once your mount succeeds, you are ready to move to the [Android Developer docs](../android-dev/README.md) and try out a build before sharing with your other developers.

@@ -174,7 +174,7 @@ func (t *testStore) GetObject(ctx context.Context, key entities.Hash) ([]byte, e
 }
 
 // GetRefs implements entities.CASStore.
-func (t *testStore) GetRefs(server string, project string, refs []string) ([]entities.Hash, error) {
+func (t *testStore) GetRefs(ctx context.Context, server string, project string, refs []string) ([]entities.Hash, error) {
 	panic("unimplemented")
 }
 
@@ -209,7 +209,17 @@ func (t *testStore) PutObject(ctx context.Context, key entities.Hash, content []
 }
 
 // PutRefs implements entities.CASStore.
-func (t *testStore) PutRefs(server string, project string, refs []entities.RefHash) error {
+func (t *testStore) PutRefs(ctx context.Context, server string, project string, refs []entities.RefHash) error {
+	panic("unimplemented")
+}
+
+// XchgRef implements entities.CASStore.
+func (t *testStore) XchgRef(ctx context.Context, server string, project string, ref string, desired entities.Hash, current entities.Hash) error {
+	panic("unimplemented")
+}
+
+// XchgRefs implements entities.CASStore.
+func (t *testStore) XchgRefs(ctx context.Context, server string, project string, refs []entities.RefXchg) error {
 	panic("unimplemented")
 }
 
@@ -224,7 +234,7 @@ func (t *testStore) RefreshMapResults(ctx context.Context, id entities.Hash) err
 }
 
 // SearchRefs implements entities.CASStore.
-func (t *testStore) SearchRefs(server string, project string, refPrefix string, limit int) ([]entities.ProjectRefHash, error) {
+func (t *testStore) SearchRefs(_ context.Context, server string, project string, refPrefix string, limit int) ([]entities.ProjectRefHash, error) {
 	if t.searchRefsFunc != nil {
 		return t.searchRefsFunc(server, project, refPrefix, limit)
 	}
@@ -262,7 +272,7 @@ func (t *testStore) KeepAlive(ctx context.Context, key entities.Hash) error {
 }
 
 // ObjectType implements entities.CASStore.
-func (t *testStore) IsObjectRemote(ctx context.Context, key entities.Hash) (bool, error) {
+func (t *testStore) IsObjectLocalOnly(ctx context.Context, key entities.Hash) (bool, error) {
 	panic("unimplemented")
 }
 

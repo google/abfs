@@ -47,22 +47,22 @@ These tools will be helpful when diagnosing build cache issues later.
 
 ### Repeating a Build
 
-One way to find issues is to run the same build against the same source twice. Android’s `repo` tool supports pinned manifests to help here. Pinned manifests list a specific revision for each project so they will give a consistent snapshot of the source code. ABFS can use a pinned manifest to `mount` instead of using a moving target like a branch.
+One way to find issues is to run the same build against the same source twice. Android’s `repo` tool supports pinned manifests to help here. Pinned manifests list a specific revision for each project so they will give a consistent snapshot of the source code. ABFS can use a pinned manifest to `mount` instead of using a moving target like a branch. Use a fresh mount for each build: `out/.ninja_log` is appended to, so a second build in the same mount also lists the steps of the first.
 
 #### Pinned Manifest
 
 You can generate a pinned manifest from the current state of a traditional repo checkout or an ABFS checkout:
 
 ```sh
-repo manifest -r -o pinned.xml
+repo manifest -r -o ~/pinned.xml
 ```
 
-Then you can use this file in future mounts to get a consistent state.
+Then you can use this file in future mounts to get a consistent state. Run this outside of your checkout, because you can't mount inside another ABFS mount.
 
 ```sh
 DIR=mnt
 mkdir -p $DIR
-abfs mount --file pinned.xml $DIR --tmp-ws # --tmp-ws since we aren't changing code
+abfs mount --file ~/pinned.xml $DIR --tmp-ws # --tmp-ws since we aren't changing code
 ```
 
 #### Build
@@ -139,4 +139,4 @@ If the request-hashes are different, use those. If the response-hashes are diffe
 abfs diff $HASH1 $HASH2
 ```
 
-For request-hash differences, there are often differences in the `EnvVars` (which can then be diff’ed). For response-hash differences, there are often differences in the `ReadPatch`, which often points to a hidden or non-deterministic dependency.
+For request-hash differences, look at the `Env Vars`, `Inputs` and `Command` sections. For response-hash differences, look at the `Reads` section, which often points to a hidden or non-deterministic dependency.

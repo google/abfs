@@ -27,11 +27,12 @@ type OverallPushStat struct {
 }
 
 type PushGroupStat struct {
-	Requests int64
-	Queued   int64
-	Blocked  int64
-	Pushing  int64
-	Failed   int64
+	Requests        int64
+	Queued          int64
+	Blocked         int64
+	Pushing         int64
+	Failed          int64
+	FailedLinkBuild int64 `json:",omitempty"`
 }
 
 type ExecStat struct {
@@ -114,18 +115,53 @@ type ClientStat struct {
 	LastReceived  time.Time
 }
 
+type MountScanState string
+
+const (
+	MountScanStateIdle        MountScanState = "idle"
+	MountScanStateScanning    MountScanState = "scanning"
+	MountScanStateQueuedTier1 MountScanState = "queued (tier 1)"
+	MountScanStateQueuedTier3 MountScanState = "queued (tier 3)"
+)
+
+type MountScanStat struct {
+	MountID             string         `json:",omitempty"`
+	State               MountScanState `json:",omitempty"`
+	ActiveScanStart     time.Time      `json:",omitempty"`
+	LastScanStart       time.Time      `json:",omitempty"`
+	LastScanEnd         time.Time      `json:",omitempty"`
+	ScannedInEpoch      bool           `json:",omitempty"`
+	WithinGrace         bool           `json:",omitempty"`
+	ConsecutiveFailures int            `json:",omitempty"`
+	LastError           string         `json:",omitempty"`
+	LastErrorTime       time.Time      `json:",omitempty"`
+}
+
+type MountScanIssue struct {
+	MountID             string    `json:",omitempty"`
+	ConsecutiveFailures int       `json:",omitempty"`
+	LastError           string    `json:",omitempty"`
+	LastErrorTime       time.Time `json:",omitempty"`
+}
+
 type CacheManStats struct {
-	Connected    bool
-	TotalSize    int64
-	LRUSize      int64
-	LocalCount   int64
-	IndexCount   int64
-	GCStart      time.Time
-	GCEnd        time.Time
-	EvictStart   time.Time
-	EvictEnd     time.Time
-	EvictCount   int64
-	OldestObject time.Time
+	Connected       bool
+	TotalSize       int64
+	LRUSize         int64
+	LocalCount      int64
+	IndexCount      int64
+	GCStart         time.Time
+	GCEnd           time.Time
+	SweepStart      time.Time
+	SweepEnd        time.Time
+	SweepQueued     bool
+	SweepDisabled   bool
+	EvictStart      time.Time
+	EvictEnd        time.Time
+	EvictCount      int64
+	OldestObject    time.Time
+	MountScans      []MountScanStat  `json:",omitempty"`
+	MountScanIssues []MountScanIssue `json:",omitempty"`
 	ClientStat
 	FetchBlobs    *QueueStat
 	FetchTrees    *QueueStat
@@ -142,6 +178,16 @@ type CacheManStats struct {
 	Phony       PushGroupStat
 	Execute     ExecStat
 	Fallback    FallbackStats
+}
+
+// TotalFailedLinkBuild returns the sum of FailedLinkBuild counts across all push groups.
+func (s CacheManStats) TotalFailedLinkBuild() int64 {
+	return s.PushBlobs.FailedLinkBuild +
+		s.PushObjects.FailedLinkBuild +
+		s.PushTrees.FailedLinkBuild +
+		s.PushMaps.FailedLinkBuild +
+		s.PushRefs.FailedLinkBuild +
+		s.Phony.FailedLinkBuild
 }
 
 type FallbackStats struct {

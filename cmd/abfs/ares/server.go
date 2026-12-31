@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"syscall"
 	"time"
@@ -102,6 +103,13 @@ func (c *serverCmd) run(ctx context.Context) error {
 		return err
 	}
 	localTap, err := exec.LookPath(tapNoCGo)
+	if err != nil {
+		tryPath := filepath.Join(filepath.Dir(abfsBin), tapNoCGo)
+		if info, statErr := os.Stat(tryPath); statErr == nil && !info.IsDir() {
+			localTap = tryPath
+			err = nil
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("binary %q not found in PATH", tapNoCGo)
 	}

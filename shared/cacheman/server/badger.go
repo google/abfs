@@ -23,6 +23,7 @@ import (
 	"runtime"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -58,6 +59,12 @@ const (
 	// expiration time.
 	useCooldownSec = 5
 
+	// Minimum interval between KeepAliveMany updates for the same entry.
+	keepAliveCooldown = 10 * time.Minute
+
+	// Maximum number of entries updated in a single KeepAliveMany transaction.
+	keepAliveTxnBatchSize = 1000
+
 	// Must be a power of 2, >= 1, and <= 256
 	timestampShards = 256
 
@@ -71,6 +78,7 @@ const (
 
 var _ IndexStore = (*BadgerIndexStore)(nil)
 var _ MapsStore = (*BadgerMapsStore)(nil)
+var _ RefsStore = (*BadgerRefsStore)(nil)
 
 // BaseBadgerStore can be embedded in other structs
 // for re-use.
@@ -89,7 +97,11 @@ type BadgerIndexStore struct {
 	trackUse       bool
 	evictBatchSize uint
 
-	// The time a hash was last used
+	// Protects the in-memory `timestamps` map and `lru::` key updates.
+	// Single-key `entry::` mutations intentionally avoid locking shards before
+	// `db.Update` to prevent false-sharing contention and global stalls against
+	// batch operations (`PutMany`, `DeleteMany`, `Evict`); any resulting conflicts
+	// or skipped updates are tolerated and self-repaired by maintenance and restart.
 	timestampsLock [timestampShards]sync.Mutex
 	timestamps     [timestampShards]map[entities.Hash]int64
 
@@ -116,11 +128,12 @@ type BadgerIndexStore struct {
 	lruSize atomic.Int64
 
 	// garbage collection synchronization
-	gcStart atomic.Int64
-	gcEnd   atomic.Int64
-	cleanMu sync.Mutex
-	done    chan struct{}
-	closed  bool
+	gcStart             atomic.Int64
+	gcEnd               atomic.Int64
+	keepAliveCooldownNs atomic.Int64
+	cleanMu             sync.Mutex
+	done                chan struct{}
+	closed              bool
 }
 
 // NewBadgerIndexStore creates a BadgerIndexStore.
@@ -137,13 +150,19 @@ func NewBadgerIndexStore(path string, printer Printer, evictBatchSize uint, trac
 		timestamps[i] = make(map[entities.Hash]int64)
 	}
 
-	return &BadgerIndexStore{
+	b := &BadgerIndexStore{
 		BaseBadgerStore: BaseBadgerStore{path: path, printer: PrinterOrDefault(printer)},
 		trackUse:        trackUse,
 		timestamps:      timestamps,
 		evictBatchSize:  evictBatchSize,
 		done:            make(chan struct{}, 1),
 	}
+	b.keepAliveCooldownNs.Store(int64(keepAliveCooldown))
+	return b
+}
+
+func (b *BadgerIndexStore) KeepAliveCooldown() time.Duration {
+	return time.Duration(b.keepAliveCooldownNs.Load())
 }
 
 // Open implements IndexStore.
@@ -328,7 +347,7 @@ func (b *BadgerIndexStore) Put(hash entities.Hash, entry *IndexEntry) (newSize i
 			locked = false
 		}
 	})
-	// Tolerate a put conflict and return the existing entry without error
+	// Tolerate a put conflict and return the existing entry without error b/530229597
 	// Inconsistency should be temporary as cacheman's routine maintenance
 	// re-establishes index consistency.
 	if errors.Is(err, ErrTxnConflict) {
@@ -939,22 +958,181 @@ func (b *BadgerIndexStore) Close() error {
 
 // KeepAlive implements IndexStore.
 func (b *BadgerIndexStore) KeepAlive(key entities.Hash) error {
-	return b.retryUpdateOnConflict(func(txn *badger.Txn) error {
+	return b.KeepAliveMany([]entities.Hash{key})
+}
+
+// KeepAliveMany implements IndexStore.
+// It inspects entries in a read-only transaction, skips missing, already-remote, or
+// recently kept-alive entries (within keepAliveCooldown), and commits updates in
+// conflict-checked write transactions so concurrent Remote transitions or deletes are never overwritten.
+func (b *BadgerIndexStore) KeepAliveMany(keys []entities.Hash) error {
+	if len(keys) == 0 {
+		return nil
+	}
+
+	seen := make(map[entities.Hash]struct{}, len(keys))
+	unique := make([]entities.Hash, 0, len(keys))
+	for _, k := range keys {
+		if _, ok := seen[k]; !ok {
+			seen[k] = struct{}{}
+			unique = append(unique, k)
+		}
+	}
+
+	cooldown := b.KeepAliveCooldown()
+	var candidates []entities.Hash
+	err := b.db.View(func(txn *badger.Txn) error {
+		now := time.Now()
+		for _, key := range unique {
+			curr, _ := b.get(txn, key)
+			if curr == nil || curr.Remote || now.Sub(curr.LastAliveTime) < cooldown {
+				continue
+			}
+			candidates = append(candidates, key)
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("KeepAliveMany failed reading entries: %w", err)
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	updateEntry := func(txn *badger.Txn, key entities.Hash, now time.Time) error {
 		curr, _ := b.get(txn, key)
-		if curr == nil {
+		if curr == nil || curr.Remote || now.Sub(curr.LastAliveTime) < cooldown {
 			return nil
 		}
-		curr.LastAliveTime = time.Now()
+		curr.LastAliveTime = now
 		data, err := json.Marshal(curr)
 		if err != nil {
 			return err
 		}
 		if err := txn.Set(entryKey(key), data); err != nil {
-			return fmt.Errorf("KeepAlive(%v) failed: %w", key.String(), err)
+			return fmt.Errorf("KeepAliveMany(%v) failed: %w", key.String(), err)
 		}
+		return nil
+	}
 
+	n := len(candidates)
+	for i := 0; i < n; i += keepAliveTxnBatchSize {
+		batch := candidates[i:min(i+keepAliveTxnBatchSize, n)]
+		err := b.retryUpdateOnConflict(func(txn *badger.Txn) error {
+			now := time.Now()
+			for _, key := range batch {
+				if err := updateEntry(txn, key, now); err != nil {
+					return err
+				}
+			}
+			return nil
+		}, defaultNumTries)
+		if errors.Is(err, ErrTxnConflict) {
+			// If a concurrent Put/MarkObjectRemote/Delete conflicted with a key in the batch,
+			// fall back to best-effort per-key updates so non-conflicting keys in the batch
+			// are still refreshed without aborting the keep-alive scan.
+			now := time.Now()
+			for _, key := range batch {
+				_, keyErr := b.tryUpdateIgnoreConflict(func(txn *badger.Txn) error {
+					return updateEntry(txn, key, now)
+				})
+				if keyErr != nil {
+					return keyErr
+				}
+			}
+		} else if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SweepCandidates implements IndexStore.
+// It deletes candidate hashes only if they still satisfy the sweep predicate
+// (Local && !Remote && (EntryTypeBlob || EntryTypeTree || EntryTypeObject) && LastAliveTime < timestampThreshold)
+// inside the write transaction, returning the entries that were actually deleted.
+func (b *BadgerIndexStore) SweepCandidates(hashes []entities.Hash, timestampThreshold int64) ([]*IndexKeyEntry, error) {
+	var deleted []*IndexKeyEntry
+	n := len(hashes)
+	for i := 0; i < n; i += MaxEvictBatchSize {
+		upper := min(i+MaxEvictBatchSize, n)
+		batchDeleted, err := b.sweepCandidatesBatch(hashes[i:upper], timestampThreshold)
+		if err != nil {
+			return deleted, err
+		}
+		deleted = append(deleted, batchDeleted...)
+	}
+	return deleted, nil
+}
+
+func (b *BadgerIndexStore) sweepCandidatesBatch(hashes []entities.Hash, timestampThreshold int64) ([]*IndexKeyEntry, error) {
+	var (
+		batchDeleted    []*IndexKeyEntry
+		sizeDelta       int64
+		lruSizeDelta    int64
+		localCountDelta int64
+		indexCountDelta int64
+	)
+
+	shards := shardsForHashes(hashes)
+	b.lockTimestampShards(shards)
+	defer b.unlockTimestampShards(shards)
+
+	err := b.retryUpdateOnConflict(func(txn *badger.Txn) error {
+		batchDeleted = nil
+		sizeDelta = 0
+		lruSizeDelta = 0
+		localCountDelta = 0
+		indexCountDelta = 0
+
+		for _, hash := range hashes {
+			if hash == entities.EmptyFileHash || hash == entities.EmptyDirHash {
+				continue
+			}
+			entry, _ := b.get(txn, hash)
+			if entry == nil {
+				continue
+			}
+			if !entry.Local || entry.Remote || entry.LastAliveTime.UnixNano() >= timestampThreshold {
+				continue
+			}
+
+			lruTimeStamp := b.readTimestampLocked(hash)
+			ke, err := b.deleteWithTimestampLocked(txn, hash, lruTimeStamp, noHoldFlag)
+			if err != nil {
+				return err
+			}
+			if ke == nil {
+				continue
+			}
+			batchDeleted = append(batchDeleted, ke)
+			sizeDelta -= int64(ke.LocalSize())
+			if lruTimeStamp > 0 {
+				lruSizeDelta -= int64(ke.LocalSize())
+			}
+			localCountDelta -= ke.LocalCount()
+			indexCountDelta -= 1
+		}
 		return nil
 	}, defaultNumTries)
+	if errors.Is(err, ErrTxnConflict) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("SweepCandidates() failed: %w", err)
+	}
+	if len(batchDeleted) == 0 {
+		return nil, nil
+	}
+
+	b.totalSize.Add(sizeDelta)
+	b.lruSize.Add(lruSizeDelta)
+	b.localCount.Add(localCountDelta)
+	b.indexCount.Add(indexCountDelta)
+	for _, ke := range batchDeleted {
+		b.deleteTimestampLocked(ke.Key)
+	}
+	return batchDeleted, nil
 }
 
 // Returns up-to `batchSize` oldest candidates (hash and timestamp).
@@ -1301,7 +1479,10 @@ func (b *BadgerIndexStore) useWithTimestamp(hash entities.Hash, currTimestamp in
 	// If there's a concurrent entry writing transaction,
 	// it also will write a lru entry on first entry creation.
 	// This will just be best effort.
+	var updated bool
 	success, err := b.tryUpdateIgnoreConflict(func(txn *badger.Txn) error {
+		updated = false
+		sizeDelta = 0
 		// Don't allow Use of an object not currently in the index.
 		// Use() and Put() are concurrent with each other, so it's possible
 		// the entry may not exist yet. The LRU will be updated on a future Put()
@@ -1311,12 +1492,12 @@ func (b *BadgerIndexStore) useWithTimestamp(hash entities.Hash, currTimestamp in
 			return nil
 		}
 
-		// Only add to LRU if it is a Remote object.
-		if !entry.Remote {
+		// Only add to LRU if it is a Local & Remote object.
+		if !entry.Local || !entry.Remote {
 			return nil
 		}
 
-		sizeDelta += int64(entry.LocalSize())
+		sizeDelta = int64(entry.LocalSize())
 
 		var deleteErr error
 		// Delete the old LRU key if present.
@@ -1326,13 +1507,16 @@ func (b *BadgerIndexStore) useWithTimestamp(hash entities.Hash, currTimestamp in
 		}
 
 		addErr := txn.Set(lruKey(currTimestamp, hash), nil)
+		updated = true
 
 		return errors.Join(deleteErr, addErr)
 	})
 	if err != nil {
 		return err
 	}
-	if success {
+	// success tells us we didn't swallow a conflict error.
+	// updated tells us we updated the keys.
+	if success && updated {
 		b.writeTimestampLocked(hash, currTimestamp)
 		b.lruSize.Add(sizeDelta)
 	}
@@ -1587,6 +1771,9 @@ func maybeMergeMetadata(curr *IndexEntry, entry *IndexEntry) *IndexEntry {
 		merged.Remote = curr.Remote || entry.Remote
 		// We also want Offline to persist to prevent it to be uploaded
 		merged.Offline = curr.Offline || entry.Offline
+		if merged.LastAliveTime.IsZero() {
+			merged.LastAliveTime = curr.LastAliveTime
+		}
 	default:
 	}
 
@@ -1605,4 +1792,398 @@ func keyTimestampFromKey(key []byte) (KeyTimestamp, error) {
 	}
 
 	return KeyTimestamp{Key: hash, Timestamp: timestamp}, nil
+}
+
+// BadgerRefsStore implements RefsStore using BadgerDB as a backing store.
+type BadgerRefsStore struct {
+	BaseBadgerStore
+	// Serializes read-modify-write Update transactions (Put, Delete, Discard,
+	// CoalescePending) to prevent badger.ErrConflict on hot ref keys; db.View
+	// readers stay lockless via Badger MVCC.
+	writeMu sync.Mutex
+}
+
+func NewBadgerRefsStore(path string, printer Printer) *BadgerRefsStore {
+	return &BadgerRefsStore{
+		BaseBadgerStore: BaseBadgerStore{path: path, printer: PrinterOrDefault(printer)},
+	}
+}
+
+func (b *BadgerRefsStore) Open() error {
+	if b.path == "" {
+		return errors.New("path field is empty")
+	}
+	opts := badger.DefaultOptions(b.path)
+	db, err := badger.Open(opts)
+	if err != nil {
+		return err
+	}
+
+	b.db = db
+	return nil
+}
+
+func refKey(server, project, ref string) []byte {
+	return []byte(fmt.Sprintf("%s::%s::%s", server, project, ref))
+}
+
+func encodeRefChain(chain []entities.Hash) []byte {
+	var b strings.Builder
+	for i, h := range chain {
+		if i > 0 {
+			b.WriteByte(':')
+		}
+		b.WriteString(h.String())
+	}
+	return []byte(b.String())
+}
+
+func decodeRefChain(val []byte) []entities.Hash {
+	parts := strings.Split(string(val), ":")
+	if len(parts) == 1 {
+		return []entities.Hash{entities.ZeroHash, entities.NewHash(parts[0])}
+	}
+	chain := make([]entities.Hash, len(parts))
+	for i, p := range parts {
+		chain[i] = entities.NewHash(p)
+	}
+	return chain
+}
+
+func findRefTransition(chain []entities.Hash, current, desired entities.Hash) int {
+	for i := 0; i < len(chain)-1; i++ {
+		if chain[i] == current && chain[i+1] == desired {
+			return i
+		}
+	}
+	return -1
+}
+
+func (b *BadgerRefsStore) Put(server, project string, refs []entities.RefXchg) error {
+	if b.db == nil || len(refs) == 0 {
+		return nil
+	}
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
+	return b.db.Update(func(txn *badger.Txn) error {
+		type staged struct {
+			key   []byte
+			chain []entities.Hash
+		}
+		stagedByRef := make(map[string]*staged, len(refs))
+		order := make([]string, 0, len(refs))
+		for _, r := range refs {
+			key := refKey(server, project, r.Ref)
+			st, ok := stagedByRef[r.Ref]
+			if !ok {
+				st = &staged{key: key}
+				item, err := txn.Get(key)
+				if err == nil {
+					if err := item.Value(func(val []byte) error {
+						st.chain = decodeRefChain(val)
+						return nil
+					}); err != nil {
+						return err
+					}
+				} else if !errors.Is(err, badger.ErrKeyNotFound) {
+					return err
+				}
+				stagedByRef[r.Ref] = st
+				order = append(order, r.Ref)
+			}
+
+			if len(st.chain) == 0 {
+				st.chain = []entities.Hash{r.Current, r.Desired}
+				continue
+			}
+			tail := st.chain[len(st.chain)-1]
+			prev := st.chain[len(st.chain)-2]
+			// Allow chained updates (A->B, B->C => [A, B, C]) and idempotent retries of the latest transition.
+			if r.Current == tail {
+				if !(prev == tail && r.Desired == tail) {
+					st.chain = append(st.chain, r.Desired)
+				}
+			} else if r.Current == prev && r.Desired == tail {
+				// Idempotent retry of the latest transition.
+			} else {
+				return &entities.ErrRefMismatch{
+					Ref:     r.Ref,
+					Current: r.Current,
+					Actual:  tail,
+				}
+			}
+		}
+		for _, ref := range order {
+			u := stagedByRef[ref]
+			if err := txn.Set(u.key, encodeRefChain(u.chain)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (b *BadgerRefsStore) Get(server, project string, refs []string) ([]entities.Hash, []bool, error) {
+	if b.db == nil {
+		return make([]entities.Hash, len(refs)), make([]bool, len(refs)), nil
+	}
+	hashes := make([]entities.Hash, len(refs))
+	found := make([]bool, len(refs))
+	err := b.db.View(func(txn *badger.Txn) error {
+		for i, ref := range refs {
+			item, err := txn.Get(refKey(server, project, ref))
+			if err != nil {
+				if errors.Is(err, badger.ErrKeyNotFound) {
+					continue
+				}
+				return err
+			}
+			err = item.Value(func(val []byte) error {
+				chain := decodeRefChain(val)
+				hashes[i] = chain[len(chain)-1]
+				found[i] = true
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return hashes, found, err
+}
+
+func (b *BadgerRefsStore) Delete(server, project string, refs []entities.RefXchg) error {
+	if b.db == nil {
+		return nil
+	}
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
+	return b.db.Update(func(txn *badger.Txn) error {
+		for _, r := range refs {
+			key := refKey(server, project, r.Ref)
+			item, err := txn.Get(key)
+			if err != nil {
+				if errors.Is(err, badger.ErrKeyNotFound) {
+					continue
+				}
+				return err
+			}
+			var chain []entities.Hash
+			if err := item.Value(func(val []byte) error {
+				chain = decodeRefChain(val)
+				return nil
+			}); err != nil {
+				return err
+			}
+			idx := findRefTransition(chain, r.Current, r.Desired)
+			if idx < 0 {
+				continue
+			}
+			// Remote CAS accepted r.Current -> r.Desired, so everything through
+			// chain[idx+1] is confirmed synced; keep only any subsequent steps.
+			remaining := chain[idx+1:]
+			if len(remaining) < 2 {
+				if err := txn.Delete(key); err != nil {
+					return err
+				}
+			} else {
+				if err := txn.Set(key, encodeRefChain(remaining)); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// Discard removes a permanently failed pending ref exchange (and any downstream
+// exchanges chained on top of it) while preserving earlier still-in-flight
+// updates on the same ref.
+func (b *BadgerRefsStore) Discard(server, project string, refs []entities.RefXchg) error {
+	if b.db == nil {
+		return nil
+	}
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
+	return b.db.Update(func(txn *badger.Txn) error {
+		for _, r := range refs {
+			key := refKey(server, project, r.Ref)
+			item, err := txn.Get(key)
+			if err != nil {
+				if errors.Is(err, badger.ErrKeyNotFound) {
+					continue
+				}
+				return err
+			}
+			var chain []entities.Hash
+			if err := item.Value(func(val []byte) error {
+				chain = decodeRefChain(val)
+				return nil
+			}); err != nil {
+				return err
+			}
+			idx := findRefTransition(chain, r.Current, r.Desired)
+			if idx < 0 {
+				continue
+			}
+			prefix := chain[:idx+1]
+			if len(prefix) < 2 {
+				if err := txn.Delete(key); err != nil && !errors.Is(err, badger.ErrKeyNotFound) {
+					return err
+				}
+			} else {
+				if err := txn.Set(key, encodeRefChain(prefix)); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func (b *BadgerRefsStore) AllPending() ([]PendingRef, error) {
+	if b.db == nil {
+		return nil, nil
+	}
+	var pending []PendingRef
+	err := b.db.View(func(txn *badger.Txn) error {
+		it := txn.NewIterator(badger.DefaultIteratorOptions)
+		defer it.Close()
+		for it.Rewind(); it.Valid(); it.Next() {
+			item := it.Item()
+			key := string(item.Key())
+			parts := strings.SplitN(key, "::", 3)
+			if len(parts) != 3 {
+				continue
+			}
+			err := item.Value(func(val []byte) error {
+				chain := decodeRefChain(val)
+				for i := 0; i < len(chain)-1; i++ {
+					pending = append(pending, PendingRef{
+						Server:  parts[0],
+						Project: parts[1],
+						Ref:     parts[2],
+						Current: chain[i],
+						Desired: chain[i+1],
+					})
+				}
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return pending, err
+}
+
+func (b *BadgerRefsStore) CoalescePending() ([]PendingRef, error) {
+	if b.db == nil {
+		return nil, nil
+	}
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
+	var pending []PendingRef
+	err := b.db.Update(func(txn *badger.Txn) error {
+		type rewrite struct {
+			key   []byte
+			value []byte
+		}
+		var rewrites []rewrite
+		it := txn.NewIterator(badger.DefaultIteratorOptions)
+		for it.Rewind(); it.Valid(); it.Next() {
+			item := it.Item()
+			key := string(item.Key())
+			parts := strings.SplitN(key, "::", 3)
+			if len(parts) != 3 {
+				continue
+			}
+			var chain []entities.Hash
+			if err := item.Value(func(val []byte) error {
+				chain = decodeRefChain(val)
+				return nil
+			}); err != nil {
+				it.Close()
+				return err
+			}
+			first, last := chain[0], chain[len(chain)-1]
+			if len(chain) > 2 {
+				rewrites = append(rewrites, rewrite{
+					key:   item.KeyCopy(nil),
+					value: encodeRefChain([]entities.Hash{first, last}),
+				})
+			}
+			pending = append(pending, PendingRef{
+				Server:  parts[0],
+				Project: parts[1],
+				Ref:     parts[2],
+				Current: first,
+				Desired: last,
+			})
+		}
+		it.Close()
+		for _, rw := range rewrites {
+			if err := txn.Set(rw.key, rw.value); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return pending, err
+}
+
+func (b *BadgerRefsStore) Search(server, project, refPrefix string, limit int) ([]entities.ProjectRefHash, error) {
+	if b.db == nil {
+		return nil, nil
+	}
+	var prefix string
+	if project != "" {
+		prefix = fmt.Sprintf("%s::%s::%s", server, project, refPrefix)
+	} else {
+		prefix = fmt.Sprintf("%s::", server)
+	}
+	var results []entities.ProjectRefHash
+	err := b.db.View(func(txn *badger.Txn) error {
+		it := txn.NewIterator(badger.DefaultIteratorOptions)
+		defer it.Close()
+		for it.Seek([]byte(prefix)); it.ValidForPrefix([]byte(prefix)); it.Next() {
+			item := it.Item()
+			key := string(item.Key())
+			parts := strings.SplitN(key, "::", 3)
+			if len(parts) != 3 {
+				continue
+			}
+			if project == "" && refPrefix != "" && !strings.HasPrefix(parts[2], refPrefix) {
+				continue
+			}
+			err := item.Value(func(val []byte) error {
+				chain := decodeRefChain(val)
+				results = append(results, entities.ProjectRefHash{
+					Project: parts[1],
+					Ref:     parts[2],
+					Hash:    chain[len(chain)-1],
+				})
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+			if limit > 0 && len(results) >= limit {
+				break
+			}
+		}
+		return nil
+	})
+	return results, err
+}
+
+func (b *BadgerRefsStore) Close() error {
+	if b.db == nil {
+		return nil
+	}
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
+	return b.db.Close()
 }

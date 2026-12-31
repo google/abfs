@@ -20,7 +20,10 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,7 +31,6 @@ import (
 
 	"github.com/google/abfs/editor"
 	"github.com/google/abfs/shared/cmd"
-	"github.com/google/abfs/shared/cmd/args"
 	"github.com/google/abfs/shared/cmd/clierr"
 	"github.com/google/abfs/shared/cmd/root"
 	"github.com/google/abfs/shared/instance"
@@ -37,6 +39,8 @@ import (
 type configCmd struct {
 	*root.RootCmd
 	*cmd.ConfigProvider
+	keys       []string
+	keepFields map[string]bool
 	asRead     bool
 	remote     bool
 	write      bool
@@ -52,8 +56,8 @@ func NewCmd(rootCmd *root.RootCmd) *configCmd {
 func (c *configCmd) Spec() cmd.CmdSpec {
 	return cmd.CmdSpec{
 		Name:  "config",
-		Usage: "([-r] | [-w] | [-e] | [--watch] | [--remote]) [-D]",
-		Desc:  `Show the effective config or optionally write/edit the config file`,
+		Usage: "([-r] | [-w] | [-e] | [--watch] | [--remote]) [-D] [<key>...]",
+		Desc:  `Show the effective config (or matching config key(s), supporting * ? [] globs) or optionally write/edit the config file`,
 	}
 }
 
@@ -77,22 +81,145 @@ func (c *configCmd) localConfig() *instance.ConfigOptional {
 	return &newConfig
 }
 
+func (c *configCmd) remoteConfig() *instance.ConfigOptional {
+	config := c.Instance.GetRemoteConfig().Clone()
+	if c.noDefaults {
+		config.RemoveUnchanged(c.Instance.DefaultConfig)
+	}
+	return config
+}
+
+// plainKeyMode reports whether a single exact key should be printed as raw
+// plain text (for scripting) rather than YAML.
+func (c *configCmd) plainKeyMode() bool {
+	return len(c.keys) == 1 && !c.watch && !isWildcard(c.keys[0])
+}
+
 func (c *configCmd) printConfig(config *instance.Config, prefix string) {
 	co := config.NonZeroToOverride()
 	if c.noDefaults {
 		co.RemoveUnchanged(c.Instance.DefaultConfig)
 	}
+	filterOptional(co, c.keepFields)
 	buf := bytes.NewBuffer(nil)
 	if err := co.EncodeHuman(buf); err != nil {
 		log.Fatalf("Failed to encode config: %v", err)
 	}
-	for line := range strings.SplitSeq(buf.String(), "\n") {
+	if buf.Len() == 0 {
+		return
+	}
+	for line := range strings.SplitSeq(strings.TrimSuffix(buf.String(), "\n"), "\n") {
 		fmt.Println(prefix + line)
 	}
 }
 
+func isWildcard(key string) bool {
+	return strings.ContainsAny(key, "*?[")
+}
+
+func matchConfigFields(patterns []string) (map[string]bool, error) {
+	tC := reflect.TypeFor[instance.Config]()
+	matched := make([]int, len(patterns))
+	keep := make(map[string]bool)
+	for i := range tC.NumField() {
+		field := tC.Field(i)
+		tagKey, _, _ := strings.Cut(field.Tag.Get("yaml"), ",")
+		if tagKey == "" || tagKey == "-" {
+			continue
+		}
+		for j, pattern := range patterns {
+			ok, err := path.Match(pattern, tagKey)
+			if err != nil {
+				return nil, clierr.CLIErr("Invalid key pattern %q: %v", pattern, err)
+			}
+			if ok {
+				matched[j]++
+				keep[field.Name] = true
+			}
+		}
+	}
+	for j, pattern := range patterns {
+		if matched[j] == 0 {
+			if isWildcard(pattern) {
+				return nil, clierr.CLIErr("No config keys match %q", pattern)
+			}
+			return nil, clierr.CLIErr("Invalid config key: %q", pattern)
+		}
+	}
+	return keep, nil
+}
+
+func filterOptional(co *instance.ConfigOptional, keep map[string]bool) {
+	if len(keep) == 0 {
+		return
+	}
+	vO := reflect.ValueOf(co).Elem()
+	tO := vO.Type()
+	for i := range vO.NumField() {
+		if !keep[tO.Field(i).Name] {
+			vO.Field(i).SetZero()
+		}
+	}
+}
+
+func lookupConfigField(key string) (reflect.StructField, bool) {
+	t := reflect.TypeFor[instance.Config]()
+	for i := range t.NumField() {
+		field := t.Field(i)
+		if tagKey, _, _ := strings.Cut(field.Tag.Get("yaml"), ","); tagKey != "" && tagKey != "-" && tagKey == key {
+			return field, true
+		}
+	}
+	return reflect.StructField{}, false
+}
+
+func formatValue(v reflect.Value) string {
+	if v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return ""
+		}
+		v = v.Elem()
+	}
+	switch v.Kind() {
+	case reflect.Slice:
+		var lines []string
+		for i := range v.Len() {
+			lines = append(lines, fmt.Sprint(v.Index(i).Interface()))
+		}
+		return strings.Join(lines, "\n")
+	case reflect.Map:
+		var lines []string
+		for _, k := range v.MapKeys() {
+			lines = append(lines, fmt.Sprintf("%v=%v", k.Interface(), v.MapIndex(k).Interface()))
+		}
+		slices.Sort(lines)
+		return strings.Join(lines, "\n")
+	default:
+		return fmt.Sprint(v.Interface())
+	}
+}
+
+func (c *configCmd) readKey(key string) (string, error) {
+	field, ok := lookupConfigField(key)
+	if !ok {
+		return "", clierr.CLIErr("Invalid config key: %q", key)
+	}
+	switch {
+	case c.remote:
+		return formatValue(reflect.ValueOf(c.remoteConfig()).Elem().FieldByName(field.Name)), nil
+	case c.asRead:
+		return formatValue(reflect.ValueOf(c.localConfig()).Elem().FieldByName(field.Name)), nil
+	default:
+		v := reflect.ValueOf(c.Config).Elem().FieldByIndex(field.Index)
+		if c.noDefaults && reflect.DeepEqual(v.Interface(), reflect.ValueOf(c.Instance.DefaultConfig).Elem().FieldByIndex(field.Index).Interface()) {
+			return "", nil
+		}
+		return formatValue(v), nil
+	}
+}
+
 func (c *configCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
-	args.EnsureNoArgs(fl)
+	c.keys = fl.Args()
 
 	opCount := 0
 	for _, op := range []bool{c.watch, c.asRead, c.write, c.remote, c.edit} {
@@ -108,25 +235,48 @@ func (c *configCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 }
 
 func (c *configCmd) run(ctx context.Context) error {
-	switch {
-	case c.remote:
-		c.printConfig(c.Instance.RemoteConfig.ToConfig(), "")
+	c.keepFields = nil
+	if len(c.keys) > 0 {
+		if c.write || c.edit {
+			return clierr.CLIErr("Cannot specify config keys with --write or --edit")
+		}
+		if c.plainKeyMode() {
+			val, err := c.readKey(c.keys[0])
+			if err != nil {
+				return err
+			}
+			if val != "" {
+				fmt.Println(val)
+			}
+			return nil
+		}
+		var err error
+		c.keepFields, err = matchConfigFields(c.keys)
+		if err != nil {
+			return err
+		}
+	}
 
+	switch {
 	case c.watch:
 		fmt.Printf("%s Current Config:\n", time.Now().Format("2006-01-02 15:04:05"))
 		c.printConfig(c.Config, "  ")
-		if err := c.Instance.StartWatchingConfigFile(); err != nil {
-			return err
-		}
 		c.Instance.RegisterConfigChange(func(config *instance.Config) {
 			fmt.Printf("\n%s Config updated:\n", time.Now().Format("2006-01-02 15:04:05"))
 			c.printConfig(config, "  ")
 		})
+		if err := c.Instance.StartWatchingConfigFile(); err != nil {
+			return err
+		}
 		<-ctx.Done()
 		return ctx.Err()
 
-	case c.asRead:
+	case c.remote, c.asRead:
 		config := c.localConfig()
+		if c.remote {
+			config = c.remoteConfig()
+		}
+		filterOptional(config, c.keepFields)
 		if err := config.EncodeHuman(os.Stdout); err != nil {
 			return fmt.Errorf("failed to encode config: %v", err)
 		}
@@ -180,7 +330,7 @@ func validateEditedConfig(tmpPath string, inst *instance.Instance) error {
 	}
 
 	effectiveConfig := inst.DefaultConfig.Clone()
-	effectiveConfig.Apply(inst.RemoteConfig)
+	effectiveConfig.Apply(inst.GetRemoteConfig())
 	effectiveConfig.Apply(editedConfig)
 	effectiveConfig.Apply(inst.FlagsConfig)
 	if err := effectiveConfig.Validate(); err != nil {

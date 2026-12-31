@@ -16,7 +16,11 @@ package instance
 
 import (
 	"bytes"
+	"fmt"
 	"os"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -280,6 +284,28 @@ func TestConfigApplyKeyValues(t *testing.T) {
 	require.NotNil(c.EagerPush)
 	require.False(*c.EagerPush)
 
+	// disable-keep-alive-scan via kebab-case
+	err = c.ApplyKeyValues([]string{"disable-keep-alive-scan=true"})
+	require.NoError(err)
+	require.NotNil(c.DisableKeepAliveScan)
+	require.True(*c.DisableKeepAliveScan)
+
+	err = c.ApplyKeyValues([]string{"disable-keep-alive-scan=false"})
+	require.NoError(err)
+	require.NotNil(c.DisableKeepAliveScan)
+	require.False(*c.DisableKeepAliveScan)
+
+	// disable-local-gc-sweep via kebab-case
+	err = c.ApplyKeyValues([]string{"disable-local-gc-sweep=true"})
+	require.NoError(err)
+	require.NotNil(c.DisableLocalGCSweep)
+	require.True(*c.DisableLocalGCSweep)
+
+	err = c.ApplyKeyValues([]string{"disable-local-gc-sweep=false"})
+	require.NoError(err)
+	require.NotNil(c.DisableLocalGCSweep)
+	require.False(*c.DisableLocalGCSweep)
+
 	// invalid key
 	err = c.ApplyKeyValues([]string{"invalid-key=val"})
 	require.Error(err)
@@ -452,4 +478,335 @@ func TestConfigReadValidation(t *testing.T) {
 	require.Equal("/tmp/cache", *cfg.CacheDir)
 	require.NotNil(cfg.FSType)
 	require.Equal(CASFSTypeKmod, *cfg.FSType)
+}
+
+func TestIsTunneled(t *testing.T) {
+	require := require.New(t)
+
+	require.False((&Config{}).IsTunneled())
+	require.False((&Config{TunnelPorts: []int{0, 0}}).IsTunneled())
+	require.True((&Config{TunnelPorts: []int{0, 22000}}).IsTunneled())
+}
+
+func TestEffectiveRemoteServers(t *testing.T) {
+	const url = "https://abfs.example.com:443/"
+	for _, tc := range []struct {
+		name   string
+		config *Config
+		want   []string
+	}{{
+		name:   "direct URL is dialed as host:port",
+		config: &Config{RemoteServers: []string{url}},
+		want:   []string{"abfs.example.com:443"},
+	}, {
+		name:   "zero tunnel port is direct",
+		config: &Config{RemoteServers: []string{url}, TunnelPorts: []int{0}},
+		want:   []string{"abfs.example.com:443"},
+	}, {
+		name:   "tunneled server dials the local tunnel",
+		config: &Config{RemoteServers: []string{url}, TunnelPorts: []int{22000}},
+		want:   []string{"localhost:22000"},
+	}, {
+		name:   "mixed tunneled and direct",
+		config: &Config{RemoteServers: []string{url, "https://server2:8443"}, TunnelPorts: []int{22000, 0}},
+		want:   []string{"localhost:22000", "server2:8443"},
+	}, {
+		name:   "local only has no remotes",
+		config: &Config{RemoteServers: []string{url}, LocalOnly: true},
+		want:   nil,
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := slices.Clone(tc.config.RemoteServers)
+			require.Equal(t, tc.want, tc.config.EffectiveRemoteServers())
+			// Tunnel setup needs the original URL.
+			require.Equal(t, raw, tc.config.RemoteServers)
+		})
+	}
+}
+
+func TestEffectiveCachemanRemoteConnsPerServer(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		config *Config
+		want   int
+	}{{
+		name:   "unset and direct pools by default",
+		config: &Config{RemoteServers: []string{"server1"}},
+		want:   DefaultCachemanRemoteConnsPerServer,
+	}, {
+		name:   "unset and tunneled uses a single connection",
+		config: &Config{RemoteServers: []string{"server1"}, TunnelPorts: []int{22000}},
+		want:   1,
+	}, {
+		name:   "unset with a zero tunnel port is not tunneled",
+		config: &Config{RemoteServers: []string{"server1"}, TunnelPorts: []int{0}},
+		want:   DefaultCachemanRemoteConnsPerServer,
+	}, {
+		// The explicit value wins: we assume the user knows their tunnel.
+		name:   "explicit wins over the tunnel heuristic",
+		config: &Config{CachemanRemoteConnsPerServer: 4, TunnelPorts: []int{22000}},
+		want:   4,
+	}, {
+		name:   "explicit can opt out of pooling",
+		config: &Config{CachemanRemoteConnsPerServer: 1},
+		want:   1,
+	}, {
+		// Remote overrides skip Validate, so the bound is enforced here too.
+		name:   "above max is clamped",
+		config: &Config{CachemanRemoteConnsPerServer: MaxCachemanRemoteConnsPerServer * 10},
+		want:   MaxCachemanRemoteConnsPerServer,
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, tc.config.EffectiveCachemanRemoteConnsPerServer())
+		})
+	}
+}
+
+func TestCachemanRemoteConnsPerServerValidate(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		value   int
+		wantErr bool
+	}{
+		{name: "unset", value: 0},
+		{name: "no pooling", value: 1},
+		{name: "default", value: DefaultCachemanRemoteConnsPerServer},
+		{name: "max", value: MaxCachemanRemoteConnsPerServer},
+		{name: "negative", value: -1, wantErr: true},
+		{name: "above max", value: MaxCachemanRemoteConnsPerServer + 1, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, c := range []configer{
+				&Config{CachemanRemoteConnsPerServer: tc.value},
+				&ConfigOptional{CachemanRemoteConnsPerServer: &tc.value},
+			} {
+				err := c.Validate()
+				if tc.wantErr {
+					require.ErrorContains(t, err, "cacheman.remote-conns-per-server", "%T", c)
+					continue
+				}
+				require.NoError(t, err, "%T", c)
+			}
+		})
+	}
+
+	// An unset field in an override layer is valid.
+	require.NoError(t, (&ConfigOptional{}).Validate())
+}
+
+// TestCachemanRemoteConnsPerServerPlumbing checks the field is wired into the
+// reflection based helpers, which is all that --kv and the remote config
+// overrides need to reach it.
+func TestCachemanRemoteConnsPerServerPlumbing(t *testing.T) {
+	require := require.New(t)
+
+	// --kv cacheman.remote-conns-per-server=4
+	o := &ConfigOptional{}
+	require.NoError(o.ApplyKeyValues([]string{"cacheman.remote-conns-per-server=4"}))
+	require.NotNil(o.CachemanRemoteConnsPerServer)
+	require.Equal(4, *o.CachemanRemoteConnsPerServer)
+
+	// Overrides (local or remote) are applied onto the config.
+	c := DefaultConfig(t.TempDir())
+	c.Apply(o)
+	require.Equal(4, c.CachemanRemoteConnsPerServer)
+
+	// And a non-default value round trips back out.
+	require.Equal(4, *c.NonZeroToOverride().CachemanRemoteConnsPerServer)
+}
+
+func TestSyncBranchPlumbing(t *testing.T) {
+	require := require.New(t)
+
+	o := &ConfigOptional{}
+	require.NoError(o.ApplyKeyValues([]string{
+		"sync.branch=main=main-warmup",
+		"sync.branch=other:git_other-abfs",
+	}))
+	require.NotNil(o.SyncBranch)
+	expected := map[string]string{
+		"main":  "main-warmup",
+		"other": "git_other-abfs",
+	}
+	require.Equal(expected, *o.SyncBranch)
+
+	c := DefaultConfig(t.TempDir())
+	c.Apply(o)
+	require.Equal(expected, c.SyncBranch)
+
+	require.Equal(expected, *c.NonZeroToOverride().SyncBranch)
+
+	// Explicitly clearing sync.branch via --kv sync.branch= overrides a previously set value.
+	clearOpt := &ConfigOptional{}
+	require.NoError(clearOpt.ApplyKeyValues([]string{"sync.branch="}))
+	require.NotNil(clearOpt.SyncBranch)
+	require.Empty(*clearOpt.SyncBranch)
+
+	c.Apply(clearOpt)
+	require.Empty(c.SyncBranch)
+	require.Nil(c.NonZeroToOverride().SyncBranch)
+
+	// Duplicate map keys keep the last value.
+	dupOpt := &ConfigOptional{}
+	require.NoError(dupOpt.ApplyKeyValues([]string{
+		"sync.branch=main=first",
+		"sync.branch=main=second",
+	}))
+	require.Equal(map[string]string{"main": "second"}, *dupOpt.SyncBranch)
+
+	// Invalid map entries return an error.
+	badOpt := &ConfigOptional{}
+	require.Error(badOpt.ApplyKeyValues([]string{"sync.branch=missing-separator"}))
+	require.Error(badOpt.ApplyKeyValues([]string{"sync.branch==empty-key"}))
+}
+
+func TestMaxMountsPlumbing(t *testing.T) {
+	require := require.New(t)
+
+	c := DefaultConfig(t.TempDir())
+	require.Equal(uint64(MaxActiveMounts), c.MaxMounts)
+
+	// Override via --kv max-mounts=25
+	o := &ConfigOptional{}
+	require.NoError(o.ApplyKeyValues([]string{"max-mounts=25"}))
+	require.NotNil(o.MaxMounts)
+	require.Equal(uint64(25), *o.MaxMounts)
+
+	c.Apply(o)
+	require.Equal(uint64(25), c.MaxMounts)
+	require.Equal(uint64(25), *c.NonZeroToOverride().MaxMounts)
+
+	// Override with 0 (unlimited) overrides the default of 10 and survives Clone
+	zeroOpt := &ConfigOptional{}
+	require.NoError(zeroOpt.ApplyKeyValues([]string{"max-mounts=0"}))
+	require.NotNil(zeroOpt.MaxMounts)
+	require.Equal(uint64(0), *zeroOpt.MaxMounts)
+
+	c.Apply(zeroOpt)
+	require.Equal(uint64(0), c.MaxMounts)
+	require.Equal(uint64(0), c.Clone().MaxMounts)
+}
+
+func TestManifestBranchPlumbing(t *testing.T) {
+	c := DefaultConfig(t.TempDir())
+	if c.ManifestBranch != DefaultManifestBranch {
+		t.Errorf("DefaultConfig().ManifestBranch = %q, want %q", c.ManifestBranch, DefaultManifestBranch)
+	}
+
+	// Override via --kv manifest-branch=master.
+	o := &ConfigOptional{}
+	kvs := []string{"manifest-branch=master"}
+	if err := o.ApplyKeyValues(kvs); err != nil {
+		t.Fatalf("ApplyKeyValues(%v) failed: %v", kvs, err)
+	}
+	if o.ManifestBranch == nil || *o.ManifestBranch != "master" {
+		t.Fatalf("ApplyKeyValues(%v) set ManifestBranch = %v, want %q", kvs, o.ManifestBranch, "master")
+	}
+
+	c.Apply(o)
+	if c.ManifestBranch != "master" {
+		t.Errorf("Config.Apply(%+v) ManifestBranch = %q, want %q", o, c.ManifestBranch, "master")
+	}
+	gotOverride := c.NonZeroToOverride().ManifestBranch
+	if gotOverride == nil || *gotOverride != "master" {
+		t.Errorf("Config.NonZeroToOverride().ManifestBranch = %v, want %q", gotOverride, "master")
+	}
+}
+
+func TestInstanceConcurrentConfigAccess(t *testing.T) {
+	tempDir := t.TempDir()
+	inst := NewInstance("default", tempDir, tempDir, "abfs", &ConfigOptional{}, DefaultFlavor)
+	defer func() {
+		require.NoError(t, inst.Close())
+	}()
+
+	var callbackCount atomic.Int64
+	inst.RegisterConfigChange(func(cfg *Config) {
+		_ = cfg.RemoteProject
+		_ = inst.GetConfig()
+		_ = inst.GetRemoteConfig()
+		callbackCount.Add(1)
+	})
+	require.NoError(t, inst.StartWatchingConfigFile())
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				proj := fmt.Sprintf("proj-%d-%d", id, j)
+				inst.RegisterConfigChange(func(cfg *Config) {
+					_ = cfg.RemoteProject
+				})
+				inst.NewRemoteConfig(&ConfigOptional{RemoteProject: &proj})
+				inst.SetNewRemoteConfig(&ConfigOptional{RemoteProject: &proj})
+				_ = inst.GetConfig()
+				_ = inst.GetRemoteConfig()
+				if j%5 == 0 {
+					if err := inst.WriteConfig(); err != nil {
+						t.Errorf("WriteConfig: %v", err)
+					}
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	require.Greater(t, callbackCount.Load(), int64(0))
+
+	diskRemote, err := ReadConfig[*ConfigOptional](inst.RemoteConfigFile)
+	require.NoError(t, err)
+	inst.lock.RLock()
+	gotChecksum := inst.RemoteConfigChecksum
+	inst.lock.RUnlock()
+	require.Equal(t, gotChecksum, diskRemote.Checksum())
+}
+
+func TestInstanceCallbackLifecycleAndRemoteChecksum(t *testing.T) {
+	tempDir := t.TempDir()
+	inst := NewInstance("default", tempDir, tempDir, "abfs", &ConfigOptional{}, DefaultFlavor)
+
+	projA, projB := "proj-a", "proj-b"
+	inst.SetNewRemoteConfig(&ConfigOptional{RemoteProject: &projA})
+	inst.NewRemoteConfig(&ConfigOptional{RemoteProject: &projB})
+	require.Equal(t, projB, inst.GetConfig().RemoteProject)
+
+	// NewRemoteConfig invalidates RemoteConfigChecksum so restoring projA is not skipped.
+	inst.SetNewRemoteConfig(&ConfigOptional{RemoteProject: &projA})
+	require.NotNil(t, inst.GetRemoteConfig().RemoteProject)
+	require.Equal(t, projA, *inst.GetRemoteConfig().RemoteProject)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce sync.Once
+	var finished atomic.Bool
+
+	inst.RegisterConfigChange(func(cfg *Config) {
+		_ = inst.GetConfig()
+		_ = inst.GetRemoteConfig()
+		inst.RegisterConfigChange(func(*Config) {})
+		enteredOnce.Do(func() {
+			close(entered)
+			<-release
+			finished.Store(true)
+		})
+	})
+	require.NoError(t, inst.StartWatchingConfigFile())
+	require.NoError(t, inst.WriteConfig())
+
+	<-entered
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- inst.Close()
+	}()
+
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close returned before in-flight watcher callback finished (err=%v)", err)
+	default:
+	}
+
+	close(release)
+	require.NoError(t, <-closeDone)
+	require.True(t, finished.Load())
 }

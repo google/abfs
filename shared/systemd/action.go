@@ -64,7 +64,11 @@ func (c *ActionCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 }
 
 func (c *ActionCmd) run(ctx context.Context) error {
+	service := c.Servicer.Service()
 	if c.Action == "restart" {
+		if err := service.writeServiceFile(); err != nil {
+			return err
+		}
 		cmd := exec.CommandContext(ctx, "systemctl", "--user", "daemon-reload")
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
@@ -82,7 +86,6 @@ func (c *ActionCmd) run(ctx context.Context) error {
 		}
 	}
 
-	service := c.Servicer.Service()
 	if c.Action == "remove" {
 		if err := service.RunAction(ctx, "stop"); err != nil {
 			return err

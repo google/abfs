@@ -16,6 +16,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ import (
 	"cloud.google.com/go/auth/credentials/idtoken"
 	"github.com/jellydator/ttlcache/v3"
 	"github.com/mwitkow/grpc-proxy/proxy"
+	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -53,7 +55,33 @@ var (
 	underlyingTokenValidator = defaultTokenValidator
 	tokenValidator           = cachedTokenValidator
 	timeNow                  = time.Now
+
+	authMethodCounterOnce sync.Once
+	authMethodCounter     *prometheus.CounterVec
+	defaultAuthenticator  = &serverAuthenticator{}
 )
+
+func recordAuthMethod(method, result string) {
+	authMethodCounterOnce.Do(func() {
+		c := prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "abfs_auth_method_total",
+			Help: "Total authenticated gRPC requests by credential method and result.",
+		}, []string{"method", "result"})
+		if err := prometheus.DefaultRegisterer.Register(c); err != nil {
+			var are prometheus.AlreadyRegisteredError
+			if errors.As(err, &are) {
+				if existing, ok := are.ExistingCollector.(*prometheus.CounterVec); ok {
+					authMethodCounter = existing
+					return
+				}
+			}
+		}
+		authMethodCounter = c
+	})
+	if authMethodCounter != nil {
+		authMethodCounter.WithLabelValues(method, result).Inc()
+	}
+}
 
 func initTokenCache() {
 	tokenCache = ttlcache.New(
@@ -115,7 +143,10 @@ func validateToken(ctx context.Context) (*idtoken.Payload, error) {
 	if !ok {
 		return nil, status.Errorf(codes.Unauthenticated, "missing metadata")
 	}
+	return validateBearerToken(ctx, md)
+}
 
+func validateBearerToken(ctx context.Context, md metadata.MD) (*idtoken.Payload, error) {
 	authHeaders := md.Get("authorization")
 	if len(authHeaders) == 0 {
 		return nil, status.Errorf(codes.Unauthenticated, "missing authorization header")
@@ -149,40 +180,67 @@ func validateToken(ctx context.Context) (*idtoken.Payload, error) {
 	return payload, nil
 }
 
-func authInterceptor(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+// Authenticator authenticates a request from its incoming metadata before the
+// default bearer token check. It returns handled=false to fall through to the
+// bearer token check, and handled=true with the user or the error otherwise.
+// An Authenticator that implements fmt.Stringer is described in the startup log.
+type Authenticator interface {
+	Authenticate(ctx context.Context, md metadata.MD) (user remote.User, handled bool, err error)
+}
+
+type serverAuthenticator struct {
+	extra Authenticator
+}
+
+func (a *serverAuthenticator) authenticate(ctx context.Context) (remote.User, error) {
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return remote.User{}, status.Errorf(codes.Unauthenticated, "missing metadata")
+	}
+	if a.extra != nil {
+		if user, handled, err := a.extra.Authenticate(ctx, md); handled {
+			return user, err
+		}
+	}
+	payload, err := validateBearerToken(ctx, md)
+	if err != nil {
+		recordAuthMethod("id_token", "rejected")
+		return remote.User{}, err
+	}
+	recordAuthMethod("id_token", "ok")
+	email, _ := payload.Claims["email"].(string)
+	return remote.User{Email: email, Subject: payload.Subject}, nil
+}
+
+func (a *serverAuthenticator) unaryInterceptor(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
 	if strings.HasPrefix(info.FullMethod, "/grpc.health.v1.Health/") {
 		return handler(ctx, req)
 	}
-	payload, err := validateToken(ctx)
+	user, err := a.authenticate(ctx)
 	if err != nil {
 		return nil, err
 	}
-	email, _ := payload.Claims["email"].(string)
-	user := remote.User{
-		Email:   email,
-		Subject: payload.Subject,
-	}
-	ctx = remote.NewContextWithUser(ctx, user)
-
-	return handler(ctx, req)
+	return handler(remote.NewContextWithUser(ctx, user), req)
 }
 
-func authStreamInterceptor(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+func (a *serverAuthenticator) streamInterceptor(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 	if strings.HasPrefix(info.FullMethod, "/grpc.health.v1.Health/") {
 		return handler(srv, ss)
 	}
-	payload, err := validateToken(ss.Context())
+	user, err := a.authenticate(ss.Context())
 	if err != nil {
 		return err
 	}
-	email, _ := payload.Claims["email"].(string)
-	user := remote.User{
-		Email:   email,
-		Subject: payload.Subject,
-	}
 	ctx := remote.NewContextWithUser(ss.Context(), user)
-
 	return handler(srv, &headerServerStream{ServerStream: ss, ctx: ctx})
+}
+
+func authInterceptor(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+	return defaultAuthenticator.unaryInterceptor(ctx, req, info, handler)
+}
+
+func authStreamInterceptor(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	return defaultAuthenticator.streamInterceptor(srv, ss, info, handler)
 }
 
 // headerServerStream wraps grpc.ServerStream to replace the context.
@@ -215,8 +273,18 @@ type GRPCServerOpts struct {
 	CertFile string
 	KeyFile  string
 
+	// Context controls the lifecycle of background auth tasks (such as key
+	// refreshes). Defaults to context.Background() when nil.
+	Context context.Context
+
 	// AuthEnabled allows enabling authentication interceptors.
 	AuthEnabled bool
+
+	// NewAuthenticator, when set, builds an Authenticator that runs before the
+	// default bearer token check. NewGRPCServer calls it whether or not
+	// AuthEnabled is set, so it can reject options that need authentication.
+	// It may return a nil Authenticator.
+	NewAuthenticator func(o *GRPCServerOpts) (Authenticator, error)
 
 	ExtraServerOpts []grpc.ServerOption
 }
@@ -243,11 +311,24 @@ func NewGRPCServer(o *GRPCServerOpts) (*grpc.Server, error) {
 		fmt.Println("TLS enabled.")
 	}
 
-	needAuth := o.AuthEnabled
-	if needAuth {
-		unaryInterceptors = append(unaryInterceptors, authInterceptor)
-		streamInterceptors = append(streamInterceptors, authStreamInterceptor)
-		fmt.Println("Auth interceptors enabled.")
+	var extra Authenticator
+	if o.NewAuthenticator != nil {
+		a, err := o.NewAuthenticator(o)
+		if err != nil {
+			return nil, err
+		}
+		extra = a
+	}
+
+	if o.AuthEnabled {
+		authn := &serverAuthenticator{extra: extra}
+		unaryInterceptors = append(unaryInterceptors, authn.unaryInterceptor)
+		streamInterceptors = append(streamInterceptors, authn.streamInterceptor)
+		if s, ok := extra.(fmt.Stringer); ok {
+			fmt.Printf("Auth interceptors enabled (%s).\n", s)
+		} else {
+			fmt.Println("Auth interceptors enabled.")
+		}
 	}
 
 	// Add the chained interceptors to server options

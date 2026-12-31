@@ -20,6 +20,7 @@ import (
 	"log"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -50,9 +51,15 @@ type tapsPatch struct {
 	outDir     string
 	autoListRe *regexp.Regexp
 	tapCounts  map[entities.TapType]uint64
+	tmpPath    string
 }
 
-func newTapsPatch(snap *snapshot, strict bool, outDir string) *tapsPatch {
+func newTapsPatch(snap *snapshot, strict bool, outDir, tmpDir string) *tapsPatch {
+	var prefix string
+	if snap != nil {
+		prefix = snap.prefix
+	}
+	wd, _ := os.Getwd()
 	return &tapsPatch{
 		reads:      make(map[string]*entities.PatchEntry),
 		writes:     make(map[string]*entities.HashStat),
@@ -64,18 +71,34 @@ func newTapsPatch(snap *snapshot, strict bool, outDir string) *tapsPatch {
 		outDir:     outDir,
 		autoListRe: regexp.MustCompile(resolveOutDir(autoListRe, outDir)),
 		tapCounts:  make(map[entities.TapType]uint64),
+		tmpPath:    resolveTmpPath(tmpDir, wd, prefix),
 	}
 }
 
 func (s *tapsPatch) update(showRaw bool, taps chan *entities.TapFSEntry) (errs error) {
+	var fetchFailures []entities.TapFetchFailure
+	seenFetchFailures := make(map[entities.TapFetchFailure]struct{})
 	for t := range taps {
 		if showRaw {
 			fmt.Fprintln(os.Stderr, t)
 		}
 		if err := s.process(t); err != nil {
+			var fetchErr *entities.TapFetchFailureError
+			if errors.As(err, &fetchErr) {
+				for _, f := range fetchErr.Failures {
+					if _, exists := seenFetchFailures[f]; !exists {
+						seenFetchFailures[f] = struct{}{}
+						fetchFailures = append(fetchFailures, f)
+					}
+				}
+				continue
+			}
 			// Exit out after so that all errors can be logged
-			errs = errors.Join(errs, fmt.Errorf("failed to add tap %+v (%s)", t, err))
+			errs = errors.Join(errs, fmt.Errorf("failed to add tap %+v (%w)", t, err))
 		}
+	}
+	if len(fetchFailures) > 0 {
+		errs = errors.Join(&entities.TapFetchFailureError{Failures: fetchFailures}, errs)
 	}
 	return
 }
@@ -97,9 +120,69 @@ func (s *tapsPatch) isOverwritten(p string) bool {
 func (s *tapsPatch) shouldAutoSnapshot(p string) bool {
 	return s.autoListRe.MatchString(p)
 }
-func addPatchEntry(patch map[string]*entities.PatchEntry, path string, mode entities.FileMode, hash entities.Hash, size int64, state entities.PatchEntryState) {
+func evalSymlinksOrKeep(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	return p
+}
+
+// resolveTmpPath converts a TMPDIR environment variable value into the
+// mount-relative path format emitted by CASFS tap events (for example,
+// "chroot/out/soong/.temp").
+//
+// In Android builds, TMPDIR may be relative ("out/soong/.temp"), absolute under
+// the working directory ("/mnt/ws/out/soong/.temp"), absolute inside nsjail
+// ("/src/out/soong/.temp"), or traverse symlinks. Paths outside the workspace
+// (such as host "/tmp") are ignored and return "".
+func resolveTmpPath(tmpDir, cwd, prefix string) string {
+	if tmpDir == "" {
+		return ""
+	}
+	if cwd != "" {
+		cwd = evalSymlinksOrKeep(cwd)
+		if !filepath.IsAbs(tmpDir) {
+			tmpDir = filepath.Join(cwd, tmpDir)
+		}
+	}
+	tmpDir = filepath.Clean(evalSymlinksOrKeep(tmpDir))
+
+	// Convert tmpDir into a workspace-relative path.
+	rel := tmpDir
+	if filepath.IsAbs(tmpDir) {
+		rel = ""
+		if cwd != "" {
+			if r, err := filepath.Rel(filepath.Clean(cwd), tmpDir); err == nil && filepath.IsLocal(r) {
+				rel = r
+			}
+		}
+		if rel == "" {
+			// Fallback for nsjail when CWD is a subdirectory under /src.
+			if after, ok := strings.CutPrefix(tmpDir, entities.SrcDir+"/"); ok {
+				rel = after
+			}
+		}
+	}
+	if rel == "." || !filepath.IsLocal(rel) {
+		return ""
+	}
+
+	return strings.Trim(path.Join(prefix, rel), "/")
+}
+
+func (s *tapsPatch) isTempPath(p string) bool {
+	if s.tmpPath == "" {
+		return false
+	}
+	p = strings.TrimPrefix(p, "/")
+	return strings.HasPrefix(p, s.tmpPath) && (len(p) == len(s.tmpPath) || p[len(s.tmpPath)] == '/')
+}
+func (s *tapsPatch) addPatchEntry(patch map[string]*entities.PatchEntry, path string, mode entities.FileMode, hash entities.Hash, size int64, state entities.PatchEntryState) {
 	pe, exist := patch[path]
 	if !exist {
+		if s.isTempPath(path) {
+			state = entities.PatchEntryInfoTempPath
+		}
 		pe = &entities.PatchEntry{
 			Path:  path,
 			Mode:  mode,
@@ -127,6 +210,10 @@ func (s *tapsPatch) addWrite(path string, t *entities.TapFSEntry) {
 }
 
 func (s *tapsPatch) addRead(path string, t *entities.TapFSEntry) error {
+	if s.isTempPath(path) {
+		s.addPatchEntry(s.reads, path, entities.ModeToFileMode(t.Mode), t.Hash, t.Size, entities.PatchEntryInfoTempPath)
+		return nil
+	}
 	if t.Dirty {
 		autoSnapshot := true
 		if s.strict {
@@ -137,20 +224,44 @@ func (s *tapsPatch) addRead(path string, t *entities.TapFSEntry) error {
 			if pe, err := s.snap.Snapshot(path); err != nil {
 				return err
 			} else {
-				addPatchEntry(s.reads, path, pe.Mode, pe.Hash, pe.Size, entities.PatchEntryInfoAutoSnapshot)
+				s.addPatchEntry(s.reads, path, pe.Mode, pe.Hash, pe.Size, entities.PatchEntryInfoAutoSnapshot)
 				return nil
 			}
 		}
 		return fmt.Errorf("refusing to include read patch for dirty file %s", path)
 	}
-	addPatchEntry(s.reads, path, entities.ModeToFileMode(t.Mode), t.Hash, t.Size, defState)
+	s.addPatchEntry(s.reads, path, entities.ModeToFileMode(t.Mode), t.Hash, t.Size, defState)
 	return nil
 }
 func (s *tapsPatch) addDelete(path string) {
-	s.deletes[path] = struct{}{}
+	if !s.isTempPath(path) {
+		s.deletes[path] = struct{}{}
+	}
 	s.tracker.Remove(path)
 }
+func (s *tapsPatch) displayPath(p string) string {
+	prefix := ""
+	if s.snap != nil {
+		prefix = s.snap.prefix
+	}
+	if rel := entities.ChrootTransform(p, prefix); rel != "" {
+		return rel
+	}
+	return p
+}
+
 func (s *tapsPatch) process(t *entities.TapFSEntry) error {
+	if t.Type == entities.TapFSFetchFailure {
+		s.tapCounts[t.Type]++
+		return &entities.TapFetchFailureError{
+			Failures: []entities.TapFetchFailure{{
+				Path:  s.displayPath(t.Path),
+				IsARI: t.IsARI,
+				ARI:   t.ARI,
+				Hash:  t.Hash,
+			}},
+		}
+	}
 
 	if t.IsARI {
 		return fmt.Errorf("error: %s is an ARI %s node", t.Path, t.ARI)
@@ -168,7 +279,9 @@ func (s *tapsPatch) process(t *entities.TapFSEntry) error {
 
 		s.tracker.Rename(t.AuxPath, t.Path, t.Mode)
 
-		s.deletes[t.AuxPath] = struct{}{}
+		if !s.isTempPath(t.AuxPath) {
+			s.deletes[t.AuxPath] = struct{}{}
+		}
 
 	case entities.TapFSLink:
 		s.markOverwrite(t.Path)
@@ -222,9 +335,12 @@ func (s *tapsPatch) process(t *entities.TapFSEntry) error {
 		mode := entities.ModeToFileMode(t.Mode)
 		mode.SetStat()
 
-		addPatchEntry(s.reads, t.Path, mode, t.Hash, t.Size, defState)
+		s.addPatchEntry(s.reads, t.Path, mode, t.Hash, t.Size, defState)
 		return nil
 	case entities.TapFSAttrChange:
+		if t.Mode.IsDir() {
+			return nil
+		}
 		if !s.isOverwritten(t.Path) {
 			if err := s.addRead(t.Path, t); err != nil {
 				return err

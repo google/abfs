@@ -24,10 +24,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/abfs/manifest"
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
-	"github.com/google/abfs/manifest"
 
 	shellgit "github.com/google/abfs/git"
 	"github.com/google/abfs/shared/instance"

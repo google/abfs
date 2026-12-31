@@ -23,9 +23,7 @@ import (
 )
 
 const (
-	// NSJailConfigPathEnv names the environment variable holding the path, relative to the
-	// top of the source tree, of the NSJail build config XML. If unset, no config is loaded.
-	NSJailConfigPathEnv = "ABFS_NSJAIL_CONFIG"
+	nsJailConfigPath = "vendor/google_keystone/config.xml"
 )
 
 // NSJailConfig is the root element
@@ -134,31 +132,11 @@ func (n *NSJailConfig) ViewsForBuildTarget(buildTarget string) []string {
 	return ret
 }
 
-// LunchableAndroidTarget target will return a lunchable Android target
-// given a target.
-func (n *NSJailConfig) LunchableAndroidTarget(target string) string {
-	for _, t := range n.Targets {
-		for _, b := range t.BuildConfigs {
-			if b.Name == target || b.AndroidTarget == target {
-				return b.AndroidTarget
-			}
-		}
-	}
-	return ""
-}
-
 // LoadNSJailConfig will load the NSJail config.
 func LoadNSJailConfig(mountPoint string) (NSJailConfig, error) {
 	var ret NSJailConfig
 
-	relPath := os.Getenv(NSJailConfigPathEnv)
-	if relPath == "" {
-		return ret, fmt.Errorf("NSJail config not configured (set %s): %w", NSJailConfigPathEnv, os.ErrNotExist)
-	}
-	if filepath.IsAbs(relPath) {
-		return ret, fmt.Errorf("%s must be relative to the source tree, got %q", NSJailConfigPathEnv, relPath)
-	}
-	configPath := filepath.Join(mountPoint, relPath)
+	configPath := filepath.Join(mountPoint, nsJailConfigPath)
 	xmlBytes, err := os.ReadFile(configPath)
 	if err != nil {
 		return ret, fmt.Errorf("failed to read NSJail config at %s: %w", configPath, err)

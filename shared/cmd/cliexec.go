@@ -317,6 +317,9 @@ func (c *CliExec) Run(fl *pflag.FlagSet) {
 
 			providerName := configProvider.Config.MetricsProvider
 			if providerName == "" {
+				providerName = metrics.DefaultProvider()
+			}
+			if providerName == "" {
 				return metrics.NewNoopProvider()
 			}
 			return metrics.NewProvider(providerName, configProvider.Config.RecordClientMetrics)

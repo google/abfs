@@ -29,6 +29,11 @@ type ConnectionManager interface {
 	Select() (*grpc.ClientConn, error)
 }
 
+// proxyStrippedHeaders lists incoming metadata keys that ProxyDirector never
+// forwards to proxied backends, such as credentials minted for this server.
+// Set from init() in other files of this package.
+var proxyStrippedHeaders []string
+
 // ProxyDirector returns a function that is intended to be used with the "github.com/mwitkow/grpc-proxy/proxy" package.
 // Example:
 //
@@ -49,7 +54,11 @@ func ProxyDirector(mainServiceName string, proxyPrefixToConnManager map[string]C
 		}
 
 		md, ok := metadata.FromIncomingContext(ctx)
-		outCtx := metadata.NewOutgoingContext(ctx, md.Copy())
+		outMD := md.Copy()
+		for _, h := range proxyStrippedHeaders {
+			outMD.Delete(h)
+		}
+		outCtx := metadata.NewOutgoingContext(ctx, outMD)
 
 		if ok {
 			manager, ok := proxyPrefixToConnManager[service]

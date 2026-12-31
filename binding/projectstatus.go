@@ -45,6 +45,11 @@ func init() {
 	})
 }
 
+func (p *ProjectStatus) EncodeBytes() ([]byte, error) {
+	p.Hash = Hash{}
+	return ObjectJSONEncodeBytes(p, ObjectTypeProjectStatus)
+}
+
 func (p *ProjectStatus) Encode() error {
 	return ObjectJSONEncode(p, ObjectTypeProjectStatus)
 }
@@ -58,7 +63,7 @@ func (p *ProjectStatus) Links() []Hash {
 }
 
 func FetchProjectStatusFromStore(ctx context.Context, server, project string, store entities.CASStore) (*ProjectStatus, error) {
-	results, err := store.GetRefs(server, project, []string{ProjectStatusRef})
+	results, err := store.GetRefs(ctx, server, project, []string{ProjectStatusRef})
 	if entities.IsNotExist(err) || err == nil && results[0].IsZero() {
 		return &ProjectStatus{
 			Version: CurrentProjectStatusVersion,

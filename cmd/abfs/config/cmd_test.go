@@ -16,11 +16,14 @@ package config
 
 import (
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
@@ -300,4 +303,375 @@ func TestEditConfig_VimSyntaxAndAutocomplete(t *testing.T) {
 	require.NoError(err)
 	require.Len(entries, 1)
 	require.Equal("config", entries[0].Name())
+}
+
+func execConfigCmd(t *testing.T, c *configCmd, cliArgs ...string) (string, error) {
+	t.Helper()
+	fl := pflag.NewFlagSet("config", pflag.ContinueOnError)
+	c.RegisterFlags(fl)
+	if err := fl.Parse(cliArgs); err != nil {
+		return "", err
+	}
+
+	oldStdout := os.Stdout
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = w
+	defer func() {
+		_ = w.Close()
+		_ = r.Close()
+		os.Stdout = oldStdout
+	}()
+
+	execErr := c.Exec(context.Background(), fl)
+	_ = w.Close()
+	os.Stdout = oldStdout
+
+	out, readErr := io.ReadAll(r)
+	require.NoError(t, readErr)
+	return string(out), execErr
+}
+
+func TestReadSpecificConfigKey_TypesAndUnset(t *testing.T) {
+	require := require.New(t)
+
+	c, _ := setupTestConfigCmd(t)
+	c.Config.RemoteServers = []string{"abfs-1.example.com:443", "abfs-2.example.com:443"}
+	c.Config.TunnelPorts = []int{22000, 22001}
+	c.Config.CacheDir = "/custom/cache"
+	c.Config.FSType = instance.CASFSTypeKmod
+	c.Config.AuthType = instance.AuthTypeGCPSA
+	c.Config.FetchTimeout = 5 * time.Minute
+	c.Config.MaxMounts = 25
+	c.Config.LocalOnly = false
+	c.Config.EnableIndex = true
+	c.Config.SetupPSIMem = 12.5
+	c.Config.SyncBranch = map[string]string{
+		"other": "git_other-abfs",
+		"main":  "git_main-abfs",
+	}
+
+	out, err := execConfigCmd(t, c, "remote-servers")
+	require.NoError(err)
+	require.Equal("abfs-1.example.com:443\nabfs-2.example.com:443\n", out)
+
+	out, err = execConfigCmd(t, c, "tunnel-ports")
+	require.NoError(err)
+	require.Equal("22000\n22001\n", out)
+
+	out, err = execConfigCmd(t, c, "cache-dir")
+	require.NoError(err)
+	require.Equal("/custom/cache\n", out)
+
+	out, err = execConfigCmd(t, c, "fs")
+	require.NoError(err)
+	require.Equal("kmod\n", out)
+
+	out, err = execConfigCmd(t, c, "auth-type")
+	require.NoError(err)
+	require.Equal("gcpsa\n", out)
+
+	out, err = execConfigCmd(t, c, "fetch-timeout")
+	require.NoError(err)
+	require.Equal("5m0s\n", out)
+
+	out, err = execConfigCmd(t, c, "max-mounts")
+	require.NoError(err)
+	require.Equal("25\n", out)
+
+	out, err = execConfigCmd(t, c, "local-only")
+	require.NoError(err)
+	require.Equal("false\n", out)
+
+	out, err = execConfigCmd(t, c, "enable-index")
+	require.NoError(err)
+	require.Equal("true\n", out)
+
+	out, err = execConfigCmd(t, c, "setup.psi-mem")
+	require.NoError(err)
+	require.Equal("12.5\n", out)
+
+	out, err = execConfigCmd(t, c, "sync.branch")
+	require.NoError(err)
+	require.Equal("main=git_main-abfs\nother=git_other-abfs\n", out)
+
+	// Unset string and unset/empty slice print nothing and exit 0
+	cEmpty, _ := setupTestConfigCmd(t)
+	out, err = execConfigCmd(t, cEmpty, "remote-servers")
+	require.NoError(err)
+	require.Empty(out)
+
+	out, err = execConfigCmd(t, cEmpty, "remote-project")
+	require.NoError(err)
+	require.Empty(out)
+}
+
+func TestReadSpecificConfigKey_Flags(t *testing.T) {
+	require := require.New(t)
+
+	// --as-read (-r) vs --remote vs effective
+	newCmdWithLayers := func() *configCmd {
+		c, _ := setupTestConfigCmd(t)
+		remoteServers := []string{"remote-override:443"}
+		remoteProject := "remote-proj"
+		localCache := "/local/cache"
+		flagServers := []string{"flag-override:443"}
+
+		c.Instance.RemoteConfig = &instance.ConfigOptional{
+			RemoteServers: &remoteServers,
+			RemoteProject: &remoteProject,
+		}
+		c.Instance.LocalConfig = &instance.ConfigOptional{
+			CacheDir: &localCache,
+		}
+		c.Instance.FlagsConfig = &instance.ConfigOptional{
+			RemoteServers: &flagServers,
+		}
+
+		// Effective config merges Default -> Remote -> Local -> Flags
+		eff := c.Instance.DefaultConfig.Clone()
+		eff.Apply(c.Instance.RemoteConfig)
+		eff.Apply(c.Instance.LocalConfig)
+		eff.Apply(c.Instance.FlagsConfig)
+		c.Config = eff
+		return c
+	}
+
+	// Effective config sees flag override for remote-servers and remote override for remote-project
+	out, err := execConfigCmd(t, newCmdWithLayers(), "remote-servers")
+	require.NoError(err)
+	require.Equal("flag-override:443\n", out)
+
+	out, err = execConfigCmd(t, newCmdWithLayers(), "remote-project")
+	require.NoError(err)
+	require.Equal("remote-proj\n", out)
+
+	// --remote sees only RemoteConfig (and preserves explicit false/zero overrides across full, glob, and key modes)
+	out, err = execConfigCmd(t, newCmdWithLayers(), "--remote", "remote-servers")
+	require.NoError(err)
+	require.Equal("remote-override:443\n", out)
+
+	out, err = execConfigCmd(t, newCmdWithLayers(), "--remote", "cache-dir")
+	require.NoError(err)
+	require.Empty(out)
+
+	newRemoteFalseCmd := func() *configCmd {
+		c, _ := setupTestConfigCmd(t)
+		remoteCC := false
+		c.Instance.RemoteConfig = &instance.ConfigOptional{
+			SetupRemoteCC: &remoteCC,
+		}
+		return c
+	}
+	out, err = execConfigCmd(t, newRemoteFalseCmd(), "--remote")
+	require.NoError(err)
+	require.Equal("setup.remote-cc: false\n", out)
+
+	out, err = execConfigCmd(t, newRemoteFalseCmd(), "--remote", "setup.*")
+	require.NoError(err)
+	require.Equal("setup.remote-cc: false\n", out)
+
+	out, err = execConfigCmd(t, newRemoteFalseCmd(), "--remote", "setup.remote-cc")
+	require.NoError(err)
+	require.Equal("false\n", out)
+
+	// -r (--as-read) sees LocalConfig + FlagsConfig, not RemoteConfig or DefaultConfig
+	out, err = execConfigCmd(t, newCmdWithLayers(), "-r", "remote-project")
+	require.NoError(err)
+	require.Empty(out)
+
+	out, err = execConfigCmd(t, newCmdWithLayers(), "-r", "cache-dir")
+	require.NoError(err)
+	require.Equal("/local/cache\n", out)
+
+	// -D (--no-defaults) omits values matching DefaultConfig, but keeps zero-value overrides
+	cNoDef, _ := setupTestConfigCmd(t)
+	out, err = execConfigCmd(t, cNoDef, "-D", "fs")
+	require.NoError(err)
+	require.Empty(out)
+
+	cZeroOverride, _ := setupTestConfigCmd(t)
+	cZeroOverride.Config.EnableIndex = false // DefaultConfig has true
+	cZeroOverride.Config.MaxMounts = 0       // DefaultConfig has 10
+	out, err = execConfigCmd(t, cZeroOverride, "-D", "enable-index")
+	require.NoError(err)
+	require.Equal("false\n", out)
+
+	cZeroMounts, _ := setupTestConfigCmd(t)
+	cZeroMounts.Config.MaxMounts = 0
+	out, err = execConfigCmd(t, cZeroMounts, "-D", "max-mounts")
+	require.NoError(err)
+	require.Equal("0\n", out)
+
+	// --watch with a single key filters output to that key
+	cWatch, _ := setupTestConfigCmd(t)
+	t.Cleanup(func() { _ = cWatch.Instance.Close() })
+	cWatch.Config.RemoteServers = []string{"watch-server:443"}
+	cWatch.watch = true
+	cWatch.keys = []string{"remote-servers"}
+	watchCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	oldStdout := os.Stdout
+	r, w, pipeErr := os.Pipe()
+	require.NoError(pipeErr)
+	os.Stdout = w
+	err = cWatch.run(watchCtx)
+	_ = w.Close()
+	os.Stdout = oldStdout
+	watchBytes, readErr := io.ReadAll(r)
+	_ = r.Close()
+	require.NoError(readErr)
+	require.ErrorIs(err, context.Canceled)
+	watchOut := string(watchBytes)
+	require.Contains(watchOut, "Current Config:\n  remote-servers:\n      - watch-server:443\n")
+	require.NotContains(watchOut, "cache-dir:")
+}
+
+func TestReadSpecificConfigKey_Errors(t *testing.T) {
+	require := require.New(t)
+
+	// Unknown key
+	c, _ := setupTestConfigCmd(t)
+	_, err := execConfigCmd(t, c, "nonexistent-key")
+	require.Error(err)
+	require.Contains(err.Error(), `Invalid config key: "nonexistent-key"`)
+
+	// Disallowed with --write and --edit for single exact key
+	for _, flag := range []string{"-w", "-e"} {
+		cFlag, _ := setupTestConfigCmd(t)
+		_, err = execConfigCmd(t, cFlag, flag, "remote-servers")
+		require.Error(err)
+		require.Contains(err.Error(), "Cannot specify config keys with --write or --edit")
+	}
+}
+
+func TestReadSpecificConfigKey_AllFieldsSupported(t *testing.T) {
+	require := require.New(t)
+
+	typ := reflect.TypeFor[instance.Config]()
+	for i := range typ.NumField() {
+		yamlTag := typ.Field(i).Tag.Get("yaml")
+		key := strings.Split(yamlTag, ",")[0]
+		require.NotEmpty(key)
+
+		c, _ := setupTestConfigCmd(t)
+		_, err := execConfigCmd(t, c, key)
+		require.NoError(err, "effective lookup failed for key %q", key)
+
+		cRead, _ := setupTestConfigCmd(t)
+		_, err = execConfigCmd(t, cRead, "-r", key)
+		require.NoError(err, "--as-read lookup failed for key %q", key)
+	}
+}
+
+func TestReadConfigWildcard(t *testing.T) {
+	require := require.New(t)
+
+	c, _ := setupTestConfigCmd(t)
+	c.Config.RemoteServers = []string{"abfs-1:443", "abfs-2:443"}
+	c.Config.RemoteProject = "my-gcp-proj"
+	c.Config.CacheDir = "/custom/cache"
+
+	// Prefix glob outputs filtered YAML only for matching keys
+	out, err := execConfigCmd(t, c, "remote-*")
+	require.NoError(err)
+	require.Contains(out, "remote-servers:\n    - abfs-1:443\n    - abfs-2:443\n")
+	require.Contains(out, "remote-project: my-gcp-proj\n")
+	require.NotContains(out, "cache-dir:")
+
+	// '?' single-character glob (matches setup.psi-mem, not setup.psi-io)
+	cPSI, _ := setupTestConfigCmd(t)
+	cPSI.Config.SetupPSIIO = 5
+	cPSI.Config.SetupPSIMem = 15
+	out, err = execConfigCmd(t, cPSI, "setup.psi-???")
+	require.NoError(err)
+	require.Equal("setup.psi-mem: 15\n", out)
+
+	// Valid pattern where all matching keys are unset prints nothing and exits 0
+	cEmpty, _ := setupTestConfigCmd(t)
+	out, err = execConfigCmd(t, cEmpty, "rbe-*")
+	require.NoError(err)
+	require.Empty(out)
+
+	// Wildcard with -r (--as-read) and -D (--no-defaults)
+	cLocal, _ := setupTestConfigCmd(t)
+	localCC := false
+	localCache := "/local/cache"
+	cLocal.Instance.LocalConfig = &instance.ConfigOptional{
+		SetupRemoteCC: &localCC,
+		CacheDir:      &localCache,
+	}
+	out, err = execConfigCmd(t, cLocal, "-r", "setup.*")
+	require.NoError(err)
+	require.Equal("setup.remote-cc: false\n", out)
+
+	cNoDef, _ := setupTestConfigCmd(t)
+	cNoDef.Config.SetupPSIMem = 42 // overrides default 10; other setup.* stay default
+	out, err = execConfigCmd(t, cNoDef, "-D", "setup.*")
+	require.NoError(err)
+	require.Equal("setup.psi-mem: 42\n", out)
+
+	// Pattern matching 0 schema keys errors (catches typos)
+	cNoMatch, _ := setupTestConfigCmd(t)
+	_, err = execConfigCmd(t, cNoMatch, "setpu.*")
+	require.Error(err)
+	require.Contains(err.Error(), `No config keys match "setpu.*"`)
+
+	// Malformed glob syntax errors
+	cBadGlob, _ := setupTestConfigCmd(t)
+	_, err = execConfigCmd(t, cBadGlob, "setup.[")
+	require.Error(err)
+	require.Contains(err.Error(), `Invalid key pattern "setup.["`)
+
+	// Disallowed with --write and --edit
+	for _, flag := range []string{"-w", "-e"} {
+		cFlag, _ := setupTestConfigCmd(t)
+		_, err = execConfigCmd(t, cFlag, flag, "setup.*")
+		require.Error(err)
+		require.Contains(err.Error(), "Cannot specify config keys with --write or --edit")
+	}
+}
+
+func TestReadConfigMultipleKeys(t *testing.T) {
+	require := require.New(t)
+
+	// Multiple exact keys output filtered YAML
+	c, _ := setupTestConfigCmd(t)
+	c.Config.RemoteServers = []string{"abfs-1:443", "abfs-2:443"}
+	c.Config.CacheDir = "/custom/cache"
+	c.Config.LogDir = "/custom/logs"
+
+	out, err := execConfigCmd(t, c, "remote-servers", "cache-dir")
+	require.NoError(err)
+	require.Equal("remote-servers:\n    - abfs-1:443\n    - abfs-2:443\ncache-dir: /custom/cache\n", out)
+
+	// Mixed exact key and wildcard pattern
+	cMixed, _ := setupTestConfigCmd(t)
+	cMixed.Config.CacheDir = "/custom/cache"
+	cMixed.Config.SetupPSIMem = 15
+	out, err = execConfigCmd(t, cMixed, "cache-dir", "setup.psi-*")
+	require.NoError(err)
+	require.Equal("cache-dir: /custom/cache\nsetup.psi-mem: 15\n", out)
+
+	// Multiple wildcard patterns
+	cMultiGlob, _ := setupTestConfigCmd(t)
+	cMultiGlob.Config.RemoteProject = "proj-1"
+	cMultiGlob.Config.RBEInstance = "rbe-inst-1"
+	out, err = execConfigCmd(t, cMultiGlob, "remote-*", "rbe-*")
+	require.NoError(err)
+	require.Contains(out, "remote-project: proj-1\n")
+	require.Contains(out, "rbe-instance: rbe-inst-1\n")
+	require.NotContains(out, "cache-dir:")
+
+	// Each argument is validated individually (catches typos alongside valid keys)
+	cBadKey, _ := setupTestConfigCmd(t)
+	_, err = execConfigCmd(t, cBadKey, "cache-dir", "bogus-key")
+	require.Error(err)
+	require.Contains(err.Error(), `Invalid config key: "bogus-key"`)
+
+	cBadGlob, _ := setupTestConfigCmd(t)
+	_, err = execConfigCmd(t, cBadGlob, "remote-*", "setpu.*")
+	require.Error(err)
+	require.Contains(err.Error(), `No config keys match "setpu.*"`)
 }

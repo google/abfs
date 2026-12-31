@@ -3,7 +3,7 @@
 1. Start the server:
 
    $ MNT=<ABFS mount point>
-   $ go run ./cmd/abfs-bazel-daemon $MNT
+   $ go run cmd/abfs/abfs.go bazel-daemon $MNT
 
 2. Build hello:
 

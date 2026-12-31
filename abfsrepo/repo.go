@@ -161,19 +161,19 @@ func (r *Repo) filterProjectsByGroups() {
 
 func (r *Repo) loadManifest(ctx context.Context) error {
 	manifestPath := path.Join(r.dotRepo, "manifest.xml")
-	overridePath := path.Join(r.manifestsDir, "smart_sync_override.xml")
+	overridePath := r.smartSyncOverridePath()
 	if _, err := os.Stat(overridePath); err == nil {
 		manifestPath = overridePath
 	} else if !entities.IsNotExist(err) {
 		return err
 	}
 
-	masterManBytes, err := os.ReadFile(manifestPath)
+	rootManBytes, err := os.ReadFile(manifestPath)
 	if err != nil {
 		return err
 	}
 	var m *manifest.Manifest
-	if err := xml.Unmarshal(masterManBytes, &m); err != nil {
+	if err := xml.Unmarshal(rootManBytes, &m); err != nil {
 		return err
 	}
 
@@ -196,6 +196,14 @@ func (r *Repo) loadManifest(ctx context.Context) error {
 			p.Groups = strings.Split(p.GroupsString, ",")
 		} else {
 			p.Groups = nil
+		}
+		if m.Default != nil {
+			if p.DestBranch == "" {
+				p.DestBranch = m.Default.DestBranch
+			}
+			if p.Upstream == "" {
+				p.Upstream = m.Default.Upstream
+			}
 		}
 	}
 

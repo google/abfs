@@ -180,7 +180,7 @@ func (c *updateCmd) run(ctx context.Context) error {
 		return err
 	}
 
-	if err := c.Store.PutRefs(c.server, c.project, []entities.RefHash{
+	if err := c.Store.PutRefs(ctx, c.server, c.project, []entities.RefHash{
 		{Ref: remote.ACLRef, Hash: newRootHash},
 	}); err != nil {
 		return err
@@ -188,7 +188,11 @@ func (c *updateCmd) run(ctx context.Context) error {
 
 	// Wait until cacheman sends the ref.
 	fmt.Println("Waiting for cacheman to be idle...")
-	if err := c.Cacheman.WaitIdle(1 * time.Minute); err != nil {
+	res, err := c.Cacheman.WaitIdle(1 * time.Minute)
+	if err == nil {
+		err = res.Err()
+	}
+	if err != nil {
 		return fmt.Errorf("error waiting for cacheman to be idle: %w", err)
 	}
 

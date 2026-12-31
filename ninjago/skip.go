@@ -16,7 +16,7 @@ package ninjago
 
 import "github.com/google/ninja-go/graph"
 
-// Following tests are not supported by ABFS
+// Following tests are not supported by ABFS (b/297872725)
 var skipTargets = map[string]struct{}{
 	"$OUT_DIR/host/linux-x86/bin/go/blueprint-microfactory/test/test.passed": {},
 	"$OUT_DIR/host/linux-x86/bin/go/soong-ui-build/test/test.passed":         {},

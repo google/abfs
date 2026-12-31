@@ -91,36 +91,6 @@ func (s *InMemoryServer) Headers(ctx context.Context, keys []remote.Hash) ([]ent
 	return result, nil
 }
 
-// SHA256 implements RemoteProvider.
-func (s *InMemoryServer) SHA256(ctx context.Context, keys []remote.Hash) ([]entities.SHA256, error) {
-	s.lock.RLock()
-	defer s.lock.RUnlock()
-
-	shas := make([]entities.SHA256, len(keys))
-	for i, key := range keys {
-		if sha, ok := s.sha256[key]; ok {
-			shas[i] = sha
-		} else {
-			content, ok := s.objects[key]
-			if !ok {
-				continue
-			}
-			content, err := s.decode(content, s.encodings[key])
-			if err != nil {
-				continue
-			}
-			_, rest, err := entities.DecodeObject(content)
-			if err != nil {
-				continue
-			}
-
-			// for SHA256 we exclude the object header from the hash
-			shas[i] = entities.SHA256(sha256.Sum256(rest))
-		}
-	}
-	return shas, nil
-}
-
 // GetObject implements remote.RemoteProvider.
 func (s *InMemoryServer) GetObject(ctx context.Context, key remote.Hash) (remote.ContentReadCloser, error) {
 	s.lock.RLock()
@@ -303,6 +273,68 @@ func (s *InMemoryServer) PutRefs(ctx context.Context, server string, project str
 	return nil
 }
 
+// XchgRef implements remote.RemoteProvider.
+func (s *InMemoryServer) XchgRef(ctx context.Context, server string, project string, ref string, desired remote.Hash, current remote.Hash) error {
+	return s.XchgRefs(ctx, server, project, []remote.RefXchg{
+		{
+			Ref:     ref,
+			Current: current,
+			Desired: desired,
+		},
+	})
+}
+
+// XchgRefs implements remote.RemoteProvider.
+func (s *InMemoryServer) XchgRefs(ctx context.Context, server string, project string, refs []remote.RefXchg) error {
+	if len(refs) == 0 {
+		return nil
+	}
+
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	prj := s.getProjectRefs(server, project, true)
+
+	misses := make([]entities.Hash, 0)
+	for _, ref := range refs {
+		if ref.Desired == entities.ZeroHash {
+			continue
+		}
+		if _, ok := s.objects[ref.Desired]; !ok {
+			misses = append(misses, ref.Desired)
+		}
+	}
+	if len(misses) > 0 {
+		s.brokenLinks++
+		return &remote.ErrObjectLinkValidation{
+			MissingLinks: misses,
+		}
+	}
+
+	staged := make(map[string]remote.Hash, len(refs))
+	for _, ref := range refs {
+		actual, ok := staged[ref.Ref]
+		if !ok {
+			actual = prj[ref.Ref]
+		}
+		if actual != ref.Current {
+			return &remote.ErrRefMismatch{
+				Ref:     ref.Ref,
+				Current: ref.Current,
+				Actual:  actual,
+			}
+		}
+		staged[ref.Ref] = ref.Desired
+	}
+
+	log.Printf("xchg %d refs for server=%s project=%s", len(refs), server, project)
+	for ref, desired := range staged {
+		prj[ref] = desired
+	}
+
+	return nil
+}
+
 // SearchRefs implements remote.RemoteProvider.
 func (s *InMemoryServer) SearchRefs(ctx context.Context, server string, project string, refPrefix string, limit int) ([]remote.ProjectRefHash, error) {
 	s.lock.RLock()
@@ -363,6 +395,42 @@ func (s *InMemoryServer) getProjectRefs(server, project string, addIfMissing boo
 		serverRefs[project] = make(ProjectRefs)
 	}
 	return serverRefs[project]
+}
+
+// SHA256 implements RemoteProvider.
+func (s *InMemoryServer) SHA256(ctx context.Context, keys []remote.Hash) ([]entities.SHA256, error) {
+	s.lock.RLock()
+	defer s.lock.RUnlock()
+
+	shas := make([]entities.SHA256, len(keys))
+	for i, key := range keys {
+		if sha, ok := s.sha256[key]; ok {
+			shas[i] = sha
+		} else {
+			content, ok := s.objects[key]
+			if !ok {
+				continue
+			}
+			content, err := s.decode(content, s.encodings[key])
+			if err != nil {
+				continue
+			}
+			_, rest, err := entities.DecodeObject(content)
+			if err != nil {
+				continue
+			}
+
+			// for SHA256 we exclude the object header from the hash
+			shas[i] = entities.SHA256(sha256.Sum256(rest))
+		}
+	}
+	return shas, nil
+}
+
+// DeepTree implements remote.RemoteProvider. On-demand DeepTree generation is
+// provided by wrapping InMemoryServer with servers.NewDeepTreeServer.
+func (s *InMemoryServer) DeepTree(ctx context.Context, tree remote.Hash) (remote.Hash, error) {
+	return entities.ZeroHash, fmt.Errorf("%w: DeepTree requires DeepTreeServer wrapper", remote.ErrUnimplemented)
 }
 
 // Mark implements remote.RemoteProvider.

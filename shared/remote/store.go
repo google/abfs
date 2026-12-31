@@ -173,18 +173,33 @@ func (s *RemoteStore) AddMapResult(ctx context.Context, from entities.Hash, to e
 }
 
 // GetRefs implements entities.CASStore.
-func (s *RemoteStore) GetRefs(server string, project string, refs []string) ([]entities.Hash, error) {
-	return s.remote.GetRefs(context.TODO(), server, project, refs)
+func (s *RemoteStore) GetRefs(ctx context.Context, server string, project string, refs []string) ([]entities.Hash, error) {
+	return s.remote.GetRefs(ctx, server, project, refs)
 }
 
 // SearchRefs implements entities.CASStore.
-func (s *RemoteStore) SearchRefs(server string, project string, refPrefix string, limit int) ([]entities.ProjectRefHash, error) {
-	return s.remote.SearchRefs(context.TODO(), server, project, refPrefix, limit)
+func (s *RemoteStore) SearchRefs(ctx context.Context, server string, project string, refPrefix string, limit int) ([]entities.ProjectRefHash, error) {
+	return s.remote.SearchRefs(ctx, server, project, refPrefix, limit)
 }
 
 // PutRefs implements entities.CASStore.
-func (s *RemoteStore) PutRefs(server string, project string, refs []entities.RefHash) error {
-	return s.remote.PutRefs(context.TODO(), server, project, refs)
+func (s *RemoteStore) PutRefs(ctx context.Context, server string, project string, refs []entities.RefHash) error {
+	return s.remote.PutRefs(ctx, server, project, refs)
+}
+
+// XchgRef implements entities.CASStore.
+func (s *RemoteStore) XchgRef(ctx context.Context, server string, project string, ref string, desired entities.Hash, current entities.Hash) error {
+	return s.remote.XchgRef(ctx, server, project, ref, desired, current)
+}
+
+// XchgRefs implements entities.CASStore.
+func (s *RemoteStore) XchgRefs(ctx context.Context, server string, project string, refs []entities.RefXchg) error {
+	return s.remote.XchgRefs(ctx, server, project, refs)
+}
+
+// DeepTree implements entities.DeepTreeGenerator.
+func (s *RemoteStore) DeepTree(ctx context.Context, tree entities.Hash) (entities.Hash, error) {
+	return s.remote.DeepTree(ctx, tree)
 }
 
 // Close implements entities.CASStore.
@@ -197,8 +212,8 @@ func (s *RemoteStore) KeepAlive(ctx context.Context, key entities.Hash) error {
 	return nil
 }
 
-// IsObjectRemote implements entities.CASStore
-func (s *RemoteStore) IsObjectRemote(ctx context.Context, key entities.Hash) (bool, error) {
+// IsObjectLocalOnly implements entities.CASStore
+func (s *RemoteStore) IsObjectLocalOnly(ctx context.Context, key entities.Hash) (bool, error) {
 	return false, nil
 }
 

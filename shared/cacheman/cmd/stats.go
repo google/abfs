@@ -191,6 +191,58 @@ func humanTime(t time.Time) string {
 	return humanize.Time(t)
 }
 
+func (c *statsCmd) printMountScan(ms protocol.MountScanStat) {
+	markLabel := "unmarked"
+	if ms.ScannedInEpoch {
+		markLabel = "marked"
+	}
+	var stateStr string
+	switch ms.State {
+	case protocol.MountScanStateScanning:
+		if !ms.ActiveScanStart.IsZero() {
+			stateStr = fmt.Sprintf("scanning (since %s)", humanTime(ms.ActiveScanStart))
+		} else {
+			stateStr = "scanning"
+		}
+	case protocol.MountScanStateQueuedTier1, protocol.MountScanStateQueuedTier3:
+		stateStr = fmt.Sprintf("%s (%s)", ms.State, markLabel)
+	default:
+		stateStr = fmt.Sprintf("idle (%s)", markLabel)
+	}
+
+	var lastScanStr string
+	if !ms.LastScanEnd.IsZero() {
+		dur := ms.LastScanEnd.Sub(ms.LastScanStart).Round(time.Millisecond)
+		if !ms.LastScanStart.IsZero() && dur > 0 {
+			lastScanStr = fmt.Sprintf("last scan %s (%s)", humanTime(ms.LastScanEnd), dur)
+		} else {
+			lastScanStr = fmt.Sprintf("last scan %s", humanTime(ms.LastScanEnd))
+		}
+	} else {
+		lastScanStr = "never scanned"
+	}
+
+	if ms.ConsecutiveFailures > 0 {
+		fmt.Printf("%s %s\n",
+			c.color(color.Red, "Scan Warning "),
+			c.color(color.Red, "%s [%s, %s, %d consecutive failures, last %s: %s]",
+				ms.MountID, stateStr, lastScanStr, ms.ConsecutiveFailures, humanTime(ms.LastErrorTime), ms.LastError),
+		)
+		return
+	}
+
+	stateClr := color.Yellow
+	if ms.ScannedInEpoch && ms.State == protocol.MountScanStateIdle {
+		stateClr = color.Green
+	}
+	fmt.Printf("%s %s %s %s\n",
+		c.title("Mount Scan   "),
+		ms.MountID,
+		c.color(stateClr, "[%s]", stateStr),
+		lastScanStr,
+	)
+}
+
 func (c *statsCmd) printStats(stats protocol.CacheManStats) {
 	c.resetNumbers()
 	var gc string
@@ -205,18 +257,40 @@ func (c *statsCmd) printStats(stats protocol.CacheManStats) {
 	} else {
 		evict = fmt.Sprintf("Running since %s", humanTime(stats.EvictStart))
 	}
+	var sweep string
+	if stats.SweepStart.After(stats.SweepEnd) {
+		sweep = fmt.Sprintf("Running since %s", humanTime(stats.SweepStart))
+	} else if stats.SweepDisabled {
+		sweep = fmt.Sprintf("Disabled (last ran %s)", humanTime(stats.SweepEnd))
+	} else if stats.SweepQueued {
+		sweep = fmt.Sprintf("Queued (last ran %s)", humanTime(stats.SweepEnd))
+	} else {
+		sweep = fmt.Sprintf("Last ran %s", humanTime(stats.SweepEnd))
+	}
 	var connected string
 	if stats.Connected {
 		connected = c.color(color.Green, "%-20s", "Connected")
 	} else {
 		connected = c.color(color.Red, "%-20s", "Disconnected")
 	}
-	fmt.Printf("%s %s %s %s\n", c.title("Status       "), connected, c.title("GC      "), gc)
+	fmt.Printf("%s %s %s %-25s %s %s\n", c.title("Status       "), connected, c.title("GC      "), gc, c.title("Sweep      "), sweep)
 	fmt.Printf("%s %-20s %s %s\n", c.title("Oldest Object"), humanTime(stats.OldestObject), c.title("Eviction"), evict)
 	fmt.Printf("%s %s %s %s %s %s %s %s\n", c.title("Total Size   "), c.vol(stats.TotalSize, 20), c.title("LRU Size     "), c.vol(stats.LRUSize, 20), c.title("Local Count"), c.cell(stats.LocalCount), c.title("Index Count"), c.cell(stats.IndexCount))
 	fmt.Printf("%s %s %s %s\n", c.title("Sent         "), c.vol(stats.BytesSent, 20), c.title("Received"), c.vol(stats.BytesReceived, 20))
 	fmt.Printf("%14s %-20s %8s %s\n", "", humanTime(stats.LastSent), "", humanTime(stats.LastReceived))
-	fmt.Printf("%s %s %s %s\n", c.title("Broken Links "), c.number(stats.BrokenLinks, 20, humanize.Comma), c.title("Missings"), c.cell(stats.MissingObjects))
+	fmt.Printf("%s %s %s %s %s %s\n", c.title("Broken Links "), c.number(stats.BrokenLinks, 20, humanize.Comma), c.title("Missings"), c.cell(stats.MissingObjects), c.title("Failed Links"), c.cell(stats.TotalFailedLinkBuild()))
+	if len(stats.MountScans) > 0 {
+		for _, ms := range stats.MountScans {
+			c.printMountScan(ms)
+		}
+	} else {
+		for _, issue := range stats.MountScanIssues {
+			fmt.Printf("%s %s\n",
+				c.color(color.Red, "Scan Warning "),
+				c.color(color.Red, "%s (%d consecutive failures, last %s: %s)", issue.MountID, issue.ConsecutiveFailures, humanTime(issue.LastErrorTime), issue.LastError),
+			)
+		}
+	}
 	fmt.Println()
 
 	fmt.Println(c.title("%13s %-20s %-20s %-20s %-20s %-20s", "", "Queued", "Pushing", "Requests", "Blocked", "Failed"))

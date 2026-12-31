@@ -233,7 +233,7 @@ func TestProcessResp(t *testing.T) {
 			},
 		},
 		{
-			// This is the use case that some partner builds use because they have a chroot from the mount perspective,
+			// This is the use case that some builds use because they have a chroot from the mount perspective,
 			// but ninjago executes within an NSJail where the chroot path doesn't exist
 			name:   "chroot in response paths, but not in depfile paths",
 			chroot: "chroot",

@@ -32,11 +32,11 @@ func TestDigestMapRequestCoding(t *testing.T) {
 		Tree:    entities.EmptyDirHash,
 	}
 
-	err := digestMapRequest.Encode()
+	encoded, err := digestMapRequest.EncodeBytes()
 	require.NoError(err)
 
 	digestMapRequest2 := &DigestMapRequest{}
-	err = digestMapRequest2.Decode(digestMapRequest.Hash, digestMapRequest.Encoded)
+	err = digestMapRequest2.Decode(digestMapRequest.Hash, encoded)
 	require.NoError(err)
 	assert.Equal(t, digestMapRequest, digestMapRequest2)
 }
@@ -52,11 +52,11 @@ func TestDigestMapCoding(t *testing.T) {
 		DigestMaps: []Hash{entities.EmptyFileHash},
 	}
 
-	err := digestMap.Encode()
+	encoded, err := digestMap.EncodeBytes()
 	require.NoError(err)
 
 	digestMap2 := &DigestMap{}
-	err = digestMap2.Decode(digestMap.Hash, digestMap.Encoded)
+	err = digestMap2.Decode(digestMap.Hash, encoded)
 	require.NoError(err)
 	assert.Equal(t, digestMap, digestMap2)
 }
@@ -138,10 +138,11 @@ func TestGetDigestMap(t *testing.T) {
 			{Hash: blob1, SHA256: sha1},
 		},
 	}
-	require.NoError(t, targetDM.Encode())
+	targetDMBytes, err := targetDM.EncodeBytes()
+	require.NoError(t, err)
 
 	store.maps[req.Hash] = []entities.Hash{targetDM.Hash}
-	store.objects[targetDM.Hash] = targetDM.Encoded
+	store.objects[targetDM.Hash] = targetDMBytes
 
 	loadedDM, err := GetDigestMap(ctx, tree, store)
 	require.NoError(t, err)

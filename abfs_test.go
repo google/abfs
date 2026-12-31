@@ -16,12 +16,15 @@ package abfs
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/google/abfs/manifest"
 	"github.com/stretchr/testify/assert"
 
 	"github.com/google/abfs/casgit"
+	"github.com/google/abfs/filesystem"
 )
 
 func TestSplitNestedProjects(t *testing.T) {
@@ -148,4 +151,25 @@ func TestTryOptimizedGitFallback(t *testing.T) {
 	assert.NoError(t, err)
 	assert.True(t, mockGit.cloneCalled)
 	assert.Equal(t, "", mockGit.lastOpts.Branch)
+}
+
+func TestHandleTriggerKeepAliveScan_RespectsDisableKeepAliveScan(t *testing.T) {
+	aDisabled := &ABFS{
+		ABFSInfo: ABFSInfo{
+			MountInfo: filesystem.MountInfo{DisableKeepAliveScan: true},
+		},
+		keepAliveTrigger: make(chan struct{}, 1),
+	}
+	rec := httptest.NewRecorder()
+	aDisabled.handleTriggerKeepAliveScan(rec, httptest.NewRequest(http.MethodPost, "/keepalive-scan", nil))
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Empty(t, aDisabled.keepAliveTrigger)
+
+	aEnabled := &ABFS{
+		keepAliveTrigger: make(chan struct{}, 1),
+	}
+	rec = httptest.NewRecorder()
+	aEnabled.handleTriggerKeepAliveScan(rec, httptest.NewRequest(http.MethodPost, "/keepalive-scan", nil))
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Len(t, aEnabled.keepAliveTrigger, 1)
 }

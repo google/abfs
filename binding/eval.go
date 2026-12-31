@@ -38,7 +38,7 @@ const (
 
 	// Bump the eval-request judiciously. It will result in 100% cache misses
 	// until the cache is warmed again.
-	CurrentEvalRequestVersion            = "0.9.2"
+	CurrentEvalRequestVersion            = "0.9.3"
 	ObjectTypeEvalRequest     ObjectType = "eval-request"
 
 	CurrentEvalResponseVersion            = "0.7.5"
@@ -56,6 +56,11 @@ func init() {
 	objects.Factory.Register(ObjectTypeEnvVars, func() Object {
 		return new(EnvVars)
 	})
+}
+
+func (e *EnvVars) EncodeBytes() ([]byte, error) {
+	e.Hash = Hash{}
+	return ObjectJSONEncodeBytes(e, ObjectTypeEnvVars)
 }
 
 func (e *EnvVars) Encode() error {
@@ -94,6 +99,21 @@ func init() {
 	})
 }
 
+// ComputeHash sorts Targets and populates e.Hash without retaining the serialized payload on e.Encoded.
+func (e *EvalRequest) ComputeHash() error {
+	sort.Strings(e.Targets)
+
+	return ObjectJSONHash(e, ObjectTypeEvalRequest)
+}
+
+// EncodeBytes sorts Targets, populates e.Hash if unset, and returns the serialized CAS object bytes without retaining them on e.Encoded.
+func (e *EvalRequest) EncodeBytes() ([]byte, error) {
+	sort.Strings(e.Targets)
+
+	return ObjectJSONEncodeBytes(e, ObjectTypeEvalRequest)
+}
+
+// Deprecated: Use ComputeHash or EncodeBytes instead.
 func (e *EvalRequest) Encode() error {
 	sort.Strings(e.Targets)
 
@@ -170,6 +190,12 @@ func init() {
 	})
 }
 
+// EncodeBytes populates e.Hash if unset and returns the serialized CAS object bytes without retaining them on e.Encoded.
+func (e *EvalResponse) EncodeBytes() ([]byte, error) {
+	return ObjectJSONEncodeBytes(e, ObjectTypeEvalResponse)
+}
+
+// Deprecated: Use EncodeBytes instead.
 func (e *EvalResponse) Encode() error {
 	return ObjectJSONEncode(e, ObjectTypeEvalResponse)
 }
@@ -194,7 +220,7 @@ func (e *EvalResponse) Links() []Hash {
 		// Currently we do not create an object out of the file-names of a dir and we just calculate
 		// the hash which is going to be used for equality check in the Match() process.
 		// We can't use the built-in FileMode.IsFile() because we set custom bits on the Patch.
-		// TODO: Refactor Patch Mode to use custom type
+		// TODO(b/307965961) Refactor Patch Mode to use custom type
 		if ent.Mode&entities.FileModeDir != entities.FileModeDir {
 			links = append(links, ent.Hash)
 		}
@@ -507,10 +533,10 @@ func Revalidate(ctx context.Context, abfs *Client, chroot string, outHash entiti
 		// Send patch with empty write patch and deletes
 		noDirPatch := make(entities.Patch, 0, len(patches))
 		for _, p := range patches {
-			if strings.Contains(p.Path, "/soong/metrics_aggregation/") { // Soong removes all the metrics on a rerun
+			if strings.Contains(p.Path, "/soong/metrics_aggregation/") { // Soong removes all the metrics on a rerun (b/422836293)
 				continue
 			}
-			if p.Mode&entities.FileModeDir == entities.FileModeDir { // FIXME bypass dir match for revalidate
+			if p.Mode&entities.FileModeDir == entities.FileModeDir { // FIXME bypass dir match for revalidate (b/422837088)
 				continue
 			}
 			noDirPatch = append(noDirPatch, p)

@@ -107,13 +107,14 @@ See [github.com/google/abfs-casfs](https://github.com/google/abfs-casfs) for mor
 
 1. Clone the abfs-casfs repo.
 2. `cd abfs-casfs`
-3. Install:
+3. Install the headers for your running kernel, then build:
 
     ```sh
+    sudo apt-get install linux-headers-$(uname -r)
     make
     ```
 
-4. Insert the kernel module:
+4. Insert the kernel module. It isn't signed, so Secure Boot must be off:
 
     ```sh
     sudo insmod casfs.ko
@@ -133,6 +134,8 @@ With this setup, you can mount an empty content-addressable filesystem and play 
     ```sh
     abfs --local-only init
     ```
+
+    If this says `systemctl --user` failed, see [Troubleshooting](doc/android-dev/README.md#abfs-init-says-systemctl---user-failed).
 
 2. Run a CASFS mount in the background:
 
@@ -202,9 +205,10 @@ With this setup, you can mount an empty content-addressable filesystem and play 
     abfs cat $DIR_HASH:hello1
     ```
 
-11. When you are done, clean up this cacheman instance (and say "yes" to the confirmation prompt):
+11. When you are done, stop cacheman and delete this instance (say "yes" to the confirmation prompt):
 
     ```sh
+    abfs cacheman stop
     abfs instance rm default
     ```
 
@@ -216,7 +220,7 @@ If you have any mounts, you must unmount them all:
 abfs unmount --all
 ```
 
-Uninstall abfs (this will also try to remove CASFS):
+Uninstall abfs. This also stops all of your ABFS processes (including `abfs server` and git-pusher), deletes `~/.abfs` and tries to remove CASFS:
 
 ```sh
 abfs purge
@@ -224,6 +228,7 @@ abfs purge
 
 ## Documentation
 
+* [Changelog](CHANGELOG.md)
 * [Architecture](doc/ARCHITECTURE.md)
 * [System Admin](doc/sysadmin/README.md)
 * [ABFS Expert / Build Hygienist](doc/abfs-expert/README.md)

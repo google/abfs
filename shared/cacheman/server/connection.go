@@ -102,6 +102,8 @@ func (c *Connection) Serve() error {
 			err = c.handleCheckStatus()
 		case protocol.InitDeeptreeReqType:
 			err = c.handleInitDeeptree()
+		case protocol.FetchBlobsBatchType:
+			err = c.handleFetchBlobsBatch()
 		default:
 			err = fmt.Errorf("unknown message type %x", buf[0])
 		}
@@ -128,7 +130,7 @@ func (c *Connection) Close() error {
 }
 
 func (c *Connection) handlePrefetchGitObject(objType protocol.RequestObjectType) error {
-	if !c.server.config.GitPrefetching {
+	if !c.server.getConfig().GitPrefetching {
 		return c.handleFetchObject(protocol.TypeObject)
 	}
 
@@ -144,7 +146,10 @@ func (c *Connection) handlePrefetchGitObject(objType protocol.RequestObjectType)
 	c.server.PrefetchGitObject(req.Hash, func(err error) {
 		result := ResultSuccess
 		if err != nil {
-			c.printer.Printf("Failed to fetch #0x%08x (type=%s) for %s: %v\n", req.RequestID, objType, req.Hash, err)
+			// Local-only objects (e.g. EvalResponse map targets) swept by GC may not exist remotely.
+			if debug || objType != protocol.TypeObject || !entities.IsNotExist(err) {
+				c.printer.Printf("Failed to fetch #0x%08x (type=%s) for %s: %v\n", req.RequestID, objType, req.Hash, err)
+			}
 			if entities.IsNotExist(err) {
 				result = ResultNotFound
 			} else {
@@ -236,7 +241,7 @@ func (c *Connection) handleGetStat() error {
 		makeResp(result)
 	}
 
-	if !c.server.config.GitPrefetching {
+	if !c.server.getConfig().GitPrefetching {
 		c.server.FetchObject(req.Hash, protocol.TypeObject, defaultFetchPriority, cbFunc)
 	} else {
 		c.server.PrefetchGitObject(req.Hash, cbFunc)
@@ -258,7 +263,10 @@ func (c *Connection) handleFetchObject(objType protocol.RequestObjectType) error
 	c.server.FetchObject(req.Hash, objType, defaultFetchPriority, func(err error) {
 		result := ResultSuccess
 		if err != nil {
-			c.printer.Printf("Failed to fetch #0x%08x (type=%s) for %s: %v\n", req.RequestID, objType, req.Hash, err)
+			// Local-only objects (e.g. EvalResponse map targets) swept by GC may not exist remotely.
+			if debug || objType != protocol.TypeObject || !entities.IsNotExist(err) {
+				c.printer.Printf("Failed to fetch #0x%08x (type=%s) for %s: %v\n", req.RequestID, objType, req.Hash, err)
+			}
 			if entities.IsNotExist(err) {
 				result = ResultNotFound
 			} else {
@@ -424,12 +432,13 @@ func (c *Connection) handleIdentityPut() error {
 	}
 
 	result := protocol.ResultSuccess
-	if c.server.identityStore == nil {
+	idStore := c.server.getIdentityStore()
+	if idStore == nil {
 		c.printer.Printf("Failed to put identity #[%08x]: identity store not enabled\n", req.RequestID)
 		result = protocol.ResultFailed
 	} else {
 		sha256Hex := hex.EncodeToString(req.SHA256[:])
-		err = c.server.identityStore.Put(req.SHA1, rbemodel.Node{
+		err = idStore.Put(req.SHA1, rbemodel.Node{
 			Digest: rbemodel.Digest{
 				SHA256: sha256Hex,
 				Size:   req.Size,
@@ -467,11 +476,12 @@ func (c *Connection) handleIdentityGet() error {
 		Result:    protocol.ResultSuccess,
 	}
 
-	if c.server.identityStore == nil {
+	idStore := c.server.getIdentityStore()
+	if idStore == nil {
 		c.printer.Printf("Failed to get identity #[%08x]: identity store not enabled\n", req.RequestID)
 		resp.Result = protocol.ResultFailed
 	} else {
-		node, found, err := c.server.identityStore.Get(req.SHA1)
+		node, found, err := idStore.Get(req.SHA1)
 		if err != nil {
 			c.printer.Printf("Failed to get identity #[%08x]: [%v]\n", req.RequestID, err)
 			resp.Result = protocol.ResultFailed
@@ -573,7 +583,7 @@ func (c *Connection) handlePutInMap() error {
 // single UDS connection, that serializes every concurrent InitDeeptree call,
 // and a client-side N-way DeepTree fan-out ends up executing strictly one shard
 // at a time - making hydration sum-bound on this server instead of bound by the
-// largest shard. handleFetchObject uses the same async pattern.
+// largest shard (b/564884543). handleFetchObject uses the same async pattern.
 //
 // Only the socket read stays on the read loop; it must, to keep request framing
 // ordered. c.lock already serializes the response write on the shared socket.
@@ -637,5 +647,50 @@ func (c *Connection) handleCheckStatus() error {
 	if err := protocol.WriteCheckStatusResp(c.conn, req.RequestID, result, errCode); err != nil {
 		return fmt.Errorf("%w: WriteCheckStatusResp failed: %v", ErrProtocol, err)
 	}
+	return nil
+}
+
+func (c *Connection) handleFetchBlobsBatch() error {
+	req, err := protocol.ReadFetchBlobsBatchReq(c.conn)
+	if err != nil {
+		return fmt.Errorf("%w: ReadFetchBlobsBatchReq failed: %v", ErrProtocol, err)
+	}
+
+	if len(req.Hashes) == 0 {
+		c.lock.Lock()
+		defer c.lock.Unlock()
+		return protocol.WriteFetchBlobsBatchResp(c.conn, req.RequestID, nil)
+	}
+
+	results := make([]protocol.ResultType, len(req.Hashes))
+	var wg sync.WaitGroup
+	wg.Add(len(req.Hashes))
+
+	for i, hash := range req.Hashes {
+		idx := i
+		h := hash
+		c.server.FetchObject(h, protocol.TypeBlob, defaultFetchPriority, func(fetchErr error) {
+			res := protocol.ResultSuccess
+			if fetchErr != nil {
+				if entities.IsNotExist(fetchErr) {
+					res = protocol.ResultNotFound
+				} else {
+					res = protocol.ResultFailed
+				}
+			}
+			results[idx] = res
+			wg.Done()
+		})
+	}
+
+	go func() {
+		wg.Wait()
+		c.lock.Lock()
+		defer c.lock.Unlock()
+		if err := protocol.WriteFetchBlobsBatchResp(c.conn, req.RequestID, results); err != nil {
+			c.printer.Printf("error writing batch response: %v\n", err)
+		}
+	}()
+
 	return nil
 }

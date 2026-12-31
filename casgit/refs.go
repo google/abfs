@@ -27,9 +27,13 @@ import (
 	"github.com/google/abfs/shared/entities"
 )
 
-// readRefs returns all the refs (both loose and from packs) that match the given refspecs.
+// ReadRefs returns all the refs (both loose and from packs) that match the given refspecs.
 // If specs is empty, it returns all refs.
 // A ref is kept if it matches at least one positive refspec and no negative refspecs.
+func (g *CASGit) ReadRefs(gitDir string, specs []RefSpec) (map[string]string, error) {
+	return g.readRefs(gitDir, specs)
+}
+
 func (g *CASGit) readRefs(gitDir string, specs []RefSpec) (map[string]string, error) {
 	allRefs, err := g.readPackedRefs(gitDir)
 	if err != nil {

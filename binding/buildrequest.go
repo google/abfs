@@ -35,7 +35,6 @@ type BuildRequest struct {
 	RefPrefix          string
 	PinnedManifestHash Hash
 	BuildCommand       string
-	NSJailBuild        NSJailBuild
 }
 
 func init() {
@@ -51,9 +50,9 @@ type BuildRequestCtx struct {
 	HostName         string
 }
 
-type NSJailBuild struct {
-	Enabled  bool
-	Overlays []string
+func (e *BuildRequest) EncodeBytes() ([]byte, error) {
+	e.Hash = Hash{}
+	return ObjectJSONEncodeBytes(e, ObjectTypeBuildRequest)
 }
 
 func (e *BuildRequest) Encode() error {
@@ -100,6 +99,11 @@ type BuildHash struct {
 	BuildInfo  Hash
 }
 
+func (e *BuildResult) EncodeBytes() ([]byte, error) {
+	e.Hash = Hash{}
+	return ObjectJSONEncodeBytes(e, ObjectTypeBuildResult)
+}
+
 func (e *BuildResult) Encode() error {
 	return ObjectJSONEncode(e, ObjectTypeBuildResult)
 }
@@ -132,7 +136,6 @@ func (e *BuildResult) Decode(hash Hash, content []byte) error {
 			return err
 		}
 
-		e.Base().Encoded = content
 		e.Base().Hash = hash
 	}
 

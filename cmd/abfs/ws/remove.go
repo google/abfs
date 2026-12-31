@@ -19,11 +19,13 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/spf13/pflag"
 
 	"github.com/google/abfs/shared/cmd"
 	"github.com/google/abfs/shared/cmd/root"
+	"github.com/google/abfs/workspaces"
 )
 
 type removeCmd struct {
@@ -105,19 +107,27 @@ func containsWildcard(s string) bool {
 }
 
 func (c *removeCmd) exec(ctx context.Context, wsName string) error {
-	hash, err := c.workspaces.SnapshotHash(wsName)
+	hash, err := c.workspaces.SnapshotHash(ctx, wsName)
 	if err != nil {
 		return err
 	}
 
 	if !c.force {
-		if !root.AskYesNo(ctx, fmt.Sprintf("Remove workspace %q with snapshot %s? [y/N]: ", wsName, hash)) {
+		wsSnap, err := c.workspaces.FetchSnapshotByHash(ctx, hash)
+		if err != nil {
+			return err
+		}
+
+		if active := wsSnap.ActiveMounts(time.Now()); len(active) > 0 {
+			return workspaces.FormatActiveMountsError(wsName, active)
+		}
+		if !root.AskYesNo(ctx, fmt.Sprintf("Remove workspace %q with snapshot %s? [y/N]: ", wsName, wsSnap.Hash)) {
 			fmt.Printf("Workspace '%s' retained.\n", wsName)
 			return nil
 		}
 	}
 
-	if err := c.workspaces.Remove(wsName, hash); err != nil {
+	if err := c.workspaces.Remove(ctx, wsName, hash, c.force); err != nil {
 		return err
 	}
 

@@ -37,6 +37,7 @@ import (
 	ninjaruntime "github.com/google/ninja-go/runtime"
 	"github.com/google/ninja-go/xxmap"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/google/abfs/binding"
 	"github.com/google/abfs/binding/run"
@@ -83,6 +84,10 @@ type ABFSBackend struct {
 	logEntries      xxmap.ObjectsMap[graph.Node, *ninjalog.LogEntry]
 	hashes          xxmap.StringMap[*HashStat]
 	evals           xxmap.ObjectsMap[graph.Node, *Eval]
+	phonyInputs     xxmap.StringMap[*cachedPhony]
+	phonyOrderOnly  xxmap.StringMap[*cachedPhony]
+	phonyInputGroup singleflight.Group
+	phonyOrderGroup singleflight.Group
 	failedsLock     sync.Mutex
 	faileds         []*FailedStep
 	ninjaEntryFile  string
@@ -98,6 +103,8 @@ func NewABFSBackend() *ABFSBackend {
 		remotableRules: make(map[string]struct{}),
 		hashes:         xxmap.NewStringMap[*HashStat](),
 		evals:          xxmap.NewObjectsMap[graph.Node, *Eval](),
+		phonyInputs:    xxmap.NewStringMap[*cachedPhony](),
+		phonyOrderOnly: xxmap.NewStringMap[*cachedPhony](),
 		hashFetchC:     make(chan HashFetchReq),
 	}
 }
@@ -250,7 +257,7 @@ func (c *ABFSBackend) GraphLoaded(g *graph.Graph) error {
 	g.Targets.GoRange(func(key string, n *graph.Node) bool {
 		switch {
 
-		// soong does not specify these dependencies
+		// b/302610751 soong does not specify these dependencies
 		case n.TargetsMatch(ninjaBuildRegex):
 			files, err := readFileLines(filepath.Join(c.outDir, ".module_paths/Android.bp.list"))
 			if err != nil {
@@ -261,11 +268,11 @@ func (c *ABFSBackend) GraphLoaded(g *graph.Graph) error {
 			}
 			n.Build.ImplicitInputs = append(n.Build.ImplicitInputs, files...)
 
-			// TODO: Add soong/dexpreopt-*.config and soong/soong.*.variables to soong_build deps
+			// TODO b/459204433 Add soong/dexpreopt-*.config and soong/soong.*.variables to soong_build deps
 			c.addFileGlobs("soong/dexpreopt-*.config", g, n)
 			c.addFileGlobs("soong/soong.*.variables", g, n)
 
-		// fsgen images hidden dep on out/build_date.txt
+		// b/456645914 fsgen images hidden dep on out/build_date.txt
 		case strings.HasSuffix(n.Build.RuleName, ".add_avb_footer"):
 			n.Build.OrderOnlyInputs = append(n.Build.OrderOnlyInputs,
 				filepath.Join(c.outDir, "build_date.txt"),
@@ -306,6 +313,10 @@ func (c *ABFSBackend) addFailedStep(step *build.Step, req *binding.EvalRequest, 
 		resp: resp,
 		err:  err,
 	})
+}
+
+func (c *ABFSBackend) addPreExecFailedStep(step *build.Step, req *binding.EvalRequest, resp *binding.EvalResponse, err error) {
+	c.addFailedStep(step, req, resp, fmt.Errorf("PRE-EXEC: %w", err))
 }
 
 func readFileLines(file string) (lines []string, retErr error) {
@@ -410,7 +421,15 @@ func (c *ABFSBackend) evalReqResp(reqHash, respHash entities.Hash) (req *binding
 }
 
 // IsClean implements backends.Backend.
-func (c *ABFSBackend) IsClean(step *build.Step) (bool, error) {
+func (c *ABFSBackend) IsClean(step *build.Step) (_ bool, retErr error) {
+	var req *binding.EvalRequest
+	var resp *binding.EvalResponse
+	defer func() {
+		if retErr != nil {
+			c.addPreExecFailedStep(step, req, resp, retErr)
+		}
+	}()
+
 	if step.IsPhonyOutput() { // phony-output is always dirty
 		return false, nil
 	}
@@ -483,7 +502,14 @@ func (c *ABFSBackend) IsClean(step *build.Step) (bool, error) {
 }
 
 // ApplyIfCached implements backends.Backend.
-func (c *ABFSBackend) ApplyIfCached(step *build.Step) (bool, error) {
+func (c *ABFSBackend) ApplyIfCached(step *build.Step) (_ bool, retErr error) {
+	var req *binding.EvalRequest
+	defer func() {
+		if retErr != nil {
+			c.addPreExecFailedStep(step, req, nil, retErr)
+		}
+	}()
+
 	if c.dryRun {
 		return false, nil
 	}
@@ -541,6 +567,11 @@ func (c *ABFSBackend) applyIfCached(ctx context.Context, eval *Eval, delayed boo
 			}
 			resp, err := binding.FetchObject[binding.EvalResponse](ctx, c.abfs.Store(), hash)
 			if err != nil {
+				// Map entries can point to local target objects swept by GC; treat missing targets as a cache miss.
+				if entities.IsNotExist(err) {
+					eval.triedResps[hash] = struct{}{}
+					continue
+				}
 				return false, err
 			}
 
@@ -614,7 +645,7 @@ func (c *ABFSBackend) addToNinjaLog(eval *Eval, resp *binding.EvalResponse, runT
 	if !eval.start.IsZero() && !eval.end.IsZero() {
 		duration += eval.end.Sub(eval.start)
 	}
-	ent := &ninjalog.LogEntry{
+	ent := ninjalog.LogEntry{
 		Time:       entryTime,
 		Duration:   duration,
 		RunType:    runType,
@@ -714,6 +745,9 @@ func (c *ABFSBackend) collectInitialHashes() error {
 
 	go func() {
 		c.graph.Nodes.GoRange(func(n *graph.Node) bool {
+			if n.Build.Rule.IsPhony() || n.Build.Rule.IsPhonyOutput() {
+				return true
+			}
 			for _, t := range n.Targets {
 				filesC <- t
 			}
@@ -763,7 +797,19 @@ func (c *ABFSBackend) shouldTap(step *build.Step) bool {
 	return true
 }
 
-func (c *ABFSBackend) eval(ctx context.Context, step *build.Step, runType ninjalog.RunType) build.ExecResult {
+func (c *ABFSBackend) eval(ctx context.Context, step *build.Step, runType ninjalog.RunType) (result build.ExecResult) {
+	var eval *Eval
+	var executed bool
+	defer func() {
+		if !executed && result.Err != nil {
+			var req *binding.EvalRequest
+			if eval != nil {
+				req = eval.req
+			}
+			c.addPreExecFailedStep(step, req, nil, result.Err)
+		}
+	}()
+
 	eval, found := c.evals.Get(step.Node)
 	if !found {
 		return build.ExecResult{Err: fmt.Errorf("failed to find Eval object for %s %p", step, step.Node)}
@@ -787,6 +833,7 @@ func (c *ABFSBackend) eval(ctx context.Context, step *build.Step, runType ninjal
 		eval.triedRemote = true
 	}
 
+	executed = true
 	eval.start = time.Now()
 	resp, err := c.exec(ctx, eval, runType)
 	eval.end = time.Now()
@@ -953,15 +1000,19 @@ func (c *ABFSBackend) lookup(fname string) (*HashStat, error) {
 }
 
 func (c *ABFSBackend) StoreResults(ctx context.Context, eval *Eval, resp *binding.EvalResponse) error {
-	if err := c.abfs.Store().PutObject(ctx, eval.req.Hash, eval.req.Encoded); err != nil {
+	reqEncoded, err := eval.req.EncodeBytes()
+	if err != nil {
+		return fmt.Errorf("failed to encode eval-req %s for %s: %w", eval.req.Hash, eval.step, err)
+	}
+	if err := c.abfs.Store().PutObject(ctx, eval.req.Hash, reqEncoded); err != nil {
 		return fmt.Errorf("failed to write eval-req %s for %s: %w", eval.req.Hash, eval.step, err)
 	}
 
-	if err := resp.Encode(); err != nil {
+	respEncoded, err := resp.EncodeBytes()
+	if err != nil {
 		return fmt.Errorf("failed to encode eval-resp (req=%s) for %s: %w", eval.req.Hash, eval.step, err)
 	}
-
-	if err := c.abfs.Store().PutObject(ctx, resp.Hash, resp.Encoded); err != nil {
+	if err := c.abfs.Store().PutObject(ctx, resp.Hash, respEncoded); err != nil {
 		return fmt.Errorf("failed to write eval-resp %s (req=%s) for %s: %w", resp.Hash, eval.req.Hash, eval.step, err)
 	}
 	return nil
@@ -971,34 +1022,210 @@ func (c *ABFSBackend) StoreResults(ctx context.Context, eval *Eval, resp *bindin
 // Care should be taken before adding something here. See ignoreMatch() in match.go for a lighter weight check on the eval response
 // matching part of the flow.
 func shouldIgnoreInput(fname string) bool {
-	// handle out/.path_interposer_origpath
+	// b/308878145 handle out/.path_interposer_origpath
 	if strings.HasSuffix(fname, ".path_interposer_origpath") {
 		return true
 	}
 	return false
 }
 
-// addInput uses the inputSet to efficiently look recursively through phony rules to see if the input needs to be added.
-func (c *ABFSBackend) addInput(fname string, isOrderOnly bool, inputs *[]entities.PatchEntry, inputSet map[string]struct{}) error {
-	if shouldIgnoreInput(fname) {
+// ErrPhonyCycle is returned when a cyclic dependency is detected among phony rules.
+var ErrPhonyCycle = errors.New("cycle detected in phony rule dependency")
+
+type cachedPhony struct {
+	entries   entities.Patch
+	orderOnly []string
+}
+
+type phonyBuilder struct {
+	backend          *ABFSBackend
+	isOrderOnly      bool
+	entries          entities.Patch
+	orderOnly        []string
+	visited          map[string]bool
+	visitedOrderOnly map[string]bool
+	visitedPhony     map[string]bool
+	inStack          map[string]bool
+}
+
+func (b *phonyBuilder) addLeaf(fname string) error {
+	if b.visited[fname] {
 		return nil
 	}
-	if n := c.graph.Targets.Get(fname); n != nil && n.Build.Rule.IsPhony() {
-		// Traverse phony targets recursively to add to the input list
-		for i, ins := range n.Build.AllInputs() {
-			for _, in := range ins {
-				if _, exists := inputSet[in]; !exists {
-					if err := c.addInput(in, isOrderOnly || ninja.InputsType(i) == ninja.InputsTypeOrderOnly, inputs, inputSet); err != nil {
-						return err
+	b.visited[fname] = true
+	if b.isOrderOnly && !b.backend.orderOnlyAsRegularInput(fname) {
+		b.entries = append(b.entries, &entities.PatchEntry{
+			Path:  fname,
+			Mode:  entities.FileModeRegular,
+			State: entities.PatchEntryStateOrderOnly,
+		})
+		return nil
+	}
+	hs, err := b.backend.lookup(fname)
+	if err != nil {
+		return fmt.Errorf("lookup phony leaf %q: %w", fname, err)
+	}
+	if hs == notExistsStat {
+		return entities.NotExistErrf("cannot find %q", fname)
+	}
+	ent := toPatchEntry(hs, fname)
+	if b.isOrderOnly {
+		ent.SetState(entities.PatchEntryStateOrderOnly)
+	}
+	b.entries = append(b.entries, &ent)
+	return nil
+}
+
+func (b *phonyBuilder) build(currName string, currNode *graph.Node) error {
+	if shouldIgnoreInput(currName) {
+		return nil
+	}
+	if b.inStack[currName] {
+		return fmt.Errorf("%w: %q", ErrPhonyCycle, currName)
+	}
+
+	if currNode != nil && currNode.Build.Rule.IsPhony() {
+		if b.visitedPhony[currName] {
+			return nil
+		}
+		b.visitedPhony[currName] = true
+		b.inStack[currName] = true
+		defer delete(b.inStack, currName)
+
+		if cached := b.backend.getCachedPhony(currName, b.isOrderOnly); cached != nil {
+			for _, cent := range cached.entries {
+				if !b.visited[cent.Path] {
+					b.visited[cent.Path] = true
+					b.entries = append(b.entries, cent)
+				}
+			}
+			for _, oo := range cached.orderOnly {
+				if !b.visitedOrderOnly[oo] {
+					b.visitedOrderOnly[oo] = true
+					b.orderOnly = append(b.orderOnly, oo)
+				}
+			}
+			return nil
+		}
+
+		for i, ins := range currNode.Build.AllInputs() {
+			if !b.isOrderOnly && ninja.InputsType(i) == ninja.InputsTypeOrderOnly {
+				for _, in := range ins {
+					if !b.visitedOrderOnly[in] {
+						b.visitedOrderOnly[in] = true
+						b.orderOnly = append(b.orderOnly, in)
 					}
+				}
+				continue
+			}
+			for _, in := range ins {
+				childNode := b.backend.graph.Targets.Get(in)
+				if err := b.build(in, childNode); err != nil {
+					return err
 				}
 			}
 		}
 		return nil
 	}
 
+	return b.addLeaf(currName)
+}
+
+func (c *ABFSBackend) getCachedPhony(fname string, isOrderOnly bool) *cachedPhony {
+	if isOrderOnly {
+		return c.phonyOrderOnly.Get(fname)
+	}
+	return c.phonyInputs.Get(fname)
+}
+
+func (c *ABFSBackend) getOrBuildPhonyInputs(fname string, n *graph.Node, isOrderOnly bool) (*cachedPhony, error) {
+	if cached := c.getCachedPhony(fname, isOrderOnly); cached != nil {
+		return cached, nil
+	}
+
+	group := &c.phonyInputGroup
+	if isOrderOnly {
+		group = &c.phonyOrderGroup
+	}
+	val, err, _ := group.Do(fname, func() (any, error) {
+		if cached := c.getCachedPhony(fname, isOrderOnly); cached != nil {
+			return cached, nil
+		}
+
+		builder := &phonyBuilder{
+			backend:          c,
+			isOrderOnly:      isOrderOnly,
+			visited:          make(map[string]bool),
+			visitedOrderOnly: make(map[string]bool),
+			visitedPhony:     make(map[string]bool),
+			inStack:          make(map[string]bool),
+		}
+
+		if err := builder.build(fname, n); err != nil {
+			return nil, err
+		}
+
+		cp := &cachedPhony{
+			entries:   builder.entries,
+			orderOnly: builder.orderOnly,
+		}
+		if isOrderOnly {
+			c.phonyOrderOnly.Put(fname, cp)
+		} else {
+			c.phonyInputs.Put(fname, cp)
+		}
+		return cp, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return val.(*cachedPhony), nil
+}
+
+// addInput uses the inputSet to efficiently look recursively through phony rules to see if the input needs to be added.
+func (c *ABFSBackend) addInput(fname string, isOrderOnly bool, inputPatch *entities.Patch, inputSet map[string]struct{}, orderOnly *[]string) error {
+	if shouldIgnoreInput(fname) {
+		return nil
+	}
+	if _, exists := inputSet[fname]; exists {
+		return nil
+	}
+	inputSet[fname] = struct{}{}
+
+	if n := c.graph.Targets.Get(fname); n != nil && n.Build.Rule.IsPhony() {
+		cp, err := c.getOrBuildPhonyInputs(fname, n, isOrderOnly)
+		if err != nil {
+			return err
+		}
+		if !isOrderOnly && orderOnly != nil {
+			*orderOnly = append(*orderOnly, cp.orderOnly...)
+		}
+		for _, ent := range cp.entries {
+			if _, exists := inputSet[ent.Path]; exists {
+				continue
+			}
+			inputSet[ent.Path] = struct{}{}
+			if !ent.State.IsOrderOnly() || c.orderOnlyAsRegularInput(ent.Path) {
+				if hs := c.hashes.Get(ent.Path); hs != nil {
+					if hs == notExistsStat {
+						return entities.NotExistErrf("cannot find %s", ent.Path)
+					}
+					if hs.Hash != ent.Hash || hs.Mode != ent.Mode || hs.Size != ent.Size {
+						fresh := toPatchEntry(hs, ent.Path)
+						if ent.State.IsOrderOnly() {
+							fresh.SetState(entities.PatchEntryStateOrderOnly)
+						}
+						ent = &fresh
+					}
+				}
+			}
+			*inputPatch = append(*inputPatch, ent)
+		}
+		return nil
+	}
+
 	if isOrderOnly && !c.orderOnlyAsRegularInput(fname) {
-		*inputs = append(*inputs, entities.PatchEntry{
+		*inputPatch = append(*inputPatch, &entities.PatchEntry{
 			Path:  fname,
 			Mode:  entities.FileModeRegular,
 			State: entities.PatchEntryStateOrderOnly,
@@ -1009,15 +1236,14 @@ func (c *ABFSBackend) addInput(fname string, isOrderOnly bool, inputs *[]entitie
 			return err
 		}
 		if hs == notExistsStat {
-			return fmt.Errorf("cannot find %s", fname)
+			return entities.NotExistErrf("cannot find %s", fname)
 		}
 		ent := toPatchEntry(hs, fname)
 		if isOrderOnly {
 			ent.SetState(entities.PatchEntryStateOrderOnly)
 		}
-		*inputs = append(*inputs, ent)
+		*inputPatch = append(*inputPatch, &ent)
 	}
-	inputSet[fname] = struct{}{}
 	return nil
 }
 
@@ -1032,44 +1258,52 @@ func (c *ABFSBackend) toEvalRequest(step *build.Step) (*binding.EvalRequest, err
 	if step.RSPFile() != "" {
 		sizeGuess = 1
 	}
-	for _, a := range b.AllInputs() {
+	for i, a := range b.AllInputs() {
 		sizeGuess += len(a)
+		isOO := ninja.InputsType(i) == ninja.InputsTypeOrderOnly
+		for _, in := range a {
+			if cp := c.getCachedPhony(in, isOO); cp != nil {
+				sizeGuess += len(cp.entries)
+			}
+		}
 	}
 
-	inputs := make([]entities.PatchEntry, 0, sizeGuess)
+	inputPatch := make(entities.Patch, 0, sizeGuess)
 	inputSet := make(map[string]struct{}, sizeGuess)
 
-	for i, ins := range b.AllInputs() {
+	var orderOnly []string
+	for _, ins := range [][]string{b.Inputs, b.ImplicitInputs} {
 		for _, in := range ins {
-			if err := c.addInput(in, ninja.InputsType(i) == ninja.InputsTypeOrderOnly, &inputs, inputSet); err != nil {
+			if err := c.addInput(in, false, &inputPatch, inputSet, &orderOnly); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if step.RSPFile() != "" {
+		if err := c.addInput(step.RSPFile(), false, &inputPatch, inputSet, &orderOnly); err != nil {
+			return nil, err
+		}
+	}
+	for _, ins := range [][]string{b.OrderOnlyInputs, orderOnly} {
+		for _, in := range ins {
+			if err := c.addInput(in, true, &inputPatch, inputSet, nil); err != nil {
 				return nil, err
 			}
 		}
 	}
 
-	// BUG: target_files.zip step does not have the directy entries as input
+	// BUG b/464203443 target_files.zip step does not have the directy entries as input
 	if strings.HasSuffix(step.Node.Build.RuleName, ".target_files") {
 		inputDir := path.Join(path.Dir(step.Node.Targets[0]), "target_files_dir")
 		hash, err := bindcas.Hash(inputDir)
 		if err != nil {
 			return nil, err
 		}
-		inputs = append(inputs, entities.PatchEntry{
+		inputPatch = append(inputPatch, &entities.PatchEntry{
 			Path: inputDir,
 			Mode: entities.FileModeDir,
 			Hash: hash,
 		})
-	}
-
-	if step.RSPFile() != "" {
-		if err := c.addInput(step.RSPFile(), false, &inputs, inputSet); err != nil {
-			return nil, err
-		}
-	}
-
-	inputPatch := make(entities.Patch, len(inputs))
-	for i := range inputs {
-		inputPatch[i] = &inputs[i]
 	}
 
 	req := &binding.EvalRequest{
@@ -1083,7 +1317,10 @@ func (c *ABFSBackend) toEvalRequest(step *build.Step) (*binding.EvalRequest, err
 		EnvVars:    c.envVarsHash,
 	}
 
-	return req, req.Encode()
+	if err := req.ComputeHash(); err != nil {
+		return nil, err
+	}
+	return req, nil
 }
 
 func (c *ABFSBackend) reqHashForInput(b *ninja.Build) error {
@@ -1111,7 +1348,13 @@ func (c *ABFSBackend) MkdirAll(dir string) error {
 }
 
 // CreateDirs implements backends.Backend.
-func (c *ABFSBackend) CreateDirs(step *build.Step) error {
+func (c *ABFSBackend) CreateDirs(step *build.Step) (retErr error) {
+	defer func() {
+		if retErr != nil {
+			c.addPreExecFailedStep(step, nil, nil, retErr)
+		}
+	}()
+
 	if c.dryRun {
 		return nil
 	}
@@ -1132,7 +1375,13 @@ func (c *ABFSBackend) CreateDirs(step *build.Step) error {
 }
 
 // CreateRSP implements backends.Backend.
-func (c *ABFSBackend) CreateRSP(step *build.Step) error {
+func (c *ABFSBackend) CreateRSP(step *build.Step) (retErr error) {
+	defer func() {
+		if retErr != nil {
+			c.addPreExecFailedStep(step, nil, nil, retErr)
+		}
+	}()
+
 	if c.dryRun {
 		return nil
 	}
@@ -1217,6 +1466,10 @@ func (c *ABFSBackend) Close() error {
 	if c.mismatchFile != nil {
 		err = c.mismatchFile.Close()
 		c.mismatchFile = nil
+	}
+	if c.logFile != nil {
+		entities.CloseErrCheck(c.logFile, &err)
+		c.logFile = nil
 	}
 
 	return err

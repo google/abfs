@@ -32,6 +32,7 @@ import (
 	"github.com/google/abfs/binding"
 	"github.com/google/abfs/shared/bindcas"
 	"github.com/google/abfs/shared/entities"
+	"github.com/google/abfs/shared/pathinterposer"
 	"github.com/google/abfs/store"
 )
 
@@ -74,10 +75,10 @@ var remoteBaseRoots = []string{
 var remoteBaseFiles = []string{
 	"$OUT_DIR/.path_interposer",
 
-	// TODO: Kotlinc rules has hidden dependency to kotlinx-coroutines-core-jvm.jar
+	// TODO b/392730352 Kotlinc rules has hidden dependency to kotlinx-coroutines-core-jvm.jar
 	"external/kotlinc/lib/kotlinx-coroutines-core-jvm.jar",
 
-	// TODO: MultiDex java compilations have hidden dep on this
+	// TODO b/451772200 MultiDex java compilations have hidden dep on this
 	"art/test/MultiDex/main.list",
 	"art/test/ProfileTestMultiDex/main.list",
 	"art/test/MultiDexModifiedSecondary/main.list",
@@ -87,42 +88,19 @@ var remoteBaseFiles = []string{
 	"frameworks/base/packages/SystemUI/proguard_common.flags",
 	"frameworks/base/packages/SystemUI/proguard_kotlin.flags",
 
-	// TODO: turbine-apt-res.jar hidden deps on cobalt schemas
+	// TODO b/453538556 turbine-apt-res.jar hidden deps on cobalt schemas
 	"packages/modules/AdServices/adservices/libraries/cobalt/schemas/com.android.cobalt.data.CobaltDatabase/*.json",
 	"packages/modules/AdServices/adservices/service-core/schemas/*/*.json",
 
-	// TODO: ndk stub generation hidden dep on afdo
+	// TODO b/457523506 ndk stub generation hidden dep on afdo
 	"toolchain/pgo-profiles/sampling/14213865-trunk/*.afdo",
 
-	// TODO: Font objects generation hidden dep on ttf files
+	// TODO b/457524374 Font objects generation hidden dep on ttf files
 	"device/google/cuttlefish/host/libs/confui/*.ttf",
 }
 
 func (c *ABFSBackend) addPathInterposer(ctx context.Context, filePath string, patch *entities.Patch) error {
-	// FIXME: Temporary workaround; remove once it is no longer needed.
-	pathInterposer := []string{
-		"/src/prebuilts/jdk/jdk21/linux-x86/bin",
-		path.Join("/src", c.outDir, "host/linux-x86/bin"),
-		"/src/prebuilts/clang/host/linux-x86/llvm-binutils-stable",
-		"/src/prebuilts/asuite/acloud/linux-x86",
-		"/src/prebuilts/asuite/aidegen/linux-x86",
-		"/src/prebuilts/asuite/atest/linux-x86",
-		"/src/prebuilts/jdk/jdk21/linux-x86/bin",
-		"/src/build/soong/bin",
-		"/src/build/bazel/bin",
-		"/src/development/scripts",
-		"/src/prebuilts/devtools/tools",
-		"/src/prebuilts/misc/linux-x86/dtc",
-		"/src/prebuilts/misc/linux-x86/libufdt",
-		"/src/prebuilts/android-emulator/linux-x86_64",
-		"/usr/local/sbin",
-		"/usr/local/bin",
-		"/usr/sbin",
-		"/usr/bin",
-		"/sbin",
-		"/bin",
-	}
-	content := []byte(strings.Join(pathInterposer, ":"))
+	content := []byte(pathinterposer.Content(c.outDir))
 	hash, size, err := store.StoreBlob(ctx, c.abfs.Store(), content)
 	if err != nil {
 		return err
@@ -222,15 +200,16 @@ func (c *ABFSBackend) loadRemote() error {
 
 	ctx := context.Background()
 
-	// TODO: handle out/.path_interposer_origpath
+	// TODO b/308878145 handle out/.path_interposer_origpath
 	if err := c.addPathInterposer(ctx, path.Join(c.outDir, ".path_interposer_origpath"), &c.remoteBasePatch.Patch); err != nil {
 		return nil
 	}
-	if err := c.remoteBasePatch.Encode(); err != nil {
+	encoded, err := c.remoteBasePatch.EncodeBytes()
+	if err != nil {
 		return fmt.Errorf("cannot encode PatchObject: %w", err)
 	}
 
-	if err := c.abfs.Store().PutObject(ctx, c.remoteBasePatch.Hash, c.remoteBasePatch.Encoded); err != nil {
+	if err := c.abfs.Store().PutObject(ctx, c.remoteBasePatch.Hash, encoded); err != nil {
 		return fmt.Errorf("cannot store remote base PatchObject %s: %w", c.remoteBasePatch.Hash, err)
 	}
 	fmt.Printf("Remote enabled base=%s\n", c.remoteBasePatch.Hash)
@@ -318,14 +297,15 @@ func (c *ABFSBackend) remoteOrderOnlyPatch(ctx context.Context, eval *Eval) (ent
 		Version: binding.CurrentPatchVersion,
 		Patch:   patch,
 	}
-	if err := r.Encode(); err != nil {
+	encoded, err := r.EncodeBytes()
+	if err != nil {
 		return entities.ZeroHash, err
 	}
 	if _, found := c.remotePatches.Load(r.Hash); found {
 		return r.Hash, nil
 	}
 
-	if err := c.abfs.Store().PutObject(ctx, r.Hash, r.Encoded); err != nil {
+	if err := c.abfs.Store().PutObject(ctx, r.Hash, encoded); err != nil {
 		return entities.ZeroHash, err
 	}
 
@@ -487,7 +467,7 @@ func (c *ABFSBackend) detectCCDeps(eval *Eval) (entities.Patch, error) {
 	}
 	cmd = fmt.Sprintf("%s -format=make -- %s", path.Join(dir, "clang-scan-deps"), cmd)
 
-	// FIXME: Run this in an NSJail enviroment.
+	// FIXME b/454446668 Run this in an NSJail enviroment.
 	scan := exec.Command("bash", "-c", cmd)
 	out, err := scan.Output()
 	if err != nil {
@@ -545,11 +525,12 @@ func (c *ABFSBackend) remoteDepsPatchHash(ctx context.Context, eval *Eval) (enti
 		Version: binding.CurrentPatchVersion,
 		Patch:   patch,
 	}
-	if err := r.Encode(); err != nil {
+	encoded, err := r.EncodeBytes()
+	if err != nil {
 		return entities.ZeroHash, err
 	}
 
-	if err := c.abfs.Store().PutObject(ctx, r.Hash, r.Encoded); err != nil {
+	if err := c.abfs.Store().PutObject(ctx, r.Hash, encoded); err != nil {
 		return entities.ZeroHash, err
 	}
 
@@ -557,7 +538,11 @@ func (c *ABFSBackend) remoteDepsPatchHash(ctx context.Context, eval *Eval) (enti
 }
 
 func (c *ABFSBackend) runRemote(ctx context.Context, eval *Eval) (*binding.EvalResponse, error) {
-	if err := c.abfs.Store().PutObject(ctx, eval.req.Hash, eval.req.Encoded); err != nil {
+	reqEncoded, err := eval.req.EncodeBytes()
+	if err != nil {
+		return nil, err
+	}
+	if err := c.abfs.Store().PutObject(ctx, eval.req.Hash, reqEncoded); err != nil {
 		return nil, err
 	}
 

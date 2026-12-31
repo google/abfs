@@ -31,11 +31,8 @@ func registerConfigFlags(fl *pflag.FlagSet, c *instance.ConfigOptional) {
 	optflags.OptString(fl, &c.RootCAFile, "root-ca-file", "", "If provided, this is used as the root CA rather than system defaults")
 	optflags.OptStringSlice(fl, &c.RemoteServers, "remote-servers", "s", "The remote servers to talk to (override config)")
 	optflags.OptIntSlice(fl, &c.TunnelPorts, "tunnel-ports", "t", "The local ports to use for ssh port-forwarding, zero means no port-forwarding (override config)")
-	optflags.OptString(fl, &c.RemoteProject, "remote-project", "", "The GCP project of the buildman Pub/Sub topics and subscriptions")
-	optflags.OptString(fl, &c.RemoteZone, "remote-zone", "", "Deprecated and ignored")
-	if err := fl.MarkDeprecated("remote-zone", "it is no longer used"); err != nil {
-		panic(err)
-	}
+	optflags.OptString(fl, &c.RemoteProject, "remote-project", "", "The GCP project of the remote servers")
+	optflags.OptString(fl, &c.RemoteZone, "remote-zone", "", "The GCP zone of the remote servers")
 	optflags.OptBool(fl, &c.EnableIndex, "enable-index", "", "Enable the localcache index to track objects")
 	optflags.OptSize(fl, &c.EvictThreshold, "evict-threshold", "", "Size threshold of localcache before eviction (e.g., 10GB, 500MB). A zero-value is considered unbounded.")
 	optflags.OptSize(fl, &c.OfflineThreshold, "offline-threshold", "", "Size threshold of objects to force offline-only storage (e.g., 10GB, 500MB). A zero-value is considered unbounded.")
@@ -45,6 +42,7 @@ func registerConfigFlags(fl *pflag.FlagSet, c *instance.ConfigOptional) {
 	optflags.OptBool(fl, &c.RemoteReadOnly, "remote-read-only", "", "Run ABFS with remote read-only access (override config)")
 	optflags.OptBool(fl, &c.GitPrefetching, "git-prefetching", "", "Prefetch git objects to speed up git operations")
 	optflags.OptVar(fl, &c.FSType, "fs", "", fmt.Sprintf("Filesystem type [%s] (override config)", instance.CASFSTypes()))
+	optflags.OptUint64(fl, &c.MaxMounts, "max-mounts", "", "Maximum number of active mounts. A zero-value is considered unbounded. (override config)")
 	optflags.OptBool(fl, &c.LFS, "lfs", "", "Use Git LFS (override config)")
 	optflags.OptString(fl, &c.ManifestScheme, "manifest-scheme", "", "The manifest scheme to assume (override config).")
 	optflags.OptString(fl, &c.ManifestServer, "manifest-server", "m", "The manifest server to assume (override config).")
@@ -52,10 +50,14 @@ func registerConfigFlags(fl *pflag.FlagSet, c *instance.ConfigOptional) {
 	optflags.OptBool(fl, &c.WriteToConfig, "write-to-config", "", "Overwrite the config file with the flags passed to this command")
 	optflags.OptBool(fl, &c.DisableTLS, "disable-tls", "", "Disable TLS for remote connections (override config)")
 	optflags.OptBool(fl, &c.EagerPush, "eager-push", "", "Eagerly push local objects to the remote server (override config)")
+	optflags.OptBool(fl, &c.DisableKeepAliveScan, "disable-keep-alive-scan", "", "Disable periodic keep-alive scans on mounts (override config)")
+	optflags.OptBool(fl, &c.DisableLocalGCSweep, "disable-local-gc-sweep", "", "Disable local object garbage collection sweeps (override config)")
 
 	// RBE flags
 	optflags.OptBool(fl, &c.RBEAsCAS, "rbe-as-cas", "", "Use RBE as the primary remote CAS client (override config)")
 	optflags.OptBool(fl, &c.NoObjectCompression, "no-object-compression", "", "Disable object compression (override config)")
 	optflags.OptString(fl, &c.RBEInstance, "rbe-instance", "", "RBE instance name (override config)")
 	optflags.OptString(fl, &c.RBERemote, "rbe-remote", "", "RBE remote address (override config)")
+	optflags.OptString(fl, &c.RBECredHelper, "rbe-cred-helper", "", "Path to a credential helper executable for RBE authentication (override config)")
+	optflags.OptStringArray(fl, &c.RBECredHelperArgs, "rbe-cred-helper-args", "", "Arguments passed to the RBE credential helper executable (override config)")
 }

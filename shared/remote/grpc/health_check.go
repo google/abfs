@@ -20,6 +20,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"strings"
 	"time"
@@ -32,6 +33,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/stats"
 
+	"github.com/google/abfs/shared/instance"
 	"github.com/google/abfs/shared/remote/servers/auth"
 )
 
@@ -46,6 +48,26 @@ func validateServerVersion(header metadata.MD, serverMinVersion string) error {
 	return nil
 }
 
+func withClientVersionMetadata(ctx context.Context, clientVersion string) context.Context {
+	md, ok := metadata.FromOutgoingContext(ctx)
+	if !ok {
+		md = metadata.New(nil)
+	} else {
+		md = md.Copy()
+	}
+	md.Set("client-version", clientVersion)
+	return metadata.NewOutgoingContext(ctx, md)
+}
+
+func outgoingAuthHeaderFromContext(ctx context.Context) string {
+	if md, ok := metadata.FromOutgoingContext(ctx); ok {
+		if vals := md.Get("authorization"); len(vals) > 0 && vals[0] != "" {
+			return vals[0]
+		}
+	}
+	return ""
+}
+
 func clientMetaInterceptor(serviceName, clientVersion, serverMinVersion string) grpc.UnaryClientInterceptor {
 	servicePrefix := "/" + serviceName
 	return func(
@@ -57,8 +79,7 @@ func clientMetaInterceptor(serviceName, clientVersion, serverMinVersion string) 
 		invoker grpc.UnaryInvoker,
 		opts ...grpc.CallOption,
 	) error {
-		clientMeta := metadata.Pairs("client-version", clientVersion)
-		ctx = metadata.NewOutgoingContext(ctx, clientMeta)
+		ctx = withClientVersionMetadata(ctx, clientVersion)
 
 		var serverMeta metadata.MD
 		opts = append(opts, grpc.Header(&serverMeta))
@@ -87,8 +108,7 @@ func clientMetaStreamInterceptor(serviceName, clientVersion, serverMinVersion st
 		streamer grpc.Streamer,
 		opts ...grpc.CallOption,
 	) (grpc.ClientStream, error) {
-		clientMeta := metadata.Pairs("client-version", clientVersion)
-		ctx = metadata.NewOutgoingContext(ctx, clientMeta)
+		ctx = withClientVersionMetadata(ctx, clientVersion)
 
 		cs, err := streamer(ctx, desc, cc, method, opts...)
 		if err != nil {
@@ -120,6 +140,50 @@ func clientMetaStreamInterceptor(serviceName, clientVersion, serverMinVersion st
 	}
 }
 
+const (
+	transientRetryMaxAttempts    = 5
+	transientRetryInitialBackoff = 100 * time.Millisecond
+)
+
+// isTransientProxyError reports whether err is a transient error from a proxy in front of the
+// server that is safe to retry. By default no error is.
+var isTransientProxyError = func(error) bool { return false }
+
+// retryInternalErrorInterceptor retries errors that isTransientProxyError reports as transient.
+// We don't want to retry all codes.Internal errors because it could be the server telling us
+// something is wrong and then we would be multiplying the load.
+func retryInternalErrorInterceptor(maxAttempts int, backoff time.Duration) grpc.UnaryClientInterceptor {
+	return func(
+		ctx context.Context,
+		method string,
+		req interface{},
+		reply interface{},
+		cc *grpc.ClientConn,
+		invoker grpc.UnaryInvoker,
+		opts ...grpc.CallOption,
+	) error {
+		var err error
+		for i := 0; i < maxAttempts; i++ {
+			err = invoker(ctx, method, req, reply, cc, opts...)
+			if err == nil {
+				return nil
+			}
+
+			if isTransientProxyError(err) {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(backoff):
+					backoff *= 2
+				}
+				continue
+			}
+			return err
+		}
+		return err
+	}
+}
+
 // GrpcDialOpts contains the options for GrpcDialHealthy.
 type GrpcDialOpts struct {
 	ServiceName      string
@@ -127,12 +191,30 @@ type GrpcDialOpts struct {
 	BytesStatHandler BytesStatHandler
 	ClientVersion    string
 	ServerMinVersion string
-	TokenSource      auth.TokenSource
-	RootCAFile       string
-	RetryPolicy      string
-	DisableTLS       bool
-	SkipHealthCheck  bool
+	// AuthType explicitly selects how the client authenticates. It determines whether the
+	// credentials of a registered authDialer are used instead of a plain bearer token.
+	AuthType        instance.AuthType
+	TokenSource     auth.TokenSource
+	RootCAFile      string
+	RetryPolicy     string
+	DisableTLS      bool
+	SkipHealthCheck bool
 }
+
+// authDialer customizes GrpcDialHealthy for an auth type that needs more than a bearer token.
+type authDialer struct {
+	// requireTLS rejects connections with TLS disabled.
+	requireTLS bool
+	// configureTLS adjusts the client TLS config, e.g. to add a client certificate.
+	configureTLS func(o *GrpcDialOpts, cfg *tls.Config) error
+	// perRPCCredentials replaces the default bearer token credentials.
+	perRPCCredentials func(o *GrpcDialOpts) (credentials.PerRPCCredentials, error)
+	// dialOptions are appended to the default dial options.
+	dialOptions []grpc.DialOption
+}
+
+// authDialers holds the authDialer of each auth type that needs one. Set entries from init().
+var authDialers = map[instance.AuthType]authDialer{}
 
 type tokenSourceCreds struct {
 	ts         auth.TokenSource
@@ -140,6 +222,9 @@ type tokenSourceCreds struct {
 }
 
 func (t tokenSourceCreds) GetRequestMetadata(ctx context.Context, uri ...string) (map[string]string, error) {
+	if outgoingAuthHeaderFromContext(ctx) != "" {
+		return nil, nil
+	}
 	token, err := t.ts.Token()
 	if err != nil {
 		return nil, err
@@ -153,29 +238,30 @@ func (t tokenSourceCreds) RequireTransportSecurity() bool {
 	return t.requireTLS
 }
 
-// GrpcDialHealthy is like grpc.Dial but returns error on an unhealthy connection
-func GrpcDialHealthy(o *GrpcDialOpts) (*grpc.ClientConn, error) {
-	byteCounter := &ByteCounter{o.BytesStatHandler}
-
-	opts := []grpc.DialOption{
-		grpc.WithChainUnaryInterceptor(
-			clientMetaInterceptor(o.ServiceName, o.ClientVersion, o.ServerMinVersion),
-		),
-		grpc.WithStreamInterceptor(clientMetaStreamInterceptor(o.ServiceName, o.ClientVersion, o.ServerMinVersion)),
-		grpc.WithStatsHandler(byteCounter),
-	}
-
-	if o.RetryPolicy != "" {
-		opts = append(opts, grpc.WithDefaultServiceConfig(o.RetryPolicy))
-	}
-
-	var creds credentials.TransportCredentials
+func buildTransportCredentials(o *GrpcDialOpts) (credentials.TransportCredentials, error) {
 	if o.DisableTLS {
-		creds = insecure.NewCredentials()
-	} else if o.RootCAFile == "" {
-		// Use default system trust store
-		creds = credentials.NewClientTLSFromCert(nil, "")
-	} else {
+		if authDialers[o.AuthType].requireTLS {
+			return nil, fmt.Errorf("auth type %q requires TLS, but TLS is disabled", o.AuthType)
+		}
+		return insecure.NewCredentials(), nil
+	}
+
+	tlsConfig, err := buildTLSConfig(o)
+	if err != nil {
+		return nil, err
+	}
+	return credentials.NewTLS(tlsConfig), nil
+}
+
+// buildTLSConfig builds the client TLS config. The root of trust is either the system trust store
+// or the provided RootCAFile (useful for testing, internal CAs, or connecting directly to a
+// specific server through a tunnel). The authDialer of the auth type, if any, can then adjust it,
+// e.g. to add a client certificate for mTLS.
+func buildTLSConfig(o *GrpcDialOpts) (*tls.Config, error) {
+	// A zero value tls.Config verifies the server against the system trust store.
+	tlsConfig := &tls.Config{}
+
+	if o.RootCAFile != "" {
 		// Use provided CA (useful for testing or internal CAs)
 		certBytes, err := os.ReadFile(o.RootCAFile)
 		if err != nil {
@@ -185,19 +271,75 @@ func GrpcDialHealthy(o *GrpcDialOpts) (*grpc.ClientConn, error) {
 		if !certPool.AppendCertsFromPEM(certBytes) {
 			return nil, fmt.Errorf("failed to add root CA to pool")
 		}
-		creds = credentials.NewTLS(&tls.Config{
-			ServerName: strings.Split(o.Address, ":")[0], // Extract hostname from address
-			RootCAs:    certPool,
-		})
+		host, _, err := net.SplitHostPort(o.Address)
+		if err != nil {
+			return nil, fmt.Errorf("failed to split address %q into host and port: %w", o.Address, err)
+		}
+		tlsConfig.ServerName = host
+		tlsConfig.RootCAs = certPool
+	}
+
+	if d := authDialers[o.AuthType]; d.configureTLS != nil {
+		if err := d.configureTLS(o, tlsConfig); err != nil {
+			return nil, err
+		}
+	}
+
+	return tlsConfig, nil
+}
+
+// buildPerRPCCredentials returns the per-RPC credentials for the connection, or nil if the
+// connection is unauthenticated.
+func buildPerRPCCredentials(o *GrpcDialOpts) (credentials.PerRPCCredentials, error) {
+	if d := authDialers[o.AuthType]; d.perRPCCredentials != nil {
+		return d.perRPCCredentials(o)
+	}
+
+	if o.TokenSource == nil {
+		return nil, nil
+	}
+
+	return tokenSourceCreds{
+		ts:         o.TokenSource,
+		requireTLS: !o.DisableTLS,
+	}, nil
+}
+
+// GrpcDialHealthy is like grpc.Dial but returns error on an unhealthy connection
+func GrpcDialHealthy(o *GrpcDialOpts) (*grpc.ClientConn, error) {
+	byteCounter := &ByteCounter{o.BytesStatHandler}
+
+	opts := []grpc.DialOption{
+		grpc.WithChainUnaryInterceptor(
+			clientMetaInterceptor(o.ServiceName, o.ClientVersion, o.ServerMinVersion),
+			retryInternalErrorInterceptor(transientRetryMaxAttempts, transientRetryInitialBackoff),
+		),
+		grpc.WithStreamInterceptor(clientMetaStreamInterceptor(o.ServiceName, o.ClientVersion, o.ServerMinVersion)),
+		grpc.WithStatsHandler(byteCounter),
+		grpc.WithInitialWindowSize(4 * 1024 * 1024),
+		grpc.WithInitialConnWindowSize(4 * 1024 * 1024),
+		grpc.WithWriteBufferSize(64 * 1024),
+		grpc.WithReadBufferSize(64 * 1024),
+	}
+
+	opts = append(opts, authDialers[o.AuthType].dialOptions...)
+
+	if o.RetryPolicy != "" {
+		opts = append(opts, grpc.WithDefaultServiceConfig(o.RetryPolicy))
+	}
+
+	creds, err := buildTransportCredentials(o)
+	if err != nil {
+		return nil, err
 	}
 	opts = append(opts, grpc.WithTransportCredentials(creds))
 
-	if o.TokenSource != nil {
-		perRPCAuth := tokenSourceCreds{
-			ts:         o.TokenSource,
-			requireTLS: !o.DisableTLS,
-		}
-		opts = append(opts, grpc.WithPerRPCCredentials(perRPCAuth))
+	perRPCCreds, err := buildPerRPCCredentials(o)
+	if err != nil {
+		return nil, err
+	}
+	if perRPCCreds != nil {
+		opts = append(opts, grpc.WithPerRPCCredentials(perRPCCreds))
 	}
 
 	conn, err := grpc.NewClient(o.Address, opts...)

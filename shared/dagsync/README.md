@@ -8,7 +8,7 @@ The core component is the `DAGSync` struct, which orchestrates the upload proces
 
 - **Automated Dependency Management**: Automatically discovers links between objects (e.g., a Tree object linking to Blobs or other Trees) and ensures dependencies are uploaded before the parent object.
 - **Concurrency**: Uploads objects in parallel using a configurable number of workers.
-- **Retries**: Automatically retries failed uploads with an exponential backoff.
+- **Retries**: Automatically retries failed uploads with a linear backoff (`FailCooldown` times the number of retries, capped at 10 minutes).
 - **Maintenance**: Cleans up placeholder nodes that are no longer needed.
 
 ## Usage
@@ -62,3 +62,5 @@ All these methods return a `fmt.Stringer` request object immediately and process
 ## Architecture
 
 `dagsync` uses a priority queue to manage the execution order of nodes. Nodes with satisfied dependencies are moved to a `QueuedState` and processed by workers. If a node fails, it enters a `FailedState` and is rescheduled.
+
+For more internal details, see [ARCHITECTURE.md](ARCHITECTURE.md).

@@ -107,6 +107,16 @@ func (s *ShellGit) GetConfig(repoPath string, key, defValue string) (string, err
 	return strings.TrimSpace(val), err
 }
 
+// GlobalDefaultBranch returns the git init.defaultBranch setting, or an empty
+// string if unset.
+func (s *ShellGit) GlobalDefaultBranch() string {
+	out, err := s.runGitCommand("", "config", "--get", "init.defaultBranch")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
 func (s *ShellGit) GetAllConfigs(repoPath, key string) ([]string, error) {
 	gitDir, err := s.resolveGitDir(repoPath)
 	var val string
@@ -613,9 +623,15 @@ func (s *ShellGit) InstallLFSHooks(repoPath string) error {
 }
 
 func (s *ShellGit) GitCloneBranchAt(ctx context.Context, repoPath, targetURL, branch string) error {
+	if err := os.MkdirAll(repoPath, 0755); err != nil {
+		return fmt.Errorf("failed to create repo dir %s: %w", repoPath, err)
+	}
 	cmd := exec.CommandContext(ctx, s.BinPath, "clone", targetURL, "-b", branch, ".")
 	cmd.Dir = repoPath
-	return cmd.Run()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("failed to clone %s (branch %s) into %s: %s: %w", targetURL, branch, repoPath, strings.TrimSpace(string(out)), err)
+	}
+	return nil
 }
 
 // GitCloneCommitAt clones a specific commit/tag/branch from a remote repository into the given path.
@@ -663,9 +679,9 @@ func (s *ShellGit) GitCloneBareWithWorktree(ctx context.Context, gitDir, workTre
 	}
 
 	cmd := exec.CommandContext(ctx, s.BinPath, "init", "--bare", "--ref-format=files", gitDir)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if _, err := cmd.CombinedOutput(); err != nil {
 		cmd = exec.CommandContext(ctx, s.BinPath, "init", "--bare", gitDir)
-		if out, err = cmd.CombinedOutput(); err != nil {
+		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("failed to git init bare in %s: %s: %w", gitDir, string(out), err)
 		}
 	}

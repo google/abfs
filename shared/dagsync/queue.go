@@ -46,6 +46,13 @@ func (q *PriorityQueue) Peek() *node {
 	return q.queue[0]
 }
 
+func (q *PriorityQueue) Pop() *node {
+	if q.queue.Len() == 0 {
+		return nil
+	}
+	return heap.Pop(&q.queue).(*node)
+}
+
 func (p *PriorityQueue) Update(n *node, priority RequestPriority) {
 	n.priority.priority = priority
 	heap.Fix(&p.queue, n.queuedRef)

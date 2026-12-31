@@ -53,6 +53,27 @@ func TestMaybeRemoveScheme(t *testing.T) {
 	}
 }
 
+func TestDialAddress(t *testing.T) {
+	for _, tc := range []struct {
+		in, want string
+	}{
+		{in: "https://abfs.example.com:443", want: "abfs.example.com:443"},
+		{in: "https://abfs.example.com:443/", want: "abfs.example.com:443"},
+		{in: "https://abfs.example.com", want: "abfs.example.com:443"},
+		{in: "https://abfs.example.com:8443", want: "abfs.example.com:8443"},
+		{in: "http://abfs.example.com", want: "abfs.example.com:80"},
+		{in: "https://[::1]", want: "[::1]:443"},
+		{in: "abfs.example.com:8080", want: "abfs.example.com:8080"},
+		{in: "localhost:22000", want: "localhost:22000"},
+		{in: "dns:///abfs.example.com:443", want: "dns:///abfs.example.com:443"},
+		{in: "", want: ""},
+	} {
+		t.Run(tc.in, func(t *testing.T) {
+			require.Equal(t, tc.want, DialAddress(tc.in))
+		})
+	}
+}
+
 func TestMaybeAddScheme(t *testing.T) {
 	require := require.New(t)
 	tests := []struct {

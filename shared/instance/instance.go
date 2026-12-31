@@ -20,6 +20,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -50,6 +51,7 @@ type Instance struct {
 	configChangeCallbacks []ConfigChangeCallback
 	lock                  sync.RWMutex
 	watcher               *fsnotify.Watcher
+	watchDone             chan struct{}
 }
 
 type ConfigChangeCallback func(*Config)
@@ -79,6 +81,8 @@ func NewInstance(name, dir, baseDir, binaryName string, flagsConfig *ConfigOptio
 }
 
 func (i *Instance) WriteConfig() error {
+	i.lock.Lock()
+	defer i.lock.Unlock()
 	return WriteConfig(i.ConfigFile, i.LocalConfig, false)
 }
 
@@ -93,11 +97,22 @@ func (i *Instance) StartWatchingConfigFile() error {
 	if err != nil {
 		return err
 	}
+	if err := watcher.Add(path.Dir(i.ConfigFile)); err != nil {
+		_ = watcher.Close()
+		return fmt.Errorf("failed to watch config file %q: %w", i.ConfigFile, err)
+	}
+
+	done := make(chan struct{})
 	i.watcher = watcher
-	var setTimer *time.Timer
+	i.watchDone = done
 	debounceDur := 100 * time.Millisecond
 
 	go func() {
+		defer close(done)
+		setTimer := time.NewTimer(debounceDur)
+		setTimer.Stop()
+		defer setTimer.Stop()
+
 		for {
 			select {
 			case event, ok := <-watcher.Events:
@@ -108,26 +123,16 @@ func (i *Instance) StartWatchingConfigFile() error {
 				case filepath.Base(i.ConfigFile):
 					if event.Op&fsnotify.Write == fsnotify.Write || event.Op&fsnotify.Create == fsnotify.Create {
 						i.readLocalConfigFile()
-
-						if setTimer != nil {
-							setTimer.Stop()
-						}
-						setTimer = time.AfterFunc(debounceDur, func() {
-							i.setConfig()
-						})
+						setTimer.Reset(debounceDur)
 					}
 				case filepath.Base(i.RemoteConfigFile):
 					if event.Op&fsnotify.Write == fsnotify.Write || event.Op&fsnotify.Create == fsnotify.Create {
 						i.readRemoteConfigFile()
-
-						if setTimer != nil {
-							setTimer.Stop()
-						}
-						setTimer = time.AfterFunc(debounceDur, func() {
-							i.setConfig()
-						})
+						setTimer.Reset(debounceDur)
 					}
 				}
+			case <-setTimer.C:
+				i.setConfig()
 			case err, ok := <-watcher.Errors:
 				if !ok {
 					return
@@ -137,23 +142,23 @@ func (i *Instance) StartWatchingConfigFile() error {
 		}
 	}()
 
-	if err := watcher.Add(path.Dir(i.ConfigFile)); err != nil {
-		_ = watcher.Close()
-		i.watcher = nil
-		return fmt.Errorf("failed to watch config file %q: %w", i.ConfigFile, err)
-	}
 	return nil
 }
 
 func (i *Instance) Close() error {
 	i.lock.Lock()
-	defer i.lock.Unlock()
-	if i.watcher != nil {
-		err := i.watcher.Close()
-		i.watcher = nil
-		return err
+	watcher := i.watcher
+	done := i.watchDone
+	i.watcher = nil
+	i.watchDone = nil
+	i.lock.Unlock()
+
+	if watcher == nil {
+		return nil
 	}
-	return nil
+	err := watcher.Close()
+	<-done
+	return err
 }
 
 func (i *Instance) readFileConfig(path string) *ConfigOptional {
@@ -169,38 +174,68 @@ func (i *Instance) readFileConfig(path string) *ConfigOptional {
 }
 
 func (i *Instance) NewRemoteConfig(remoteConfig *ConfigOptional) {
-	i.RemoteConfig = remoteConfig
-	i.setConfig()
-}
+	stripped := remoteConfig.withoutLocalOnlyFields()
+	i.lock.Lock()
+	i.RemoteConfig = stripped
+	i.RemoteConfigChecksum = ""
+	config, callbacks := i.rebuildConfigLocked()
+	i.lock.Unlock()
 
-func (i *Instance) RegisterConfigChange(callback ConfigChangeCallback) {
-	i.configChangeCallbacks = append(i.configChangeCallbacks, callback)
-}
-
-func (i *Instance) notifyConfigChange() {
-	for _, callback := range i.configChangeCallbacks {
-		callback(i.Config)
+	for _, callback := range callbacks {
+		callback(config)
 	}
 }
 
-func (i *Instance) setConfig() {
+func (i *Instance) GetConfig() *Config {
+	i.lock.RLock()
+	defer i.lock.RUnlock()
+	return i.Config
+}
+
+func (i *Instance) GetRemoteConfig() *ConfigOptional {
+	i.lock.RLock()
+	defer i.lock.RUnlock()
+	return i.RemoteConfig
+}
+
+func (i *Instance) RegisterConfigChange(callback ConfigChangeCallback) {
+	i.lock.Lock()
+	defer i.lock.Unlock()
+	i.configChangeCallbacks = append(i.configChangeCallbacks, callback)
+}
+
+func (i *Instance) rebuildConfigLocked() (*Config, []ConfigChangeCallback) {
 	config := i.DefaultConfig.Clone()
-	config.Apply(i.RemoteConfig)
+	config.Apply(i.RemoteConfig.withoutLocalOnlyFields())
 	config.Apply(i.LocalConfig)
 	config.Apply(i.FlagsConfig)
 
-	i.lock.Lock()
-	defer i.lock.Unlock()
 	i.Config = config
-	i.notifyConfigChange()
+	return config, slices.Clone(i.configChangeCallbacks)
+}
+
+func (i *Instance) setConfig() {
+	i.lock.Lock()
+	config, callbacks := i.rebuildConfigLocked()
+	i.lock.Unlock()
+
+	for _, callback := range callbacks {
+		callback(config)
+	}
 }
 
 func (i *Instance) readLocalConfigFile() {
+	i.lock.Lock()
+	defer i.lock.Unlock()
 	i.LocalConfig = i.readFileConfig(i.ConfigFile)
 }
 
 func (i *Instance) readRemoteConfigFile() {
+	i.lock.Lock()
+	defer i.lock.Unlock()
+
 	config := i.readFileConfig(i.RemoteConfigFile)
+	config.stripLocalOnlyFields()
 	checksum := config.Checksum()
 	if i.RemoteConfigChecksum == checksum {
 		return
@@ -211,7 +246,11 @@ func (i *Instance) readRemoteConfigFile() {
 }
 
 func (i *Instance) SetNewRemoteConfig(remoteConfig *ConfigOptional) {
+	remoteConfig = remoteConfig.withoutLocalOnlyFields()
 	checksum := remoteConfig.Checksum()
+
+	i.lock.Lock()
+	defer i.lock.Unlock()
 	if i.RemoteConfigChecksum == checksum {
 		return
 	}

@@ -277,11 +277,6 @@ func (s *fileBasedServer) encoding(key remote.Hash) (string, error) {
 	return enc, err
 }
 
-// SHA256s implements RemoteProvider.
-func (s *fileBasedServer) SHA256(ctx context.Context, keys []remote.Hash) ([]entities.SHA256, error) {
-	return nil, errors.New("not implemented")
-}
-
 // GetObject implements remote.RemoteProvider.
 func (s *fileBasedServer) GetObject(ctx context.Context, key remote.Hash) (remote.ContentReadCloser, error) {
 	enc, err := s.encoding(key)
@@ -455,6 +450,48 @@ func (s *fileBasedServer) PutRefs(ctx context.Context, server string, project st
 	return s.refStore.Put(server, project, refs)
 }
 
+// XchgRef implements remote.RemoteProvider.
+func (s *fileBasedServer) XchgRef(ctx context.Context, server string, project string, ref string, desired Hash, current Hash) error {
+	return s.XchgRefs(ctx, server, project, []entities.RefXchg{
+		{
+			Ref:     ref,
+			Current: current,
+			Desired: desired,
+		},
+	})
+}
+
+// XchgRefs implements remote.RemoteProvider.
+func (s *fileBasedServer) XchgRefs(ctx context.Context, server string, project string, refs []entities.RefXchg) error {
+	if len(refs) == 0 {
+		return nil
+	}
+
+	var missing []Hash
+	if s.validateLinks {
+		for _, ref := range refs {
+			if ref.Desired == entities.ZeroHash {
+				continue
+			}
+			ok, err := s.objExists(ref.Desired)
+			if err != nil {
+				return fmt.Errorf("error finding hash %q when validating ref %s/%s/%s links, err: %v", ref.Desired, server, project, ref.Ref, err)
+			}
+			if !ok {
+				missing = append(missing, ref.Desired)
+			}
+		}
+	}
+	if len(missing) > 0 {
+		return &remote.ErrObjectLinkValidation{MissingLinks: missing}
+	}
+
+	s.acquireIOSem()
+	defer s.releaseIOSem()
+
+	return s.refStore.Xchg(server, project, refs)
+}
+
 // SearchRefs implements remote.RemoteProvider.
 func (s *fileBasedServer) SearchRefs(ctx context.Context, server string, project string, refPrefix string, limit int) ([]entities.ProjectRefHash, error) {
 	s.acquireIOSem()
@@ -474,6 +511,17 @@ func (s *fileBasedServer) SearchRefs(ctx context.Context, server string, project
 	}
 
 	return result, nil
+}
+
+// SHA256 implements remote.RemoteProvider.
+func (s *fileBasedServer) SHA256(ctx context.Context, keys []remote.Hash) ([]entities.SHA256, error) {
+	return nil, errors.New("not implemented")
+}
+
+// DeepTree implements remote.RemoteProvider. On-demand DeepTree generation is
+// provided by wrapping fileBasedServer with servers.NewDeepTreeServer.
+func (s *fileBasedServer) DeepTree(ctx context.Context, tree Hash) (Hash, error) {
+	return entities.ZeroHash, fmt.Errorf("%w: DeepTree requires DeepTreeServer wrapper", remote.ErrUnimplemented)
 }
 
 func (s *fileBasedServer) objExists(hash Hash) (bool, error) {

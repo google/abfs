@@ -67,16 +67,6 @@ var (
 	sInfo serveInfo
 )
 
-const (
-	// Relative path to test directory from mount.
-	testGitDir = "test"
-
-	// Relative path to manifest file from test git directory.
-	relManPath = "default.xml"
-
-	gitBin = "/usr/bin/git"
-)
-
 // TestMain runs all tests using a shared abfs binary and cleans up on
 // completion of all tests.
 func TestMain(m *testing.M) {
@@ -92,10 +82,6 @@ func TestMain(m *testing.M) {
 
 	_ = allTestTearDown()
 	os.Exit(exitCode)
-}
-
-func manifestForTestRepo(testRepo string) string {
-	return filepath.Join(gitRepos[testRepo], relManPath)
 }
 
 func restoreGitRepo(path string) error {

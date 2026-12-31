@@ -133,14 +133,18 @@ func readMountDetails() (result *binding.MountDetails, hash entities.Hash, retEr
 }
 
 func (c *BuildStartedCmd) putBuildStart(ctx context.Context, b *binding.BuildStart) error {
-	if err := c.store.PutObject(ctx, b.Hash, b.Encoded); err != nil {
+	encoded, err := b.EncodeBytes()
+	if err != nil {
+		return fmt.Errorf("failed to encode BuildStart: %w", err)
+	}
+	if err := c.store.PutObject(ctx, b.Hash, encoded); err != nil {
 		return fmt.Errorf("failed to put BuildStart with hash %s: %w", b.Hash, err)
 	}
 
 	defer log.Printf("Saved BuildStart for %s with hash %s", b.BuildID, b.Hash)
 	ref := fmt.Sprintf("refs/abfs/build-start/%s/%s", c.mntDetails.MetaRefPrefix, b.BuildID)
 	refs := []entities.RefHash{{Ref: ref, Hash: b.Hash}}
-	return c.store.PutRefs(c.mntDetails.Config.ManifestServer, entities.ABFSMetaProject, refs)
+	return c.store.PutRefs(ctx, c.mntDetails.Config.ManifestServer, entities.ABFSMetaProject, refs)
 }
 
 func readBuildStart() (result *binding.BuildStartData, hash entities.Hash, retErr error) {
@@ -250,7 +254,7 @@ func (c *BuildStartedCmd) handleBuildInfoMissing() (string, error) {
 }
 
 func (c *BuildStartedCmd) handleLastBuild() (string, error) {
-	// TODO: Add incremental build support to build-info
+	//TODO: Add incremental build support to build-info b/322034879
 	_, hash, err := readBuildInfo()
 	if entities.IsNotExist(err) {
 		return c.handleBuildInfoMissing()

@@ -51,7 +51,8 @@ func (c *Command) Spec() cli.CommandSpec {
 	return cli.CommandSpec{
 		Name:  abfsbox,
 		Usage: "<command> [flags]",
-		Desc:  `This is a busybox-like client for the abfs tools used while doing a build.`,
+		Desc: `This is a busybox-like client for the abfs tools used while doing a build.
+             For more information see https://github.com/google/abfs.`,
 	}
 }
 

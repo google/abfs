@@ -18,6 +18,7 @@ import (
 	context "context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"sync"
@@ -87,26 +88,12 @@ func (c *PBClient) Headers(ctx context.Context, keys []remote.Hash) ([]entities.
 	return headers, nil
 }
 
-// SHA256 implements remote.RemoteProvider.
-func (c *PBClient) SHA256(ctx context.Context, keys []remote.Hash) ([]entities.SHA256, error) {
-	shas := make([]entities.SHA256, 0, len(keys))
-
-	for subKeys := range slices.Chunk(keys, maxHeaderLen) {
-		resp, err := c.pb.SHA256(ctx, &pb.SHA256Request{Keys: HashesToHashBytes(subKeys)})
-		if err != nil {
-			return nil, err
-		}
-		shas = append(shas, SHA256BytesToSHA256(resp.Sha256)...)
-	}
-	return shas, nil
-}
-
 // GetObject implements remote.RemoteProvider.
 func (c *PBClient) GetObject(ctx context.Context, key remote.Hash) (remote.ContentReadCloser, error) {
 	openStream := func() (Stream, error) {
 		return c.pb.GetObject(ctx, &pb.GetObjectRequest{Key: HashToBytes(key)})
 	}
-	s, err := newResumableRecvStream(openStream, getGetObjectReply, putGetObjectReply)
+	s, err := newResumableRecvStream(ctx, openStream, getGetObjectReply, putGetObjectReply)
 	if err != nil {
 		return nil, rewrapNotFound(err)
 	}
@@ -114,7 +101,10 @@ func (c *PBClient) GetObject(ctx context.Context, key remote.Hash) (remote.Conte
 }
 
 // PutObject implements remote.RemoteProvider.
-func (c *PBClient) PutObject(ctx context.Context, key remote.Hash, reader remote.ContentReadCloser) error {
+func (c *PBClient) PutObject(ctx context.Context, key remote.Hash, reader remote.ContentReadCloser) (retErr error) {
+	if reader != nil {
+		defer entities.CloseErrCheck(reader, &retErr)
+	}
 	for {
 		stream, err := c.pb.PutObject(ctx)
 		if err != nil {
@@ -259,6 +249,94 @@ func (c *PBClient) PutRefs(ctx context.Context, server string, project string, r
 	}
 
 	return nil
+}
+
+// XchgRef implements remote.RemoteProvider.
+func (c *PBClient) XchgRef(ctx context.Context, server string, project string, ref string, desired remote.Hash, current remote.Hash) error {
+	_, err := c.pb.XchgRef(ctx, &pb.XchgRefRequest{
+		Server:  server,
+		Project: project,
+		Ref:     ref,
+		Current: HashToBytes(current),
+		Desired: HashToBytes(desired),
+	})
+	if err != nil {
+		return UnwrapMissingLinkError(err)
+	}
+	return nil
+}
+
+// XchgRefs implements remote.RemoteProvider.
+func (c *PBClient) XchgRefs(ctx context.Context, server string, project string, refs []remote.RefXchg) error {
+	if len(refs) == 0 {
+		return nil
+	}
+	pbRefs := make([]*pb.RefXchg, len(refs))
+	flatRefs := make([]pb.RefXchg, len(refs))
+	flatHashes := make([]byte, len(refs)*40)
+	for i, rx := range refs {
+		curStart := i * 40
+		curEnd := curStart + 20
+		desStart := curEnd
+		desEnd := desStart + 20
+		copy(flatHashes[curStart:curEnd], rx.Current[:])
+		copy(flatHashes[desStart:desEnd], rx.Desired[:])
+
+		flatRefs[i] = pb.RefXchg{
+			Ref:     rx.Ref,
+			Current: flatHashes[curStart:curEnd],
+			Desired: flatHashes[desStart:desEnd],
+		}
+		pbRefs[i] = &flatRefs[i]
+	}
+	req := &pb.XchgRefsRequest{
+		Server:  server,
+		Project: project,
+		Refs:    pbRefs,
+	}
+	if size := proto.Size(req); size > MaxMessageSize {
+		return fmt.Errorf("cannot split atomic XchgRefs across multiple RPCs (%d refs): %w", len(refs), &remote.ErrMessageTooLarge{
+			Size:    size,
+			MaxSize: MaxMessageSize,
+		})
+	}
+	_, err := c.pb.XchgRefs(ctx, req)
+	if err != nil {
+		return UnwrapMissingLinkError(err)
+	}
+
+	return nil
+}
+
+// SHA256 implements remote.RemoteProvider.
+func (c *PBClient) SHA256(ctx context.Context, keys []remote.Hash) ([]entities.SHA256, error) {
+	shas := make([]entities.SHA256, 0, len(keys))
+
+	for subKeys := range slices.Chunk(keys, maxHeaderLen) {
+		resp, err := c.pb.SHA256(ctx, &pb.SHA256Request{Keys: HashesToHashBytes(subKeys)})
+		if err != nil {
+			return nil, err
+		}
+		shas = append(shas, SHA256BytesToSHA256(resp.Sha256)...)
+	}
+	return shas, nil
+}
+
+// DeepTree implements remote.RemoteProvider.
+func (c *PBClient) DeepTree(ctx context.Context, tree remote.Hash) (remote.Hash, error) {
+	r, err := c.pb.DeepTree(ctx, &pb.DeepTreeRequest{Tree: tree[:]})
+	if err != nil {
+		if s, ok := status.FromError(err); ok {
+			switch s.Code() {
+			case codes.Unimplemented:
+				return entities.ZeroHash, fmt.Errorf("%w: %s", remote.ErrUnimplemented, s.Message())
+			case codes.InvalidArgument:
+				return entities.ZeroHash, fmt.Errorf("%w: %s", remote.ErrInvalidArgument, s.Message())
+			}
+		}
+		return entities.ZeroHash, rewrapNotFound(UnwrapMissingLinkError(err))
+	}
+	return HashFromInputBytes(r.GetDeeptree()), nil
 }
 
 // Mark implements remote.RemoteProvider.

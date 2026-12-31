@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/spf13/pflag"
 
@@ -161,10 +162,39 @@ func (c *cachemanCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 	return clierr.NoSubcommandErr(fl)
 }
 
-// SystemctlSupported reports whether a systemd user manager is reachable via
-// `systemctl --user`.
+var systemctlSupportedOnce = sync.OnceValue(checkSystemctlSupported)
+
 func SystemctlSupported() bool {
-	return checkSystemctlUser() == nil
+	return systemctlSupportedOnce()
+}
+
+func checkSystemctlSupported() bool {
+	if xdgDir := os.Getenv("XDG_RUNTIME_DIR"); xdgDir != "" {
+		_, err := os.Stat(filepath.Join(xdgDir, "systemd", "private"))
+		return err == nil
+	}
+	if dbusAddr := os.Getenv("DBUS_SESSION_BUS_ADDRESS"); dbusAddr != "" {
+		if sockPath := dbusSocketPath(dbusAddr); sockPath != "" {
+			_, err := os.Stat(sockPath)
+			return err == nil
+		}
+	}
+	return false
+}
+
+func dbusSocketPath(dbusAddr string) string {
+	for _, entry := range strings.Split(dbusAddr, ";") {
+		rest, ok := strings.CutPrefix(entry, "unix:")
+		if !ok {
+			continue
+		}
+		for _, kv := range strings.Split(rest, ",") {
+			if p, ok := strings.CutPrefix(kv, "path="); ok && p != "" {
+				return p
+			}
+		}
+	}
+	return ""
 }
 
 // checkSystemctlUser runs `systemctl --user` and, if it fails, returns an error

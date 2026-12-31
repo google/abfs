@@ -37,6 +37,8 @@ func NewSystemdCmd(rootCmd *root.RootCmd, servicer Servicer) *SystemdCmd {
 func (c *SystemdCmd) Subcommands() []cmd.ABFSCmd {
 	return []cmd.ABFSCmd{
 		NewTailCmd(c.root, c.Servicer),
+		NewJournalCmd(c.root, c.Servicer),
+		NewRestartInfoCmd(c.root, c.Servicer),
 		NewActionCmd(c.root, c.Servicer, "start"),
 		NewActionCmd(c.root, c.Servicer, "stop"),
 		NewActionCmd(c.root, c.Servicer, "restart"),

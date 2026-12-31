@@ -50,11 +50,11 @@ func (c *cloneCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 
 	c.wsName, c.wsNew = args.EnsureTwoArgs(fl)
 
-	return c.exec()
+	return c.exec(ctx)
 }
 
-func (c *cloneCmd) exec() error {
-	if err := c.workspaces.Clone(c.wsName, c.wsNew); err != nil {
+func (c *cloneCmd) exec(ctx context.Context) error {
+	if err := c.workspaces.Clone(ctx, c.wsName, c.wsNew); err != nil {
 		return err
 	}
 	fmt.Printf("Successfully cloned workspace %s to %s.\n", c.wsName, c.wsNew)

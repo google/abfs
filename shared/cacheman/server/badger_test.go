@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -903,4 +904,288 @@ func TestBadgerIndexPutManyEvictionThreshold(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return idx.EvictCount() >= 1
 	}, 3*time.Second, 50*time.Millisecond)
+}
+
+func TestBadgerRefsStore(t *testing.T) {
+	storeDir := t.TempDir()
+	refsStore := NewBadgerRefsStore(storeDir, nil)
+
+	require.NoError(t, refsStore.Open())
+
+	h1 := entities.NewHash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	h2 := entities.NewHash("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+	h3 := entities.NewHash("cccccccccccccccccccccccccccccccccccccccc")
+
+	// Put refs (including chained update on ws2 within a single batch: ZeroHash -> h1 -> h2)
+	require.NoError(t, refsStore.Put("server1", "project1", []entities.RefXchg{
+		{Ref: "refs/abfs/ws/user/alice/ws1", Current: entities.ZeroHash, Desired: h1},
+		{Ref: "refs/abfs/ws/user/alice/ws2", Current: entities.ZeroHash, Desired: h1},
+		{Ref: "refs/abfs/ws/user/alice/ws2", Current: h1, Desired: h2},
+	}))
+	require.NoError(t, refsStore.Put("server1", "project2", []entities.RefXchg{
+		{Ref: "refs/abfs/ws/user/bob/ws3", Current: entities.ZeroHash, Desired: h3},
+	}))
+
+	// Unchained duplicate in a single batch fails with ErrRefMismatch
+	var batchMismatchErr *entities.ErrRefMismatch
+	require.ErrorAs(t, refsStore.Put("server1", "project1", []entities.RefXchg{
+		{Ref: "refs/abfs/ws/user/alice/ws4", Current: entities.ZeroHash, Desired: h1},
+		{Ref: "refs/abfs/ws/user/alice/ws4", Current: entities.ZeroHash, Desired: h2},
+	}), &batchMismatchErr)
+
+	// Append chained local update: ws1 stores [ZeroHash, h1, h2] when Current == h1
+	require.NoError(t, refsStore.Put("server1", "project1", []entities.RefXchg{
+		{Ref: "refs/abfs/ws/user/alice/ws1", Current: h1, Desired: h2},
+	}))
+
+	// Idempotent retry of the latest transition (h1 -> h2) succeeds
+	require.NoError(t, refsStore.Put("server1", "project1", []entities.RefXchg{
+		{Ref: "refs/abfs/ws/user/alice/ws1", Current: h1, Desired: h2},
+	}))
+
+	// Mismatched local updates on pending ref (stale ZeroHash or wrong desired) should return ErrRefMismatch
+	var mismatchErr *entities.ErrRefMismatch
+	require.ErrorAs(t, refsStore.Put("server1", "project1", []entities.RefXchg{
+		{Ref: "refs/abfs/ws/user/alice/ws1", Current: entities.ZeroHash, Desired: h3},
+	}), &mismatchErr)
+	require.ErrorAs(t, refsStore.Put("server1", "project1", []entities.RefXchg{
+		{Ref: "refs/abfs/ws/user/alice/ws1", Current: h1, Desired: h3},
+	}), &mismatchErr)
+
+	// Get refs (returns latest desired hash in each chain)
+	hashes, found, err := refsStore.Get("server1", "project1", []string{
+		"refs/abfs/ws/user/alice/ws1",
+		"refs/abfs/ws/user/alice/ws2",
+		"refs/abfs/ws/user/alice/nonexistent",
+	})
+	require.NoError(t, err)
+	require.Equal(t, []entities.Hash{h2, h2, {}}, hashes)
+	require.Equal(t, []bool{true, true, false}, found)
+
+	// Search refs
+	searchResults, err := refsStore.Search("server1", "project1", "refs/abfs/ws/user/alice", 0)
+	require.NoError(t, err)
+	require.Len(t, searchResults, 2)
+
+	// Cross-project search (empty project)
+	allSearchResults, err := refsStore.Search("server1", "", "refs/abfs/ws/user", 0)
+	require.NoError(t, err)
+	require.Len(t, allSearchResults, 3)
+
+	// AllPending returns each uncollapsed transition in order (2 for ws1, 2 for ws2, 1 for ws3)
+	pending, err := refsStore.AllPending()
+	require.NoError(t, err)
+	require.Len(t, pending, 5)
+
+	// Close and reopen to verify persistence
+	require.NoError(t, refsStore.Close())
+	refsStore = NewBadgerRefsStore(storeDir, nil)
+	require.NoError(t, refsStore.Open())
+	defer func() {
+		require.NoError(t, refsStore.Close())
+	}()
+
+	pendingAfterReopen, err := refsStore.AllPending()
+	require.NoError(t, err)
+	require.Len(t, pendingAfterReopen, 5)
+
+	hashesAfterReopen, foundAfterReopen, err := refsStore.Get("server1", "project1", []string{"refs/abfs/ws/user/alice/ws1"})
+	require.NoError(t, err)
+	require.Equal(t, []entities.Hash{h2}, hashesAfterReopen)
+	require.Equal(t, []bool{true}, foundAfterReopen)
+
+	// Partial Delete: completing ZeroHash -> h1 advances ws1 to [h1, h2].
+	require.NoError(t, refsStore.Delete("server1", "project1", []entities.RefXchg{
+		{Ref: "refs/abfs/ws/user/alice/ws1", Current: entities.ZeroHash, Desired: h1},
+	}))
+	pendingAfterPartial, err := refsStore.AllPending()
+	require.NoError(t, err)
+	var ws1Pending []PendingRef
+	for _, p := range pendingAfterPartial {
+		if p.Ref == "refs/abfs/ws/user/alice/ws1" {
+			ws1Pending = append(ws1Pending, p)
+		}
+	}
+	require.Equal(t, []PendingRef{{
+		Server:  "server1",
+		Project: "project1",
+		Ref:     "refs/abfs/ws/user/alice/ws1",
+		Current: h1,
+		Desired: h2,
+	}}, ws1Pending)
+
+	// Delete final transition removes ws1 completely.
+	require.NoError(t, refsStore.Delete("server1", "project1", []entities.RefXchg{
+		{Ref: "refs/abfs/ws/user/alice/ws1", Current: h1, Desired: h2},
+	}))
+
+	hashesAfterDelete, foundAfterDelete, err := refsStore.Get("server1", "project1", []string{"refs/abfs/ws/user/alice/ws1"})
+	require.NoError(t, err)
+	require.Equal(t, []entities.Hash{{}}, hashesAfterDelete)
+	require.Equal(t, []bool{false}, foundAfterDelete)
+
+	pendingAfterDelete, err := refsStore.AllPending()
+	require.NoError(t, err)
+	require.Len(t, pendingAfterDelete, 3)
+
+	// CoalescePending collapses ws2 ([ZeroHash, h1, h2] -> [ZeroHash, h2]) in place.
+	coalesced, err := refsStore.CoalescePending()
+	require.NoError(t, err)
+	require.Len(t, coalesced, 2)
+	for _, p := range coalesced {
+		if p.Ref == "refs/abfs/ws/user/alice/ws2" {
+			require.Equal(t, entities.ZeroHash, p.Current)
+			require.Equal(t, h2, p.Desired)
+		}
+	}
+	// AllPending now reflects the collapsed single transition for ws2.
+	pendingAfterCoalesce, err := refsStore.AllPending()
+	require.NoError(t, err)
+	require.Len(t, pendingAfterCoalesce, 2)
+
+	// Discard ref on remote conflict
+	require.NoError(t, refsStore.Discard("server1", "project2", []entities.RefXchg{
+		{Ref: "refs/abfs/ws/user/bob/ws3", Current: entities.ZeroHash, Desired: h3},
+	}))
+	pendingAfterDiscard, err := refsStore.AllPending()
+	require.NoError(t, err)
+	require.Len(t, pendingAfterDiscard, 1)
+
+	// Deleting the coalesced transition removes ws2.
+	require.NoError(t, refsStore.Delete("server1", "project1", []entities.RefXchg{
+		{Ref: "refs/abfs/ws/user/alice/ws2", Current: entities.ZeroHash, Desired: h2},
+	}))
+	pendingFinal, err := refsStore.AllPending()
+	require.NoError(t, err)
+	require.Empty(t, pendingFinal)
+}
+
+func TestBadgerRefsStoreChainDiscardAndOutOfOrderDelete(t *testing.T) {
+	storeDir := t.TempDir()
+	refsStore := NewBadgerRefsStore(storeDir, nil)
+	require.NoError(t, refsStore.Open())
+	defer func() {
+		require.NoError(t, refsStore.Close())
+	}()
+
+	h1 := entities.NewHash("1111111111111111111111111111111111111111")
+	h2 := entities.NewHash("2222222222222222222222222222222222222222")
+	h3 := entities.NewHash("3333333333333333333333333333333333333333")
+	const ref = "refs/abfs/ws/user/alice/chain"
+
+	// 1. Tail discard preserves earlier in-flight updates.
+	require.NoError(t, refsStore.Put("srv", "prj", []entities.RefXchg{
+		{Ref: ref, Current: entities.ZeroHash, Desired: h1},
+		{Ref: ref, Current: h1, Desired: h2},
+		{Ref: ref, Current: h2, Desired: h3},
+	}))
+	require.NoError(t, refsStore.Discard("srv", "prj", []entities.RefXchg{
+		{Ref: ref, Current: h1, Desired: h2},
+	}))
+	// Middle discard (h1 -> h2) drops h1 -> h2 and h2 -> h3, preserving ZeroHash -> h1.
+	pending, err := refsStore.AllPending()
+	require.NoError(t, err)
+	require.Equal(t, []PendingRef{{
+		Server: "srv", Project: "prj", Ref: ref, Current: entities.ZeroHash, Desired: h1,
+	}}, pending)
+	hashes, found, err := refsStore.Get("srv", "prj", []string{ref})
+	require.NoError(t, err)
+	require.Equal(t, []entities.Hash{h1}, hashes)
+	require.Equal(t, []bool{true}, found)
+
+	// 2. Stale discard for an unrelated transition is ignored.
+	require.NoError(t, refsStore.Discard("srv", "prj", []entities.RefXchg{
+		{Ref: ref, Current: h2, Desired: h3},
+	}))
+	pending, err = refsStore.AllPending()
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+
+	// 3. Head discard drops the head and any chained successors.
+	require.NoError(t, refsStore.Put("srv", "prj", []entities.RefXchg{
+		{Ref: ref, Current: h1, Desired: h2},
+	}))
+	require.NoError(t, refsStore.Discard("srv", "prj", []entities.RefXchg{
+		{Ref: ref, Current: entities.ZeroHash, Desired: h1},
+	}))
+	pending, err = refsStore.AllPending()
+	require.NoError(t, err)
+	require.Empty(t, pending)
+
+	// 4. Out-of-order Delete for a later transition clears earlier confirmed steps.
+	require.NoError(t, refsStore.Put("srv", "prj", []entities.RefXchg{
+		{Ref: ref, Current: entities.ZeroHash, Desired: h1},
+		{Ref: ref, Current: h1, Desired: h2},
+	}))
+	require.NoError(t, refsStore.Delete("srv", "prj", []entities.RefXchg{
+		{Ref: ref, Current: h1, Desired: h2},
+	}))
+	pending, err = refsStore.AllPending()
+	require.NoError(t, err)
+	require.Empty(t, pending)
+	// Late Delete for ZeroHash -> h1 is a no-op.
+	require.NoError(t, refsStore.Delete("srv", "prj", []entities.RefXchg{
+		{Ref: ref, Current: entities.ZeroHash, Desired: h1},
+	}))
+}
+
+func TestBadgerRefsStoreConcurrentChainUpdates(t *testing.T) {
+	storeDir := t.TempDir()
+	refsStore := NewBadgerRefsStore(storeDir, nil)
+	require.NoError(t, refsStore.Open())
+	defer func() {
+		require.NoError(t, refsStore.Close())
+	}()
+
+	h1 := entities.NewHash("1111111111111111111111111111111111111111")
+	h2 := entities.NewHash("2222222222222222222222222222222222222222")
+	const ref = "refs/abfs/ws/user/alice/concurrent"
+
+	// Exercise concurrent Discard/Discard, Delete/Discard, and Delete/Delete on the same ref key
+	// alongside lockless readers to ensure badger.ErrConflict cannot drop a cleanup.
+	for i := range 50 {
+		require.NoError(t, refsStore.Put("srv", "prj", []entities.RefXchg{
+			{Ref: ref, Current: entities.ZeroHash, Desired: h1},
+			{Ref: ref, Current: h1, Desired: h2},
+		}))
+
+		start := make(chan struct{})
+		errCh := make(chan error, 3)
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			<-start
+			if i%3 == 0 {
+				errCh <- refsStore.Discard("srv", "prj", []entities.RefXchg{{Ref: ref, Current: entities.ZeroHash, Desired: h1}})
+			} else {
+				errCh <- refsStore.Delete("srv", "prj", []entities.RefXchg{{Ref: ref, Current: entities.ZeroHash, Desired: h1}})
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			if i%3 == 2 {
+				errCh <- refsStore.Delete("srv", "prj", []entities.RefXchg{{Ref: ref, Current: h1, Desired: h2}})
+			} else {
+				errCh <- refsStore.Discard("srv", "prj", []entities.RefXchg{{Ref: ref, Current: h1, Desired: h2}})
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _, err := refsStore.Get("srv", "prj", []string{ref})
+			errCh <- err
+		}()
+		close(start)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			require.NoError(t, err, "iter %d", i)
+		}
+
+		pending, err := refsStore.AllPending()
+		require.NoError(t, err)
+		require.Empty(t, pending, "iter %d: chain entry left behind after concurrent cleanup", i)
+	}
 }

@@ -16,6 +16,7 @@ package git
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -197,6 +198,44 @@ func TestGitCloneBareWithWorktree(t *testing.T) {
 	require.Empty(strings.TrimSpace(statusOut))
 }
 
+func TestGitCloneBranchAt(t *testing.T) {
+	req := require.New(t)
+	shgit := NewShellGit("")
+
+	srcDir := t.TempDir()
+	_, err := shgit.runGitCommand(srcDir, "init", "-b", "stable-abfs")
+	req.NoError(err)
+	_, err = shgit.runGitCommand(srcDir, "config", "user.name", "Test User")
+	req.NoError(err)
+	_, err = shgit.runGitCommand(srcDir, "config", "user.email", "test@example.com")
+	req.NoError(err)
+	req.NoError(os.WriteFile(filepath.Join(srcDir, "repo"), []byte("#!/bin/sh\n"), 0o755))
+	_, err = shgit.runGitCommand(srcDir, "add", "repo")
+	req.NoError(err)
+	_, err = shgit.runGitCommand(srcDir, "commit", "-m", "initial commit")
+	req.NoError(err)
+
+	t.Run("creates_missing_directory_and_clones", func(t *testing.T) {
+		subReq := require.New(t)
+		targetDir := filepath.Join(t.TempDir(), ".repo", "repo")
+		err := shgit.GitCloneBranchAt(t.Context(), targetDir, srcDir, "stable-abfs")
+		subReq.NoError(err)
+
+		data, err := os.ReadFile(filepath.Join(targetDir, "repo"))
+		subReq.NoError(err)
+		subReq.Equal("#!/bin/sh\n", string(data))
+	})
+
+	t.Run("invalid_branch_returns_error", func(t *testing.T) {
+		subReq := require.New(t)
+		targetDir := filepath.Join(t.TempDir(), ".repo", "repo")
+		err := shgit.GitCloneBranchAt(t.Context(), targetDir, srcDir, "nonexistent-branch")
+		var exitErr *exec.ExitError
+		subReq.ErrorAs(err, &exitErr)
+		subReq.ErrorContains(err, "nonexistent-branch")
+	})
+}
+
 func TestConfigWithNonGitConfigFileOrDir(t *testing.T) {
 	require := require.New(t)
 	shgit := NewShellGit("")
@@ -262,4 +301,40 @@ func TestConfigWithNonGitConfigFileOrDir(t *testing.T) {
 		require.NoError(err)
 		require.Equal([]string{"bareval"}, vals)
 	})
+}
+
+func TestGlobalDefaultBranch(t *testing.T) {
+	shgit := NewShellGit("")
+
+	tests := []struct {
+		name      string
+		gitConfig string
+		want      string
+	}{
+		{
+			name:      "configured",
+			gitConfig: "[init]\n\tdefaultBranch = master\n",
+			want:      "master",
+		},
+		{
+			name:      "unset",
+			gitConfig: "",
+			want:      "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgPath := filepath.Join(t.TempDir(), "gitconfig")
+			if err := os.WriteFile(cfgPath, []byte(tc.gitConfig), 0644); err != nil {
+				t.Fatalf("os.WriteFile(%q) failed: %v", cfgPath, err)
+			}
+			t.Setenv("GIT_CONFIG_GLOBAL", cfgPath)
+			t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+
+			if got := shgit.GlobalDefaultBranch(); got != tc.want {
+				t.Errorf("GlobalDefaultBranch() = %q, want %q", got, tc.want)
+			}
+		})
+	}
 }

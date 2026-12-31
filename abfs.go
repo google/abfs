@@ -39,7 +39,6 @@ import (
 
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/gorilla/mux"
-	"github.com/iafan/cwalk"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/google/abfs/manifest"
@@ -50,13 +49,11 @@ import (
 	"github.com/google/abfs/filesystem"
 	"github.com/google/abfs/filesystem/factory"
 	shellgit "github.com/google/abfs/git"
-	"github.com/google/abfs/maps"
 	"github.com/google/abfs/repo"
 	"github.com/google/abfs/shared/bindcas"
 	"github.com/google/abfs/shared/cacheman/client"
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/instance"
-	"github.com/google/abfs/shared/objects/gitobjects"
 	"github.com/google/abfs/store"
 )
 
@@ -80,8 +77,6 @@ const (
 	// It needs a separate remote because it may be on a host not
 	// currently present in the original manifest.
 	metaManifestRemote = "abfs-meta-remote"
-
-	keepAliveInterval = 15 * time.Minute
 
 	gitIndicesPrefetchPriority = 0.2
 	contentPrefetchPriority    = 0.3
@@ -119,27 +114,28 @@ type ABFSInfo struct {
 
 type ABFS struct {
 	ABFSInfo
-	cacheman                 *client.Client
-	mounted                  bool
-	cleanups                 []func()
-	store                    entities.CASStore
-	git                      *casgit.CASGit
-	repo                     *repo.Repo
-	mnt                      filesystem.Mount
-	http                     *filesystem.HTTP
-	shgit                    *shellgit.ShellGit
-	schemeManProjURL         string
-	statusRefs               map[string]entities.Hash
-	packRefs                 map[string]entities.Hash
-	slowProjects             atomic.Int64
-	clientGeneratedDeepTrees atomic.Int64
+	cacheman         *client.Client
+	mounted          bool
+	cleanups         []func()
+	store            entities.CASStore
+	git              *casgit.CASGit
+	repo             *repo.Repo
+	mnt              filesystem.Mount
+	http             *filesystem.HTTP
+	shgit            *shellgit.ShellGit
+	schemeManProjURL string
+	statusRefs       map[string]entities.Hash
+	packRefs         map[string]entities.Hash
+	slowProjects     atomic.Int64
+	keepAliveTrigger chan struct{}
 }
 
 func NewABFS(info ABFSInfo) (*ABFS, error) {
 	a := &ABFS{
-		ABFSInfo: info,
-		mnt:      factory.NewMount(info.MountType),
-		cacheman: client.NewClient(info.CacheDir, info.FetchTimeout),
+		ABFSInfo:         info,
+		mnt:              factory.NewMount(info.MountType),
+		cacheman:         client.NewClient(info.CacheDir, info.FetchTimeout),
+		keepAliveTrigger: make(chan struct{}, 1),
 	}
 	a.mnt.SetInitConfig(info.DebugConfig)
 
@@ -186,10 +182,11 @@ func (a *ABFS) writeMountDetails(ctx context.Context) error {
 }
 
 func (a *ABFS) putMountDetails(ctx context.Context) error {
-	if err := a.MountDetails.Encode(); err != nil {
+	encoded, err := a.MountDetails.EncodeBytes()
+	if err != nil {
 		return fmt.Errorf("failed to encode MountDetails: %w", err)
 	}
-	if err := a.store.PutObject(ctx, a.MountDetails.Hash, a.MountDetails.Encoded); err != nil {
+	if err := a.store.PutObject(ctx, a.MountDetails.Hash, encoded); err != nil {
 		return fmt.Errorf("failed to put MountDetails with hash %s: %w", a.MountDetails.Hash, err)
 	}
 
@@ -207,7 +204,7 @@ func (a *ABFS) putMountDetails(ctx context.Context) error {
 	if !a.LocalOnly {
 		ref := fmt.Sprintf("refs/abfs/mount/%s/%d", a.MountDetails.MetaRefPrefix, a.MountDetails.StartTimestamp)
 		refs := []entities.RefHash{{Ref: ref, Hash: a.MountDetails.Hash}}
-		if err := a.store.PutRefs(a.ManifestServer, entities.ABFSMetaProject, refs); err != nil {
+		if err := a.store.PutRefs(ctx, a.ManifestServer, entities.ABFSMetaProject, refs); err != nil {
 			log.Printf("failed to update %s to %s: %s", ref, a.MountDetails.Hash, err)
 		}
 	}
@@ -304,6 +301,7 @@ func (a *ABFS) Serve(ctx context.Context) (err error) {
 	router.PathPrefix("/mnt/").Handler(a.http.CreateRouter("/mnt"))
 	router.HandleFunc("/chroot/{path:.*}", a.handleChroot).Methods("POST")
 	router.HandleFunc("/provider-ping", a.handleProviderPing).Methods("POST")
+	router.HandleFunc("/keepalive-scan", a.handleTriggerKeepAliveScan).Methods("POST")
 	router.HandleFunc("/git-repo/{workdir:.*}", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}).Methods("PUT")
@@ -342,11 +340,18 @@ func (a *ABFS) Serve(ctx context.Context) (err error) {
 		log.Printf("ABFS setup completed successfully.")
 	}
 
+	if !a.DisableKeepAliveScan {
+		keepAliveDone := make(chan struct{})
+		go func() {
+			defer close(keepAliveDone)
+			a.startKeepAliveScanAndNotify(ctx)
+		}()
+		a.addCleanup(func() {
+			<-keepAliveDone
+		})
+	}
 	if a.Started != nil {
 		a.Started()
-	}
-	if a.RemoteReadOnly {
-		go a.startKeepAliveScanAndNotify(ctx)
 	}
 	err = <-mntChan
 	<-cleanCh
@@ -393,78 +398,17 @@ func (a *ABFS) prefetchDir(dir string) error {
 }
 
 func (a *ABFS) startKeepAliveScanAndNotify(ctx context.Context) {
-	ticker := time.NewTicker(keepAliveInterval)
-	defer ticker.Stop()
-	touchedCount, err := a.keepAliveScan(ctx)
-	if err != nil {
-		log.Printf("Keep-alive scan failed: %v", err)
-	} else {
-		log.Printf("Keep-alive scan complete. Touched %d objects.", touchedCount)
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			touchedCount, err := a.keepAliveScan(ctx)
-			if err != nil {
-				log.Printf("Keep-alive scan failed: %v", err)
-			} else {
-				log.Printf("Keep-alive scan complete. Touched %d objects.", touchedCount)
-				if err := a.store.StartGC(ctx); err != nil {
-					log.Printf("Keep-alive scan failed: %v", err)
-				}
-			}
-		}
-	}
+	daemon.StartKeepAliveScanAndNotifyWithTrigger(ctx, a.MountPoint, a.cacheman, a.store, true, a.keepAliveTrigger)
 }
 
-func (a *ABFS) keepAliveScan(ctx context.Context) (int64, error) {
-	// TODO: Optimize keep alive scan for multiple nsjail chroot
-	log.Println("Starting keep-alive scan of local objects...")
-	var touchedCount int64
-	skip := func(isDir bool) error {
-		if isDir {
-			return filepath.SkipDir
+func (a *ABFS) handleTriggerKeepAliveScan(w http.ResponseWriter, r *http.Request) {
+	if !a.DisableKeepAliveScan {
+		select {
+		case a.keepAliveTrigger <- struct{}{}:
+		default:
 		}
-		return nil
 	}
-	err := cwalk.Walk(a.MountPoint, func(path string, info fs.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-
-		if filepath.Base(path) == bindcas.GitDirName ||
-			filepath.Base(path) == bindcas.ControlDirName {
-			return skip(info.IsDir())
-		}
-
-		loaded, err := bindcas.Loaded(path)
-		if err == nil && !loaded {
-			return skip(info.IsDir())
-		}
-
-		fullPath := filepath.Join(a.MountPoint, path)
-		hash, err := bindcas.Hash(fullPath)
-		if err != nil {
-			return err
-		}
-
-		onRemote, err := a.store.IsObjectRemote(ctx, hash)
-		if err != nil {
-			return err
-		} else if onRemote {
-			return skip(info.IsDir())
-		}
-
-		err = a.store.KeepAlive(ctx, hash)
-		if err != nil {
-			return err
-		}
-		atomic.AddInt64(&touchedCount, 1)
-		return nil
-	})
-	return touchedCount, err
+	w.WriteHeader(http.StatusOK)
 }
 
 func (a *ABFS) handleChroot(w http.ResponseWriter, r *http.Request) {
@@ -686,13 +630,12 @@ func splitNestedProjects(projects []*manifest.Project) (todo, nested []*manifest
 }
 
 type createProjectsResult struct {
-	IgnoredProjectCount          int
-	SlowProjectCount             int
-	ClientGeneratedDeepTreeCount int
+	IgnoredProjectCount int
+	SlowProjectCount    int
 }
 
-func (a *ABFS) fetchABFSRefs() error {
-	statusRefs, err := a.store.SearchRefs(a.ManifestServer, "", binding.ProjectStatusRef, 0)
+func (a *ABFS) fetchABFSRefs(ctx context.Context) error {
+	statusRefs, err := a.store.SearchRefs(ctx, a.ManifestServer, "", binding.ProjectStatusRef, 0)
 	if err != nil {
 		return err
 	}
@@ -701,7 +644,7 @@ func (a *ABFS) fetchABFSRefs() error {
 		a.statusRefs[ref.Project] = ref.Hash
 	}
 
-	packsRefs, err := a.store.SearchRefs(a.ManifestServer, "", binding.PacksRefs, 0)
+	packsRefs, err := a.store.SearchRefs(ctx, a.ManifestServer, "", binding.PacksRefs, 0)
 	if err != nil {
 		return err
 	}
@@ -787,25 +730,22 @@ func (a *ABFS) createProjects(ctx context.Context, root bindcas.Dir, man *manife
 	}
 	close(debugChan)
 	slowCount := int(a.slowProjects.Load())
-	deepTreeCount := int(a.clientGeneratedDeepTrees.Load())
 	if len(errs) > 0 {
 		return createProjectsResult{
-			IgnoredProjectCount:          ignored,
-			SlowProjectCount:             slowCount,
-			ClientGeneratedDeepTreeCount: deepTreeCount,
+			IgnoredProjectCount: ignored,
+			SlowProjectCount:    slowCount,
 		}, fmt.Errorf("errors while creating the projects: %w", errors.Join(errs...))
 	}
 	return createProjectsResult{
-		IgnoredProjectCount:          ignored,
-		SlowProjectCount:             slowCount,
-		ClientGeneratedDeepTreeCount: deepTreeCount,
+		IgnoredProjectCount: ignored,
+		SlowProjectCount:    slowCount,
 	}, nil
 }
 
 func (a *ABFS) createManifestProject(ctx context.Context, root bindcas.Dir) error {
 	needRepoInit := a.GitRepoInit && !a.GitRepoSetupDone
 
-	refs, err := a.store.SearchRefs(a.ManifestServer, a.ManifestProjectName, fmt.Sprintf("refs/heads/%s", a.ManifestBranch), 0)
+	refs, err := a.store.SearchRefs(ctx, a.ManifestServer, a.ManifestProjectName, fmt.Sprintf("refs/heads/%s", a.ManifestBranch), 0)
 	if err != nil {
 		return err
 	}
@@ -920,7 +860,7 @@ func (a *ABFS) createManifestFiles(ctx context.Context, root bindcas.Dir, man, p
 	}
 
 	if !a.LocalOnly {
-		if err := a.fetchABFSRefs(); err != nil {
+		if err := a.fetchABFSRefs(ctx); err != nil {
 			return err
 		}
 	}
@@ -945,9 +885,6 @@ func (a *ABFS) createManifestFiles(ctx context.Context, root bindcas.Dir, man, p
 	log.Printf("The manifest files and directories created in %s", time.Since(start))
 	if res.SlowProjectCount > 0 {
 		log.Printf("Number of projects that took more than 1 second to create: %d", res.SlowProjectCount)
-	}
-	if res.ClientGeneratedDeepTreeCount > 0 {
-		log.Printf("Number of client-generated deep trees: %d", res.ClientGeneratedDeepTreeCount)
 	}
 	if res.IgnoredProjectCount > 0 {
 		log.Printf("Warning: %d projects from the manifest were ignored due to errors and the --ignore-missing-projects option was enabled.", res.IgnoredProjectCount)
@@ -1192,18 +1129,10 @@ func (a *ABFS) createProjectFromFSOperation(ctx context.Context, man *manifest.M
 			break
 		}
 	}
-	req := binding.NewDeepTreeRequest(dirHash, a.store)
-	origMapFunc := req.MapFunc
-	req.MapFunc = func(mo maps.MapObject) (maps.MapObject, error) {
-		a.clientGeneratedDeepTrees.Add(1)
-		return origMapFunc(mo)
-	}
-
-	mapObj, err := maps.Map(ctx, req)
+	deepTree, err := binding.DeepTreeForTree(ctx, dirHash, a.store)
 	if err != nil {
 		return fmt.Errorf("cannot create deeptree for project %s (tree=%s): %w", prjPath, dirHash, err)
 	}
-	deepTree := mapObj.(*gitobjects.DeepTreeObject)
 
 	if a.PrefetchSymlinks {
 		if err := binding.PrefetchSymlinks(ctx, deepTree, a.store, a.cacheman); err != nil {
@@ -1287,6 +1216,10 @@ func (a *ABFS) newCloneOptions(project *manifest.Project, projectURL string) cas
 	return opts
 }
 
+// decorateGitServer rewrites the scheme URL of a manifest remote before
+// projects are cloned from it.
+var decorateGitServer = func(server string) string { return server }
+
 func (a *ABFS) checkoutFromGit(ctx context.Context, man *manifest.Manifest, project *manifest.Project, root bindcas.Dir) error {
 	server, err := a.repo.SchemeURLForRemote(project.Remote)
 	if err != nil {
@@ -1294,6 +1227,7 @@ func (a *ABFS) checkoutFromGit(ctx context.Context, man *manifest.Manifest, proj
 	}
 
 	server = instance.MaybeAddScheme(server, "https")
+	server = decorateGitServer(server)
 	projectURL, err := url.JoinPath(server, project.Name)
 	if err != nil {
 		return fmt.Errorf("failed to join url path for %s and %s: %w", server, project.Name, err)
@@ -1301,7 +1235,7 @@ func (a *ABFS) checkoutFromGit(ctx context.Context, man *manifest.Manifest, proj
 	prjPath := project.GetPath()
 	opts := a.newCloneOptions(project, projectURL)
 
-	// TODO: First try to mount with ABFS with default branch of cache once ABFS can fully support
+	// TODO(b/443658604) First try to mount with ABFS with default branch of cache once ABFS can fully support
 	//  Git commands without performance issue.
 	fallbackBranch := ""
 	if man.Default != nil && man.Default.Revision != "" && !entities.IsHash(man.Default.Revision) {
@@ -1478,7 +1412,7 @@ func (a *ABFS) initWorktreeWithDotGit(ctx context.Context, root bindcas.Dir, pro
 func (a *ABFS) setupRepo() error {
 	ctx := context.Background()
 	a.repo = repo.New(a.store, a.git, a.ManifestServer, a.ManifestProjectName, a.ManifestScheme, a.LocalManifestDir, a.IgnoreMissingProjects)
-	if err := a.repo.AddChanges(a.ChangeIDs); err != nil {
+	if err := a.repo.AddChanges(ctx, a.ChangeIDs); err != nil {
 		return fmt.Errorf("AddChanges failed: %v", err)
 	}
 
@@ -1539,7 +1473,7 @@ func (a *ABFS) setupWorkTreeRefs(ctx context.Context, dotGit bindcas.Dir, symRef
 	projectName := info.Project.Name
 	refs := []entities.ProjectRefHash{}
 	for _, ref := range []string{"refs/heads", "refs/tags"} {
-		ret, err := a.store.SearchRefs(info.Server, projectName, ref, 0)
+		ret, err := a.store.SearchRefs(ctx, info.Server, projectName, ref, 0)
 		if err != nil {
 			return err
 		}

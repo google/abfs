@@ -64,34 +64,37 @@ type casfs struct {
 	cacheman   *client.Client
 	mnt        filesystem.Mount
 
-	mountDetails    *binding.MountDetails
-	manifestServer  string
-	socket          string
-	cleanups        []func()
-	mountedCallback func()
-	http            *filesystem.HTTP
-	workspaces      *workspaces.Workspaces
-	wsLock          sync.Mutex
-	activeWS        *workspaces.ActiveWS
-	snapshotService *SnapshotService
+	mountDetails     *binding.MountDetails
+	manifestServer   string
+	socket           string
+	cleanups         []func()
+	mountedCallback  func()
+	http             *filesystem.HTTP
+	workspaces       *workspaces.Workspaces
+	wsLock           sync.Mutex
+	activeWS         *workspaces.ActiveWS
+	snapshotService  *SnapshotService
+	keepAliveTrigger chan struct{}
 }
 
 func NewCASFS(opt *CASFSMountOpts) *casfs {
 	return &casfs{
-		MountInfo:       opt.Info,
-		mountDetails:    opt.MountDetails,
-		mountPoint:      opt.MountPoint,
-		mnt:             factory.NewMount(opt.Type),
-		socket:          opt.Socket,
-		mountedCallback: opt.MountedCallback,
-		store:           opt.Store,
-		manifestServer:  opt.ManifestServer,
-		cacheman:        opt.Cacheman,
+		MountInfo:        opt.Info,
+		mountDetails:     opt.MountDetails,
+		mountPoint:       opt.MountPoint,
+		mnt:              factory.NewMount(opt.Type),
+		socket:           opt.Socket,
+		mountedCallback:  opt.MountedCallback,
+		store:            opt.Store,
+		manifestServer:   opt.ManifestServer,
+		cacheman:         opt.Cacheman,
+		keepAliveTrigger: make(chan struct{}, 1),
 	}
 }
 
-func (c *casfs) startCleanupWatch(ctx context.Context) {
+func (c *casfs) startCleanupWatch(ctx context.Context, ch chan struct{}) {
 	go func() {
+		defer close(ch)
 		<-ctx.Done()
 
 		log.Printf("Stopping...")
@@ -107,7 +110,10 @@ func (c *casfs) SetInitConfig(cfg *entities.FSConfig) {
 }
 
 func (c *casfs) Serve(ctx context.Context) error {
-	c.startCleanupWatch(ctx)
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	defer cancelServe()
+	cleanCh := make(chan struct{})
+	c.startCleanupWatch(serveCtx, cleanCh)
 
 	c.workspaces = workspaces.NewWorkspaces(c.store, c.cacheman)
 
@@ -122,7 +128,7 @@ func (c *casfs) Serve(ctx context.Context) error {
 		defer c.wsLock.Unlock()
 
 		if c.activeWS != nil {
-			c.activeWS.Stop()
+			c.activeWS.Stop(binding.WSMountInactiveReasonShutdown)
 		}
 	})
 
@@ -136,6 +142,7 @@ func (c *casfs) Serve(ctx context.Context) error {
 	http.HandleFunc("/", router.ServeHTTP)
 
 	router.HandleFunc("/git-repo/{workdir:.*}", c.handlePutGitRepo).Methods("PUT")
+	router.HandleFunc("/git-repo/{workdir:.*}", c.handleDeleteGitRepo).Methods("DELETE")
 	router.HandleFunc("/snapshot", c.handleGetSnapshot).Methods("GET")
 	router.HandleFunc("/snapshot", c.handlePutSnapshot).Methods("PUT")
 	router.HandleFunc("/ws", c.handleGetWorkspace).Methods("GET")
@@ -144,6 +151,7 @@ func (c *casfs) Serve(ctx context.Context) error {
 	router.PathPrefix("/mnt/").Handler(c.http.CreateRouter("/mnt"))
 	router.HandleFunc("/chroot/{path:.*}", c.handleChroot).Methods("POST")
 	router.HandleFunc("/provider-ping", c.handleProviderPing).Methods("POST")
+	router.HandleFunc("/keepalive-scan", c.handleTriggerKeepAliveScan).Methods("POST")
 
 	if c.socket != "" {
 		go func() {
@@ -158,8 +166,19 @@ func (c *casfs) Serve(ctx context.Context) error {
 	if err := c.putMountDetails(ctx); err != nil {
 		log.Printf("Failed to put mount-details: %s", err)
 	}
-	if err := c.store.PutObject(ctx, binding.EmptyIndexSnapObject.Hash, binding.EmptyIndexSnapObject.Encoded); err != nil {
+	if err := c.store.PutObject(ctx, binding.EmptyIndexSnapObject.Hash, binding.EmptyIndexSnapContent); err != nil {
 		log.Printf("Failed to put empty index snap: %s", err)
+	}
+
+	if !c.DisableKeepAliveScan {
+		keepAliveDone := make(chan struct{})
+		go func() {
+			defer close(keepAliveDone)
+			startKeepAliveScanWithGitRepos(serveCtx, c.mountPoint, c.cacheman, c.store, false, c.keepAliveTrigger, c.snapshotService.KeepAliveGitRepos)
+		}()
+		c.addCleanup(func() {
+			<-keepAliveDone
+		})
 	}
 
 	if c.mountedCallback != nil {
@@ -167,7 +186,25 @@ func (c *casfs) Serve(ctx context.Context) error {
 	}
 
 	fmt.Printf("Starting to serve read/write filesystem on %s\n", c.mountPoint)
-	return c.mnt.Serve()
+	err := c.mnt.Serve()
+	cancelServe()
+	<-cleanCh
+	return err
+}
+
+func (c *casfs) triggerKeepAliveScan() {
+	if c.DisableKeepAliveScan {
+		return
+	}
+	select {
+	case c.keepAliveTrigger <- struct{}{}:
+	default:
+	}
+}
+
+func (c *casfs) handleTriggerKeepAliveScan(w http.ResponseWriter, r *http.Request) {
+	c.triggerKeepAliveScan()
+	w.WriteHeader(http.StatusOK)
 }
 
 func (c *casfs) addCleanup(cleanup func()) {
@@ -291,10 +328,11 @@ func (c *casfs) handleChroot(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *casfs) putMountDetails(ctx context.Context) error {
-	if err := c.mountDetails.Encode(); err != nil {
+	encoded, err := c.mountDetails.EncodeBytes()
+	if err != nil {
 		return fmt.Errorf("failed to encode MountDetails: %w", err)
 	}
-	if err := c.store.PutObject(ctx, c.mountDetails.Hash, c.mountDetails.Encoded); err != nil {
+	if err := c.store.PutObject(ctx, c.mountDetails.Hash, encoded); err != nil {
 		return fmt.Errorf("failed to put MountDetails with hash %s: %w", c.mountDetails.Hash, err)
 	}
 
@@ -311,7 +349,7 @@ func (c *casfs) putMountDetails(ctx context.Context) error {
 	if !c.LocalOnly {
 		ref := fmt.Sprintf("refs/abfs/mount/%s/%d", c.mountDetails.MetaRefPrefix, c.mountDetails.StartTimestamp)
 		refs := []entities.RefHash{{Ref: ref, Hash: c.mountDetails.Hash}}
-		if err := c.store.PutRefs(c.manifestServer, entities.ABFSMetaProject, refs); err != nil {
+		if err := c.store.PutRefs(ctx, c.manifestServer, entities.ABFSMetaProject, refs); err != nil {
 			log.Printf("failed to update %s to %s: %s", ref, c.mountDetails.Hash, err)
 		}
 	}

@@ -26,6 +26,7 @@ import (
 
 type gitCmd struct {
 	*root.RootCmd
+	dir string
 }
 
 func NewCmd(rootCmd *root.RootCmd) *gitCmd {
@@ -43,6 +44,7 @@ func (c *gitCmd) Spec() cmd.CmdSpec {
 }
 
 func (c *gitCmd) RegisterFlags(fl *pflag.FlagSet) {
+	fl.StringVarP(&c.dir, "dir", "C", "", "target git repository directory")
 }
 
 func (c *gitCmd) subcommands() []cmd.ABFSCmd {

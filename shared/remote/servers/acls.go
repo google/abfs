@@ -171,7 +171,7 @@ func LoadAndSetACLs(ctx context.Context, prov remote.RemoteCloser, aclFilePath s
 
 	for _, a := range acls {
 		// Load existing acl ref if it exists.
-		hashes, err := store.GetRefs(a.Server, a.Project, []string{remote.ACLRef})
+		hashes, err := store.GetRefs(ctx, a.Server, a.Project, []string{remote.ACLRef})
 		var rootNode *node
 		if err == nil && len(hashes) > 0 && hashes[0] != entities.ZeroHash {
 			rootNode, err = loadTree(ctx, store, hashes[0])
@@ -207,7 +207,7 @@ func LoadAndSetACLs(ctx context.Context, prov remote.RemoteCloser, aclFilePath s
 			return fmt.Errorf("failed to write new ACL tree for %s/%s: %w", a.Server, a.Project, err)
 		}
 
-		if err := store.PutRefs(a.Server, a.Project, []entities.RefHash{
+		if err := store.PutRefs(ctx, a.Server, a.Project, []entities.RefHash{
 			{Ref: remote.ACLRef, Hash: newRootHash},
 		}); err != nil {
 			return fmt.Errorf("failed to put ACL ref for %s/%s: %w", a.Server, a.Project, err)

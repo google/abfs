@@ -41,6 +41,7 @@ import (
 	"github.com/google/abfs/shared/cmd"
 	"github.com/google/abfs/shared/cmd/args"
 	"github.com/google/abfs/shared/cmd/clierr"
+	"github.com/google/abfs/shared/cmd/optflags"
 	"github.com/google/abfs/shared/cmd/root"
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/instance"
@@ -86,10 +87,11 @@ type mountCmd struct {
 	fallbackToGit          bool
 	tmpWS                  bool
 	ws                     string
-	smartSync              bool
+	smartSync              *bool
 	smartTag               string
 	manifestServerUsername string
 	manifestServerPassword string
+	noSync                 bool
 }
 
 func NewCmd(rootCmd *root.RootCmd) *mountCmd {
@@ -129,10 +131,16 @@ func (c *mountCmd) RegisterFlags(fl *pflag.FlagSet) {
 	fl.StringVar(&c.localManDir, "local-manifest-dir", "", "The dir storing local manifest ")
 	fl.StringVar(&c.ws, "ws", "", "The name of the new workspace")
 	fl.BoolVar(&c.tmpWS, "tmp-ws", false, "Use a temporary workspace")
-	fl.BoolVarP(&c.smartSync, "smart-sync", "s", false, "Sync to a known good revision as specified by the manifest server")
+	optflags.OptBool(fl, &c.smartSync, "smart-sync", "s", "Sync to a known good revision as specified by the manifest server")
+	optflags.OptBoolNegated(fl, &c.smartSync, "no-smart-sync", "", "Disable smart sync and sync to ToT instead")
+	optflags.OptBoolNegated(fl, &c.smartSync, "head", "", "Alias for --no-smart-sync")
 	fl.StringVarP(&c.smartTag, "smart-tag", "t", "", "Sync to a tag as specified by the manifest server")
 	fl.StringVar(&c.manifestServerUsername, "manifest-server-username", "", "Username to authenticate with the manifest server")
 	fl.StringVar(&c.manifestServerPassword, "manifest-server-password", "", "Password to authenticate with the manifest server")
+	fl.BoolVar(&c.noSync, "no-sync", false, "Skip initial repo sync (only supported when repo.native-repo-integration is enabled)")
+	if err := fl.MarkHidden("no-sync"); err != nil {
+		panic(err)
+	}
 }
 
 func (c *mountCmd) newMountDetails() (*binding.MountDetails, error) {
@@ -175,14 +183,22 @@ func (c *mountCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 		return list()
 	}
 
+	c.mountPoint = args.EnsureSingleArg(fl)
+	c.mountPoint = instance.AbsPath(c.mountPoint)
+
+	if c.noSync && !c.Config.RepoNativeRepoIntegration {
+		return clierr.CLIErr("--no-sync is only supported when repo.native-repo-integration is enabled")
+	}
+
+	if err := bindcas.CheckMaxMounts(c.Config); err != nil {
+		return err
+	}
+
 	if !c.skipHealthCheck {
 		if err := doctor.PreflightCheck(c.Instance); err != nil {
 			return err
 		}
 	}
-
-	c.mountPoint = args.EnsureSingleArg(fl)
-	c.mountPoint = instance.AbsPath(c.mountPoint)
 
 	if c.manFile != "" {
 		absPath, err := filepath.Abs(c.manFile)
@@ -208,6 +224,9 @@ func (c *mountCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 
 	if c.Config.ForceWorkspaces || c.ws != "" || c.tmpWS {
 		return c.workspaceMount(ctx)
+	}
+	if c.noSync {
+		return clierr.CLIErr("--no-sync is only supported with workspace mount when repo.native-repo-integration is enabled")
 	}
 
 	if err := c.modeMatchingCheck(); err != nil {
@@ -238,12 +257,22 @@ func (c *mountCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 	return err
 }
 
-func (c *mountCmd) workspaceMount(ctx context.Context) error {
-	mountRepoCmd := ws.NewMountRepoCmd(c.RootCmd, ws.MountRepoOpts{
+func (c *mountCmd) effectiveBranch() string {
+	if c.manBranch != "" {
+		return c.manBranch
+	}
+	if c.ConfigProvider != nil && c.Config != nil && c.Config.ManifestBranch != "" {
+		return c.Config.ManifestBranch
+	}
+	return ws.DefaultBranch
+}
+
+func (c *mountCmd) workspaceMountOpts() ws.MountRepoOpts {
+	return ws.MountRepoOpts{
 		WSName:                 c.ws,
 		TempWS:                 c.tmpWS,
 		MountPoint:             c.mountPoint,
-		Branch:                 c.manBranch,
+		Branch:                 c.effectiveBranch(),
 		ManifestHash:           entities.NewHash(c.manFileHash),
 		ManifestFile:           c.manFile,
 		Groups:                 c.groups,
@@ -255,7 +284,12 @@ func (c *mountCmd) workspaceMount(ctx context.Context) error {
 		ManifestServerPassword: c.manifestServerPassword,
 		IsSnapshot:             c.isSnapshot,
 		FallbackToGit:          c.fallbackToGit,
-	})
+		NoSync:                 c.noSync,
+	}
+}
+
+func (c *mountCmd) workspaceMount(ctx context.Context) error {
+	mountRepoCmd := ws.NewMountRepoCmd(c.RootCmd, c.workspaceMountOpts())
 	mountRepoCmd.ConfigProvider = c.ConfigProvider
 	mountRepoCmd.StoreProvider = c.StoreProvider
 	mountRepoCmd.CachemanProvider = c.CachemanProvider
@@ -320,11 +354,12 @@ func (c *mountCmd) runForeground(ctx context.Context) (retErr error) {
 
 	info := abfs.ABFSInfo{
 		MountInfo: filesystem.MountInfo{
-			CacheDir:       c.Config.CacheDir,
-			LocalOnly:      c.Config.LocalOnly,
-			FetchTimeout:   c.Config.FetchTimeout,
-			PartialClone:   c.Config.PartialClone,
-			RemoteReadOnly: c.Config.RemoteReadOnly,
+			CacheDir:             c.Config.CacheDir,
+			LocalOnly:            c.Config.LocalOnly,
+			FetchTimeout:         c.Config.FetchTimeout,
+			PartialClone:         c.Config.PartialClone,
+			RemoteReadOnly:       c.Config.RemoteReadOnly,
+			DisableKeepAliveScan: c.Config.DisableKeepAliveScan,
 		},
 		MountPoint:   c.mountPoint,
 		MountDetails: details,
@@ -342,7 +377,7 @@ func (c *mountCmd) runForeground(ctx context.Context) (retErr error) {
 		ManifestFile:        c.manFile,
 		ManifestProjectName: c.Config.ManifestProjectName,
 		ManifestFileHash:    c.manFileHash,
-		ManifestBranch:      c.manBranch,
+		ManifestBranch:      c.effectiveBranch(),
 		ManifestBranchFile:  c.manBranchFile,
 		LocalManifestDir:    c.localManDir,
 		ManifestBytes:       manifestBytes(c.revision),
@@ -390,22 +425,8 @@ func (c *mountCmd) modeMatchingCheck() error {
 	return nil
 }
 
-func mountPointsForType(mntType string) ([]string, error) {
-	cmd := exec.Command("findmnt", "-t", mntType, "-n", "-o", "TARGET")
-	b, err := cmd.Output()
-	if err != nil {
-		return nil, err
-	}
-	// strings.Split can return a slice of size 1 with [0] being empty
-	s := strings.TrimSpace(string(b))
-	if s == "" {
-		return []string{}, err
-	}
-	return strings.Split(strings.TrimSpace(string(b)), "\n"), nil
-}
-
 func list() error {
-	casfsMounts, err := mountPointsForType("casfs")
+	casfsMounts, err := bindcas.MountPointsForType("casfs")
 	if err != nil {
 		return err
 	}

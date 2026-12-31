@@ -35,6 +35,11 @@ func init() {
 	})
 }
 
+func (e *DeepTreeRequest) EncodeBytes() ([]byte, error) {
+	e.Hash = Hash{}
+	return ObjectJSONEncodeBytes(e, ObjectTypeDeepTreeRequest)
+}
+
 func (e *DeepTreeRequest) Encode() error {
 	return ObjectJSONEncode(e, ObjectTypeDeepTreeRequest)
 }

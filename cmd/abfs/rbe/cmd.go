@@ -34,6 +34,7 @@ import (
 	"github.com/google/abfs/shared/cmd/root"
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/hashpath"
+	"github.com/google/abfs/shared/rbe"
 	"github.com/google/abfs/store"
 )
 
@@ -98,11 +99,11 @@ func (c *rbeCmd) readRBEObject(ctx context.Context, d digest.Digest) ([]byte, er
 
 	if c.rbeClient == nil {
 		var err error
-		c.rbeClient, err = rc.NewClient(ctx, c.Config.RBEInstance, rc.DialParams{
-			Service:               c.Config.RBERemote,
-			NoSecurity:            false,
-			UseApplicationDefault: true,
-		}, rc.RPCTimeouts{
+		c.rbeClient, err = rc.NewClient(ctx, c.Config.RBEInstance, rbe.DialParams(
+			c.Config.RBERemote,
+			c.Config.RBECredHelper,
+			c.Config.RBECredHelperArgs,
+		), rc.RPCTimeouts{
 			"GetTree":          15 * time.Minute,
 			"BatchReadBlobs":   5 * time.Minute,
 			"BatchUpdateBlobs": 5 * time.Minute,
@@ -292,7 +293,7 @@ func isValidDirectory(dir *re.Directory) bool {
 
 func digestToAddr(dg digest.Digest) string {
 	if len(dg.Hash) == entities.HashHexSize {
-		return fmt.Sprintf("%s", dg.Hash)
+		return dg.Hash
 	}
 	return fmt.Sprintf("%s/%d", dg.Hash, dg.Size)
 }

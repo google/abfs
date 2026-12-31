@@ -52,6 +52,9 @@ func (c *CompressingProvider) GetObject(ctx context.Context, key Hash) (ContentR
 func (c *CompressingProvider) PutObject(ctx context.Context, key Hash, reader ContentReadCloser) (retErr error) {
 	r, err := EncodeToZStd(reader)
 	if err != nil {
+		if reader != nil {
+			_ = reader.Close()
+		}
 		return err
 	}
 

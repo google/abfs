@@ -44,9 +44,11 @@ type cleanCmd struct {
 	cleanBlobs   bool
 	cleanMap     bool
 	cleanObjects bool
+	cleanAris    bool
 	cleanTmp     bool
 	cleanLogs    bool
 	cleanIndex   bool
+	cleanRefs    bool
 	all          bool
 	force        bool
 	background   bool
@@ -62,7 +64,7 @@ func NewCleanCmd(c *cachemanCmd) *cleanCmd {
 func (c *cleanCmd) Spec() cmd.CmdSpec {
 	return cmd.CmdSpec{
 		Name:  "clean",
-		Usage: "[-j N] [-a] [-bg] [-b] [-f] [-m] [-o] [-t] [--hash SHA]...",
+		Usage: "[-j N] [-a] [-bg] [-b] [-f] [-m] [-o] [-t] [--aris] [--hash SHA]...",
 		Desc:  `Cleans on-disk cache for ABFS.`,
 	}
 }
@@ -72,8 +74,10 @@ func (c *cleanCmd) RegisterFlags(fl *pflag.FlagSet) {
 	fl.BoolVarP(&c.cleanBlobs, "blobs", "b", false, "Clean the blobs directory")
 	fl.BoolVarP(&c.cleanMap, "map", "m", false, "Clean the map directory")
 	fl.BoolVarP(&c.cleanObjects, "objects", "o", false, "Clean the objects directory")
+	fl.BoolVar(&c.cleanAris, "aris", false, "Clean the aris directory")
 	fl.BoolVarP(&c.cleanTmp, "tmp", "t", false, "Clean the tmp directory")
 	fl.BoolVarP(&c.cleanLogs, "logs", "l", false, "Clean the logs directory")
+	fl.BoolVar(&c.cleanRefs, "refs", false, "Clean the refs directory")
 	fl.BoolVarP(&c.all, "all", "a", false, "Clean entire cache")
 	fl.BoolVarP(&c.force, "force", "f", false, "Force without confirmation")
 	fl.BoolVar(&c.background, "bg", false, "Run in the background")
@@ -127,11 +131,12 @@ func (c *cleanCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 		return c.cleanAll(ctx)
 	}
 
-	// Blobs, Objects, and individual hashes need to be handled by cacheman
+	// Blobs, Objects, Aris, and individual hashes need to be handled by cacheman
 	// to keep index consistent.
 	cleanReq := protocol.CleanReq{
 		Blobs:   c.cleanBlobs,
 		Objects: c.cleanObjects,
+		Aris:    c.cleanAris,
 		Hashes:  c.hashes,
 	}
 	if err := c.sendCleanReq(ctx, cleanReq); err != nil {
@@ -141,6 +146,7 @@ func (c *cleanCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 	// Handle other types locally.
 	c.cleanBlobs = false
 	c.cleanObjects = false
+	c.cleanAris = false
 	c.hashes = nil
 	return c.run(ctx)
 }
@@ -210,9 +216,11 @@ func (c *cleanCmd) cleanAll(ctx context.Context) error {
 	c.cleanBlobs = true
 	c.cleanMap = true
 	c.cleanObjects = true
+	c.cleanAris = true
 	c.cleanTmp = true
 	c.cleanLogs = true
 	c.cleanIndex = true
+	c.cleanRefs = true
 
 	return c.run(ctx)
 }
@@ -247,6 +255,7 @@ func (c *cleanCmd) run(ctx context.Context) error {
 		c.remove(filepath.Join(cacheDir, "map", postfix))
 		c.remove(filepath.Join(cacheDir, "blobs", postfix))
 		c.remove(filepath.Join(cacheDir, "objects", postfix))
+		c.remove(filepath.Join(cacheDir, "aris", postfix))
 	}
 
 	if c.cleanBlobs {
@@ -259,6 +268,10 @@ func (c *cleanCmd) run(ctx context.Context) error {
 
 	if c.cleanObjects {
 		c.cleanDir(ctx, filepath.Join(cacheDir, "objects"))
+	}
+
+	if c.cleanAris {
+		c.cleanDir(ctx, filepath.Join(cacheDir, "aris"))
 	}
 
 	if c.cleanLogs {
@@ -274,6 +287,10 @@ func (c *cleanCmd) run(ctx context.Context) error {
 
 	if c.cleanIndex {
 		c.cleanDir(ctx, filepath.Join(cacheDir, "index"))
+	}
+
+	if c.cleanRefs {
+		c.cleanDir(ctx, filepath.Join(cacheDir, "refs"))
 	}
 
 	close(c.toRemove)

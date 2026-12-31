@@ -44,6 +44,7 @@ var ErrIncompatibleExisting = errors.New("existing cache is not compatible with 
 
 type RefStore interface {
 	Put(server string, project string, refs []entities.RefHash) error
+	Xchg(server string, project string, refs []entities.RefXchg) error
 	Get(server string, project string, refs []string) ([]entities.Hash, error)
 	Search(server string, project string, refPrefix string) ([]entities.ProjectRefHash, error)
 	Close() error
@@ -499,7 +500,7 @@ func (c *LocalCache) makeTreeMeta(ctx context.Context, content []byte) ([]byte, 
 	meta := make([]byte, 8*len(entries))
 	for i, ent := range entries {
 		size := int64(0)
-		// there might be invalid git mode 100744, so we couldn't use IsFile() to check
+		// b/314698435: there might be invalid git mode 100744, so we couldn't use IsFile() to check
 		if ent.Mode != entities.FileModeDir && ent.Mode != entities.FileModeSubmodule {
 			hdr, err := c.ObjectHeader(ctx, ent.Hash)
 			if err != nil {
@@ -591,7 +592,10 @@ func (c *LocalCache) RemoveMeta(ctx context.Context, key entities.Hash, meta str
 }
 
 // GetRefs implements entities.CASStore.
-func (c *LocalCache) GetRefs(server string, project string, refs []string) ([]entities.Hash, error) {
+func (c *LocalCache) GetRefs(ctx context.Context, server string, project string, refs []string) ([]entities.Hash, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if c.refStore == nil {
 		return nil, errors.New("no ref-store is set")
 	}
@@ -599,15 +603,43 @@ func (c *LocalCache) GetRefs(server string, project string, refs []string) ([]en
 }
 
 // PutRefs implements entities.CASStore.
-func (c *LocalCache) PutRefs(server string, project string, refs []entities.RefHash) error {
+func (c *LocalCache) PutRefs(ctx context.Context, server string, project string, refs []entities.RefHash) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if c.refStore == nil {
 		return errors.New("no ref-store is set")
 	}
 	return c.refStore.Put(server, project, refs)
 }
 
+// XchgRef implements entities.CASStore.
+func (c *LocalCache) XchgRef(ctx context.Context, server string, project string, ref string, desired entities.Hash, current entities.Hash) error {
+	return c.XchgRefs(ctx, server, project, []entities.RefXchg{
+		{
+			Ref:     ref,
+			Current: current,
+			Desired: desired,
+		},
+	})
+}
+
+// XchgRefs implements entities.CASStore.
+func (c *LocalCache) XchgRefs(ctx context.Context, server string, project string, refs []entities.RefXchg) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.refStore == nil {
+		return errors.New("no ref-store is set")
+	}
+	return c.refStore.Xchg(server, project, refs)
+}
+
 // SearchRefs implements entities.CASStore.
-func (c *LocalCache) SearchRefs(server string, project string, refPrefix string) ([]entities.ProjectRefHash, error) {
+func (c *LocalCache) SearchRefs(ctx context.Context, server string, project string, refPrefix string) ([]entities.ProjectRefHash, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if c.refStore == nil {
 		return nil, errors.New("no ref-store is set")
 	}

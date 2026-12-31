@@ -1,4 +1,4 @@
-# Copyright 2026 Google LLC
+# Copyright 2023 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -17,16 +17,29 @@ ifeq ($(DESTDIR), )
 
 # If it's not set, then we'll respect golang's behavior.
 # Go installs will go into GOBIN if defined, otherwise GOPATH/bin.
-DESTDIR := $(shell go env GOBIN)
+# Strip any trailing /abfs-<ver>/bin in case GOBIN was exported by a parent make invocation.
+DESTDIR := $(shell go env GOBIN | sed -E 's|/abfs-[^/]+/bin$$||')
 ifeq ($(DESTDIR), )
 DESTDIR := $(shell go env GOPATH)/bin
 endif
 
-else
-
-# If DESTDIR was configured by a caller, we must set GOBIN there for
-# 'go install'.
-export GOBIN := $(DESTDIR)
-
 endif #ifeq ($(DESTDIR), )
+
+# BINDIR is where the top-level dispatcher (abfs and ninjago symlink) is installed.
+# LIBDIR is the parent directory where versioned abfs-<major.minor>/bin directories live.
+ifeq ($(LIBDIR), )
+ifeq ($(BINDIR), )
+BINDIR := $(DESTDIR)
+endif
+LIBDIR := $(BINDIR)
+endif
+
+ifeq ($(LIB_PARENT_DIR), )
+LIB_PARENT_DIR := $(LIBDIR)
+endif
+
+override DESTDIR := $(LIBDIR)/abfs-$(MAJOR_MINOR_VER)/bin
+override GOBIN := $(DESTDIR)
+export GOBIN
+
 

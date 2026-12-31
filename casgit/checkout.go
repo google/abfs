@@ -30,11 +30,9 @@ import (
 
 	"github.com/google/abfs/binding"
 	"github.com/google/abfs/filesystem/dirsync"
-	"github.com/google/abfs/maps"
 	"github.com/google/abfs/shared/bindcas"
 	"github.com/google/abfs/shared/cmd/clierr"
 	"github.com/google/abfs/shared/entities"
-	"github.com/google/abfs/shared/objects/gitobjects"
 )
 
 type CheckoutOptions struct {
@@ -73,6 +71,7 @@ type CheckoutOptions struct {
 	NoRecurseSubmodules    bool
 	IgnoreSkipWorktreeBits bool
 	IgnoreOtherWorktrees   bool
+	NoRefUpdate            bool
 
 	GitDir    string
 	ObjectDir string
@@ -264,7 +263,7 @@ func (c *GitCheckout) switchTarget(ctx context.Context) error {
 		c.detached = false
 	}
 
-	if c.branchToCreate != "" {
+	if c.branchToCreate != "" && !c.NoRefUpdate {
 		if err := c.createBranch(); err != nil {
 			return err
 		}
@@ -273,25 +272,33 @@ func (c *GitCheckout) switchTarget(ctx context.Context) error {
 		}
 	}
 
-	if err := c.applyTreeToWorkdir(ctx, c.targetTree); err != nil {
-		return err
+	if c.headHash.IsZero() && c.isWorkDirEmpty() {
+		if _, err := c.initWorktree(ctx, c.absWorkTree, c.targetTree); err != nil {
+			return err
+		}
+	} else {
+		if err := c.applyTreeToWorkdir(ctx, c.targetTree); err != nil {
+			return err
+		}
+
+		if err := c.writeIndex(ctx, c.targetTree); err != nil {
+			return err
+		}
 	}
 
 	if err := c.casgit.client.LoadTreeDigestMap(ctx, c.targetTree); err != nil {
 		log.Printf("cannot load digest map for checkout (tree=%s): %v", c.targetTree, err)
 	}
-
-	if err := c.writeIndex(ctx, c.targetTree); err != nil {
-		return err
-	}
-	if err := c.updateHEAD(); err != nil {
-		return err
-	}
-	if err := c.writeOrigHead(); err != nil {
-		return err
+	if !c.NoRefUpdate {
+		if err := c.updateHEAD(); err != nil {
+			return err
+		}
+		if err := c.writeOrigHead(); err != nil {
+			return err
+		}
 	}
 
-	if !c.Quiet {
+	if !c.Quiet && !c.NoRefUpdate {
 		c.printSwitchMessage(refName, isBranch)
 	}
 	return nil
@@ -323,14 +330,16 @@ func (c *GitCheckout) checkoutOrphan(ctx context.Context, target string) error {
 		_ = os.Remove(path.Join(c.GitDir, "index"))
 	}
 
-	if err := WriteFileAtomic(path.Join(c.GitDir, "HEAD"), []byte("ref: "+c.headRef+"\n"), 0644); err != nil {
-		return err
-	}
-	if err := c.writeOrigHead(); err != nil {
-		return err
-	}
-	if !c.Quiet {
-		fmt.Printf("Switched to a new branch '%s'\n", c.branchToCreate)
+	if !c.NoRefUpdate {
+		if err := WriteFileAtomic(path.Join(c.GitDir, "HEAD"), []byte("ref: "+c.headRef+"\n"), 0644); err != nil {
+			return err
+		}
+		if err := c.writeOrigHead(); err != nil {
+			return err
+		}
+		if !c.Quiet {
+			fmt.Printf("Switched to a new branch '%s'\n", c.branchToCreate)
+		}
 	}
 	return nil
 }
@@ -415,6 +424,14 @@ func (c *GitCheckout) setupTracking(sourceRef string, isBranch bool) error {
 	return nil
 }
 
+func (c *GitCheckout) isWorkDirEmpty() bool {
+	if c.casgit.casfs == nil {
+		return false
+	}
+	hash, err := c.casgit.casfs.Hash(c.workDir)
+	return err == nil && hash == entities.EmptyDirHash
+}
+
 func (c *GitCheckout) applyTreeToWorkdir(ctx context.Context, treeHash entities.Hash) error {
 	newDiff, err := c.DiffHeadTree(ctx, treeHash)
 	if err != nil {
@@ -449,13 +466,9 @@ func (c *GitCheckout) applyTreeToWorkdir(ctx context.Context, treeHash entities.
 }
 
 func (c *GitCheckout) writeIndex(ctx context.Context, treeHash entities.Hash) error {
-	mapObj, err := maps.Map(ctx, binding.NewDeepTreeRequest(treeHash, c.casgit.store))
+	deepTree, err := binding.DeepTreeForTree(ctx, treeHash, c.casgit.store)
 	if err != nil {
 		return err
-	}
-	deepTree, ok := mapObj.(*gitobjects.DeepTreeObject)
-	if !ok {
-		return fmt.Errorf("expected DeepTreeObject from tree %s", treeHash)
 	}
 	return c.casgit.WriteIndexFromDeepTree(c.absWorkTree, deepTree, path.Join(c.GitDir, "index"))
 }

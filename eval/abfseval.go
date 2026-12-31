@@ -434,10 +434,11 @@ func (e *Evaluator) Eval(ctx context.Context, h entities.Hash, patchHashes []ent
 	})
 
 	if opt.WriteEvalResponse {
-		if err := resp.Encode(); err != nil {
+		encoded, err := resp.EncodeBytes()
+		if err != nil {
 			return nil, job, fmt.Errorf("cannot encode the response: %w", err)
 		}
-		if err := e.store.PutObject(ctx, resp.Hash, resp.Encoded); err != nil {
+		if err := e.store.PutObject(ctx, resp.Hash, encoded); err != nil {
 			return nil, job, fmt.Errorf("cannot store the response in the store: %w", err)
 		}
 		if opt.StoreMapResult && resp.ExitCode == 0 {

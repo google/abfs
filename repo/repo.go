@@ -201,7 +201,7 @@ func (r *Repo) ManifestFromBranch(ctx context.Context, branch, manifestProjectNa
 		err     error
 	)
 	for _, ref := range searchPaths {
-		refHash, err = r.store.SearchRefs(r.manifestServer, manifestProjectName, ref, 0)
+		refHash, err = r.store.SearchRefs(ctx, r.manifestServer, manifestProjectName, ref, 0)
 		if err != nil {
 			return fmt.Errorf("failed to resolve manifest %s: %w", ref, err)
 		}
@@ -379,7 +379,7 @@ func (r *Repo) setManifest(ctx context.Context, man *manifest.Manifest) error {
 	for rev := range toResolve {
 		for url := range toResolve[rev] {
 			for _, ref := range resolutionOrder(rev) {
-				if err := r.updateRefs(url, ref, refs); err != nil {
+				if err := r.updateRefs(ctx, url, ref, refs); err != nil {
 					return err
 				}
 			}
@@ -460,8 +460,8 @@ func resolutionOrder(rev string) []string {
 	return []string{rev, "refs/tags/" + rev, "refs/heads/" + rev}
 }
 
-func (r *Repo) updateRefs(url, ref string, refs projectMap) error {
-	results, err := r.store.SearchRefs(url, "", ref, 0)
+func (r *Repo) updateRefs(ctx context.Context, url, ref string, refs projectMap) error {
+	results, err := r.store.SearchRefs(ctx, url, "", ref, 0)
 	if err != nil {
 		return fmt.Errorf("failed to SearchRefs for url: %q and ref: %q err: %w", url, ref, err)
 	}
@@ -481,10 +481,10 @@ func (r *Repo) updateRefs(url, ref string, refs projectMap) error {
 	return nil
 }
 
-func (r *Repo) AddChanges(changeIDs []string) error {
+func (r *Repo) AddChanges(ctx context.Context, changeIDs []string) error {
 	for _, id := range changeIDs {
 		ref := fmt.Sprintf("refs/changes/%s/%s", id[len(id)-2:], id)
-		refHash, err := r.store.SearchRefs(r.manifestServer, "", ref, 0)
+		refHash, err := r.store.SearchRefs(ctx, r.manifestServer, "", ref, 0)
 		if err != nil {
 			return fmt.Errorf("cannot find ref %s: %w", ref, err)
 		}

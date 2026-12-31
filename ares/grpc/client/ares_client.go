@@ -94,6 +94,7 @@ func NewARESClientWithOptions(o *ARESClientOpts) (*ARESClient, error) {
 		BytesStatHandler: c,
 		ClientVersion:    clientVersion,
 		ServerMinVersion: serverMinVersion,
+		AuthType:         o.AuthInfo.Type,
 		TokenSource:      tokenSource,
 		RootCAFile:       o.AuthInfo.RootCAFile,
 		RetryPolicy:      retryPolicy,

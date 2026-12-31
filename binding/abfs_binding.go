@@ -23,10 +23,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/google/abfs/shared/cacheman/client"
 	"github.com/google/abfs/shared/entities"
@@ -42,9 +45,15 @@ type (
 )
 
 var (
-	ObjectJSONEncode = objects.ObjectJSONEncode
-	ObjectJSONDecode = objects.ObjectJSONDecode
+	ObjectJSONHash        = objects.ObjectJSONHash
+	ObjectJSONEncodeBytes = objects.ObjectJSONEncodeBytes
+	ObjectJSONDecode      = objects.ObjectJSONDecode
 )
+
+// Deprecated: Use ObjectJSONEncodeBytes or ObjectJSONHash instead so serialized bytes are not retained on o.Base().Encoded.
+func ObjectJSONEncode(o objects.JSONObject, magic ObjectType) error {
+	return objects.ObjectJSONEncode(o, magic)
+}
 
 const (
 	// The http://localhost prefix is required for routing purposes. It will
@@ -59,11 +68,15 @@ const (
 	gitRepoURL             = "http://localhost/git-repo/"
 	wsURL                  = "http://localhost/ws"
 	providerPingURL        = "http://localhost/provider-ping"
+	keepAliveScanURL       = "http://localhost/keepalive-scan"
 	loadTreeDigestMapURL   = "http://localhost/mnt/load-tree-digest-map"
 	addDigestMapEntriesURL = "http://localhost/mnt/add-digest-map-entries"
 
 	CtrlDir    = ".ctrl"
 	TapCtrlDir = "tap"
+
+	// Non-abstract AF_UNIX paths require room for a trailing NUL byte in sun_path.
+	maxUnixSocketPathLen = len(unix.RawSockaddrUnix{}.Path) - 1
 )
 
 type MatchError struct {
@@ -120,36 +133,81 @@ func FindRootForSocket(root, socketName string) (string, error) {
 	return "", entities.NotExistErrf("error reading the expected unix domain socket %q starting from %q", socketName, root)
 }
 
+func (c *Client) SetTimeout(timeout time.Duration) {
+	c.cli.Timeout = timeout
+}
+
+func dialUnixSocket(ctx context.Context, sockPath string) (net.Conn, error) {
+	var d net.Dialer
+	if len(sockPath) <= maxUnixSocketPathLen {
+		return d.DialContext(ctx, "unix", sockPath)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var (
+		fd  int
+		err error
+	)
+	for {
+		fd, err = unix.Open(sockPath, unix.O_PATH|unix.O_CLOEXEC, 0)
+		if !errors.Is(err, unix.EINTR) {
+			break
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open unix socket %q: %w", sockPath, err)
+	}
+	defer func() { _ = unix.Close(fd) }()
+
+	conn, err := d.DialContext(ctx, "unix", fmt.Sprintf("/proc/self/fd/%d", fd))
+	if err != nil {
+		return nil, fmt.Errorf("dial unix %s: %w", sockPath, err)
+	}
+	return conn, nil
+}
+
 func NewClient(rootDir, socketName string, cacheDir string, localOnly bool, fetchTimeout time.Duration) (*Client, error) {
 	root, err := FindRootForSocket(rootDir, socketName)
 	if err != nil {
 		return nil, err
 	}
 
+	sockPath := filepath.Join(root, socketName)
 	cli := http.Client{
 		Transport: &http.Transport{
-			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
-				return net.Dial("unix", filepath.Join(root, socketName))
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return dialUnixSocket(ctx, sockPath)
 			},
 		},
 	}
 
-	store, err := store.NewCASStore(cacheDir, localOnly, fetchTimeout)
-	if err != nil {
-		return nil, err
+	c := &Client{
+		cli:      cli,
+		root:     root,
+		cacheDir: cacheDir,
 	}
 
-	return &Client{
-		cli:         cli,
-		root:        root,
-		store:       store,
-		cacheDir:    cacheDir,
-		cacheClient: store.CachemanClient(),
-	}, nil
+	if cacheDir != "" {
+		store, err := store.NewCASStore(cacheDir, localOnly, fetchTimeout)
+		if err != nil {
+			return nil, err
+		}
+		c.store = store
+		c.cacheClient = store.CachemanClient()
+	}
+
+	return c, nil
 }
 
 func (c *Client) Close() error {
-	return c.store.Close()
+	if c.store != nil {
+		return c.store.Close()
+	}
+	return nil
 }
 
 func (c *Client) Store() entities.CASStore {
@@ -159,10 +217,11 @@ func StoreEnvVars(store entities.CASStore, envVars map[string]string) (Hash, err
 	o := &EnvVars{
 		Vars: envVars,
 	}
-	if err := o.Encode(); err != nil {
+	encoded, err := o.EncodeBytes()
+	if err != nil {
 		return Hash{}, err
 	}
-	if err := store.WriteObject(context.Background(), o.Hash, bytes.NewBuffer(o.Encoded)); err != nil {
+	if err := store.WriteObject(context.Background(), o.Hash, bytes.NewBuffer(encoded)); err != nil {
 		return Hash{}, err
 	}
 	return o.Hash, nil
@@ -368,27 +427,28 @@ type GitRepo struct {
 	HeadTreeHash entities.Hash
 }
 
-func (c *Client) AddGitRepo(workDir, gitDir, objectsDir string, treeHash entities.Hash) error {
-	cleanPath := func(p string) (string, error) {
-		p = filepath.Clean(p)
-		if p, ok := strings.CutPrefix(p, c.root+"/"); ok {
-			return p, nil
-		}
-		if filepath.IsAbs(p) {
-			return "", fmt.Errorf("path %q is outside of the root %q", p, c.root)
-		}
+func (c *Client) cleanPath(p string) (string, error) {
+	p = filepath.Clean(p)
+	if p, ok := strings.CutPrefix(p, c.root+"/"); ok {
 		return p, nil
 	}
+	if filepath.IsAbs(p) {
+		return "", fmt.Errorf("path %q is outside of the root %q", p, c.root)
+	}
+	return p, nil
+}
+
+func (c *Client) AddGitRepo(workDir, gitDir, objectsDir string, treeHash entities.Hash) error {
 	var err error
-	workDir, err = cleanPath(workDir)
+	workDir, err = c.cleanPath(workDir)
 	if err != nil {
 		return err
 	}
-	gitDir, err = cleanPath(gitDir)
+	gitDir, err = c.cleanPath(gitDir)
 	if err != nil {
 		return err
 	}
-	objectsDir, err = cleanPath(objectsDir)
+	objectsDir, err = c.cleanPath(objectsDir)
 	if err != nil {
 		return err
 	}
@@ -415,6 +475,30 @@ func (c *Client) AddGitRepo(workDir, gitDir, objectsDir string, treeHash entitie
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("failed to add git-repo: %s", string(body))
+	}
+
+	return nil
+}
+
+func (c *Client) RemoveGitRepo(workDir string) error {
+	workDir, err := c.cleanPath(workDir)
+	if err != nil {
+		return err
+	}
+
+	req, err := http.NewRequest(http.MethodDelete, gitRepoURL+workDir, nil)
+	if err != nil {
+		return err
+	}
+
+	resp, err := c.cli.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("failed to remove git-repo: %s", string(body))
 	}
 
 	return nil
@@ -491,7 +575,15 @@ type PutWSRequest struct {
 }
 
 func (c *Client) RemoveWS() error {
-	req, err := http.NewRequest(http.MethodDelete, wsURL, nil)
+	return c.RemoveWSWithReason(context.Background(), WSMountInactiveReasonDetach)
+}
+
+func (c *Client) RemoveWSWithReason(ctx context.Context, reason WSMountInactiveReason) error {
+	targetURL := wsURL
+	if reason != "" {
+		targetURL = wsURL + "?reason=" + url.QueryEscape(string(reason))
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, targetURL, nil)
 	if err != nil {
 		return err
 	}
@@ -559,6 +651,20 @@ func (c *Client) ProviderPing() error {
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("failed to ping provider: %d %s %s", resp.StatusCode, resp.Status, string(body))
+	}
+	return nil
+}
+
+func (c *Client) TriggerKeepAliveScan() error {
+	resp, err := c.cli.Post(keepAliveScanURL, "application/json", nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("failed to trigger keep-alive scan: %d %s %s", resp.StatusCode, resp.Status, string(body))
 	}
 	return nil
 }

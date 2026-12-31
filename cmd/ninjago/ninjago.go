@@ -18,7 +18,7 @@ import (
 	"log"
 	"os"
 
-	ninjago "github.com/google/ninja-go"
+	"github.com/google/ninja-go"
 
 	abfsninjago "github.com/google/abfs/ninjago"
 )

@@ -16,12 +16,6 @@ package cmd
 
 import (
 	"errors"
-	"fmt"
-	"log"
-	"os"
-	"strconv"
-	"strings"
-	"syscall"
 
 	"github.com/google/abfs/binding"
 	cachemanclient "github.com/google/abfs/shared/cacheman/client"
@@ -107,90 +101,6 @@ type CachemanProvider struct {
 	Cacheman *cachemanclient.Client
 }
 
-func ensureSameCachemanExecutable(inst *instance.Instance) error {
-	if os.Getenv("ABFS_SKIP_CACHEMAN_VERIFY") == "1" {
-		return nil
-	}
-
-	myExe, err := os.Executable()
-	if err != nil {
-		return fmt.Errorf("failed to get current executable: %w", err)
-	}
-	myStat, err := os.Stat(myExe)
-	if err != nil {
-		return fmt.Errorf("failed to get current executable stat: %w", err)
-	}
-
-	myUid := os.Getuid()
-	myPid := os.Getpid()
-
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		return fmt.Errorf("failed to read /proc: %w", err)
-	}
-
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		pid, err := strconv.Atoi(entry.Name())
-		if err != nil || pid == myPid {
-			continue
-		}
-
-		info, err := entry.Info()
-		if err != nil {
-			continue
-		}
-		if stat, ok := info.Sys().(*syscall.Stat_t); ok {
-			if int(stat.Uid) != myUid {
-				continue
-			}
-		}
-
-		// Quickly filter by process name (comm)
-		commBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
-		if err != nil || strings.TrimSpace(string(commBytes)) != "abfs" {
-			continue
-		}
-
-		cmdlineBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
-		if err != nil {
-			continue
-		}
-
-		// We search for what instance the running cacheman process is using.
-		// cmdline is null separated.
-		args := strings.Split(string(cmdlineBytes), "\x00")
-		hasCacheman := false
-		hasRun := false
-		hasInstance := false
-		for i, arg := range args {
-			if arg == "cacheman" {
-				hasCacheman = true
-			} else if arg == "run" {
-				hasRun = true
-			} else if arg == "--instance" && i+1 < len(args) && args[i+1] == inst.Name {
-				hasInstance = true
-			}
-		}
-
-		// Verify it is running cacheman for this instance
-		if hasCacheman && hasRun && hasInstance {
-			cachemanStat, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
-			// If file is different, warn the user.
-			// 'abfs cacheman stop' and 'abfs init' are recommended because it will re-write the systemd unit file.
-			if err == nil && !os.SameFile(myStat, cachemanStat) {
-				cachemanExe, _ := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
-				log.Printf("Detected running cacheman using different executable or older inode (%s vs %s). This is not a fatal error, but it is encouraged to run 'abfs cacheman stop && abfs cacheman init && abfs cacheman remote-ok' to restart cacheman and wait for connection to the remote before attempting any mounting actions", cachemanExe, myExe)
-			}
-			break
-		}
-	}
-
-	return nil
-}
-
 func newCachemanProvider(c *CliExec) (*CachemanProvider, error) {
 	if c.cachemanProvider != nil {
 		return c.cachemanProvider, nil
@@ -198,11 +108,6 @@ func newCachemanProvider(c *CliExec) (*CachemanProvider, error) {
 	configProvider, err := newConfigProvider(c)
 	if err != nil {
 		return nil, err
-	}
-
-	err = ensureSameCachemanExecutable(configProvider.Instance)
-	if err != nil {
-		return nil, fmt.Errorf("unable to ensure cacheman is up to date: %w", err)
 	}
 
 	c.cachemanProvider = &CachemanProvider{

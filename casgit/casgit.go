@@ -72,7 +72,7 @@ func NewWithClient(client *binding.Client, cacheman *client.Client) *CASGit {
 }
 
 func (g *CASGit) GetSymRef(ctx context.Context, server string, project string, ref string) (string, error) {
-	refs, err := g.store.GetRefs(server, project, []string{ref})
+	refs, err := g.store.GetRefs(ctx, server, project, []string{ref})
 	if entities.IsNotExist(err) {
 		return "", nil
 	} else if err != nil {
@@ -89,10 +89,19 @@ func (g *CASGit) GetSymRef(ctx context.Context, server string, project string, r
 	return obj.Content, nil
 }
 
+// DefaultBranchFromGitConfig returns the default branch configured in git, or
+// an empty string if unset.
+func (g *CASGit) DefaultBranchFromGitConfig() string {
+	if g.shellgit == nil {
+		return ""
+	}
+	return g.shellgit.GlobalDefaultBranch()
+}
+
 func (g *CASGit) ResolveRef(ctx context.Context, server, project, ref string) (entities.Hash, string, error) {
 	lookupOrder := []string{"refs/heads/" + ref, "refs/tags/" + ref}
 
-	hashes, err := g.store.GetRefs(server, project, lookupOrder)
+	hashes, err := g.store.GetRefs(ctx, server, project, lookupOrder)
 	if entities.IsNotExist(err) {
 		return entities.Hash{}, "", nil
 	} else if err != nil {
@@ -193,7 +202,7 @@ func SetupCentralCommitMsgHook(ctx context.Context, store entities.CASStore, cas
 	}
 
 	setupHook := func() error {
-		refs, err := store.SearchRefs(commitMsgHookServer, commitMsgHookProject, commitMsgHookRef, 1)
+		refs, err := store.SearchRefs(ctx, commitMsgHookServer, commitMsgHookProject, commitMsgHookRef, 1)
 		if err != nil {
 			return err
 		}

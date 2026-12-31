@@ -16,8 +16,13 @@ package casgit
 
 import (
 	"bytes"
+	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/google/abfs/shared/entities"
 )
 
 func TestGitConfigParseAndGet(t *testing.T) {
@@ -184,5 +189,219 @@ func TestGitConfigInvalidKey(t *testing.T) {
 	}
 	if _, err := cfg.GetAll("nodot"); err == nil {
 		t.Errorf("expected error for keyless get")
+	}
+}
+
+type fakeCASStore struct {
+	entities.CASStore
+	searchRefs func(server, project, refPrefix string, limit int) ([]entities.ProjectRefHash, error)
+	getRefs    func(server, project string, refs []string) ([]entities.Hash, error)
+}
+
+func (f *fakeCASStore) SearchRefs(ctx context.Context, server, project, refPrefix string, limit int) ([]entities.ProjectRefHash, error) {
+	if f.searchRefs != nil {
+		return f.searchRefs(server, project, refPrefix, limit)
+	}
+	return nil, nil
+}
+
+func (f *fakeCASStore) GetRefs(ctx context.Context, server, project string, refs []string) ([]entities.Hash, error) {
+	if f.getRefs != nil {
+		return f.getRefs(server, project, refs)
+	}
+	return nil, os.ErrNotExist
+}
+
+func TestCloneWriteConfigAndGetRefsCommitSingleBranch(t *testing.T) {
+	commitHash := entities.NewHash("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
+	store := &fakeCASStore{
+		searchRefs: func(server, project, refPrefix string, limit int) ([]entities.ProjectRefHash, error) {
+			t.Fatalf("unexpected SearchRefs(%q, %q, %q) during single-branch commit clone", server, project, refPrefix)
+			return nil, nil
+		},
+	}
+	cg := NewWithCASFS(store, nil)
+
+	tests := []struct {
+		name         string
+		branch       string
+		trackingRefs []string
+		wantFetch    string
+		wantRefs     map[string]string
+	}{
+		{
+			name:         "explicit branch with tracking refs",
+			branch:       "main",
+			trackingRefs: []string{"refs/remotes/aosp/main", "refs/remotes/m/main"},
+			wantFetch:    "refs/heads/main:refs/remotes/aosp/main",
+			wantRefs: map[string]string{
+				"refs/remotes/aosp/main": commitHash.String(),
+				"refs/remotes/m/main":    commitHash.String(),
+			},
+		},
+		{
+			name:         "refs/heads/ prefix stripped",
+			branch:       "refs/heads/main",
+			trackingRefs: []string{"refs/remotes/m/main"},
+			wantFetch:    "refs/heads/main:refs/remotes/aosp/main",
+			wantRefs: map[string]string{
+				"refs/remotes/aosp/main": commitHash.String(),
+				"refs/remotes/m/main":    commitHash.String(),
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gitDir := t.TempDir()
+			clone := &GitClone{
+				CloneOptions: CloneOptions{
+					RemoteRepo:   "https://android.googlesource.com/platform/build",
+					Origin:       "aosp",
+					Branch:       tc.branch,
+					TrackingRefs: tc.trackingRefs,
+					Commit:       commitHash,
+					SingleBranch: true,
+					NoTags:       true,
+					DetachedHead: true,
+					GitDir:       gitDir,
+				},
+				GitRepo:     NewGitRepo(cg, gitDir, gitDir, filepath.Join(gitDir, "objects")),
+				commitHash:  commitHash,
+				cloneSource: cloneSourceCommit,
+			}
+
+			if err := clone.writeConfig(); err != nil {
+				t.Fatalf("writeConfig: %v", err)
+			}
+
+			cfg, err := ReadGitConfig(gitDir)
+			if err != nil {
+				t.Fatalf("ReadGitConfig: %v", err)
+			}
+			gotFetch, ok, err := cfg.Get("remote.aosp.fetch")
+			if err != nil || !ok {
+				t.Fatalf("Get(remote.aosp.fetch) ok=%v err=%v", ok, err)
+			}
+			if gotFetch != tc.wantFetch {
+				t.Errorf("remote.aosp.fetch = %q, want %q", gotFetch, tc.wantFetch)
+			}
+
+			refs, err := clone.getRefs(context.Background())
+			if err != nil {
+				t.Fatalf("getRefs: %v", err)
+			}
+			if len(refs) != len(tc.wantRefs) {
+				t.Fatalf("getRefs returned %v, want %v", refs, tc.wantRefs)
+			}
+			for k, wantV := range tc.wantRefs {
+				if refs[k] != wantV {
+					t.Errorf("refs[%q] = %q, want %q", k, refs[k], wantV)
+				}
+			}
+		})
+	}
+}
+
+func TestFetchCommitSkipsSearchRefsAndUpdatesTrackingRefs(t *testing.T) {
+	gitDir := t.TempDir()
+	cfg := &GitConfig{}
+	_ = cfg.Add("remote.aosp.url", "https://android.googlesource.com/platform/build")
+	// Even if a legacy wildcard refspec exists in config, commit-pinned fetch must not use it.
+	_ = cfg.Add("remote.aosp.fetch", "+refs/heads/*:refs/remotes/aosp/*")
+	if err := WriteGitConfig(gitDir, cfg); err != nil {
+		t.Fatalf("WriteGitConfig: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("1111111111111111111111111111111111111111\n"), 0644); err != nil {
+		t.Fatalf("write HEAD: %v", err)
+	}
+
+	store := &fakeCASStore{
+		searchRefs: func(server, project, refPrefix string, limit int) ([]entities.ProjectRefHash, error) {
+			t.Fatalf("SearchRefs(%q, %q, %q) must not be called for commit-pinned fetch", server, project, refPrefix)
+			return nil, nil
+		},
+	}
+	cg := NewWithCASFS(store, nil)
+	targetCommit := entities.NewHash("2222222222222222222222222222222222222222")
+	trackingRefs := []string{"refs/remotes/aosp/main", "refs/remotes/m/main"}
+
+	err := cg.Fetch(context.Background(), FetchOptions{
+		Remote:       "aosp",
+		Commit:       targetCommit,
+		TrackingRefs: trackingRefs,
+		GitDir:       gitDir,
+		ObjectDir:    filepath.Join(gitDir, "objects"),
+		NoTags:       true,
+		Quiet:        true,
+	})
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+
+	for _, ref := range trackingRefs {
+		b, err := os.ReadFile(filepath.Join(gitDir, ref))
+		if err != nil {
+			t.Fatalf("read ref %s: %v", ref, err)
+		}
+		if got := strings.TrimSpace(string(b)); got != targetCommit.String() {
+			t.Errorf("ref %s = %q, want %q", ref, got, targetCommit)
+		}
+	}
+}
+
+func TestFetchSingleBranchRefSpecQueriesOnlyTargetBranch(t *testing.T) {
+	gitDir := t.TempDir()
+	cfg := &GitConfig{}
+	_ = cfg.Add("remote.aosp.url", "https://android.googlesource.com/platform/build")
+	_ = cfg.Add("remote.aosp.fetch", "+refs/heads/*:refs/remotes/aosp/*")
+	if err := WriteGitConfig(gitDir, cfg); err != nil {
+		t.Fatalf("WriteGitConfig: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("1111111111111111111111111111111111111111\n"), 0644); err != nil {
+		t.Fatalf("write HEAD: %v", err)
+	}
+
+	remoteHash := entities.NewHash("3333333333333333333333333333333333333333")
+	var searchedPrefixes []string
+	store := &fakeCASStore{
+		searchRefs: func(server, project, refPrefix string, limit int) ([]entities.ProjectRefHash, error) {
+			searchedPrefixes = append(searchedPrefixes, refPrefix)
+			return []entities.ProjectRefHash{
+				{
+					Project: project,
+					Ref:     "refs/heads/main",
+					Hash:    remoteHash,
+				},
+			}, nil
+		},
+	}
+	cg := NewWithCASFS(store, nil)
+
+	err := cg.Fetch(context.Background(), FetchOptions{
+		Remote:       "aosp",
+		RefSpecs:     []string{"+refs/heads/main:refs/remotes/aosp/main"},
+		TrackingRefs: []string{"refs/remotes/m/main"},
+		GitDir:       gitDir,
+		ObjectDir:    filepath.Join(gitDir, "objects"),
+		NoTags:       true,
+		Quiet:        true,
+	})
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+
+	if len(searchedPrefixes) != 1 || searchedPrefixes[0] != "refs/heads/main" {
+		t.Fatalf("SearchRefs prefixes = %v, want [\"refs/heads/main\"]", searchedPrefixes)
+	}
+
+	for _, ref := range []string{"refs/remotes/aosp/main", "refs/remotes/m/main"} {
+		b, err := os.ReadFile(filepath.Join(gitDir, ref))
+		if err != nil {
+			t.Fatalf("read ref %s: %v", ref, err)
+		}
+		if got := strings.TrimSpace(string(b)); got != remoteHash.String() {
+			t.Errorf("ref %s = %q, want %q", ref, got, remoteHash)
+		}
 	}
 }

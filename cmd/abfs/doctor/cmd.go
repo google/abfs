@@ -17,9 +17,11 @@ package doctor
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -28,8 +30,11 @@ import (
 	"github.com/spf13/pflag"
 	"golang.org/x/sys/unix"
 
+	"github.com/google/abfs/binding"
 	"github.com/google/abfs/daemon"
+	"github.com/google/abfs/shared/bindcas"
 	cachemanclient "github.com/google/abfs/shared/cacheman/client"
+	"github.com/google/abfs/shared/cacheman/protocol"
 	"github.com/google/abfs/shared/cmd"
 	"github.com/google/abfs/shared/cmd/clierr"
 	"github.com/google/abfs/shared/cmd/root"
@@ -52,12 +57,15 @@ const (
 	CheckCASFSCompatibility    CheckName = "casfs-compatibility"
 	CheckCASFSUpstream         CheckName = "casfs-upstream"
 	CheckServer                CheckName = "server"
+	CheckMountProviderPing     CheckName = "mount-provider-ping"
 
 	// Group aliases covering multiple related checks.
 	CheckInterfaceVersion CheckName = "interface-version"
 	CheckRemote           CheckName = "remote"
 	CheckCacheman         CheckName = "cacheman"
 	CheckCASFS            CheckName = "casfs"
+	CheckMounts           CheckName = "mounts"
+	CheckProviderPing     CheckName = "provider-ping"
 )
 
 var validCheckNames = []CheckName{
@@ -69,6 +77,9 @@ var validCheckNames = []CheckName{
 	CheckCASFSCompatibility,
 	CheckCASFSUpstream,
 	CheckServer,
+	CheckMountProviderPing,
+	CheckProviderPing,
+	CheckMounts,
 	CheckRemote,
 	CheckCacheman,
 	CheckCASFS,
@@ -189,15 +200,18 @@ func (c *doctorCmd) RegisterFlags(fl *pflag.FlagSet) {
 		"skip",
 		"s",
 		nil,
-		"Checks to skip (e.g. interface-version, cacheman-status, cacheman-compatibility, cacheman-remote, casfs-module, casfs-compatibility, casfs-upstream, server, remote, cacheman, casfs)",
+		"Checks to skip (e.g. interface-version, cacheman-status, cacheman-compatibility, cacheman-remote, casfs-module, casfs-compatibility, casfs-upstream, server, mount-provider-ping, remote, cacheman, casfs, mounts)",
 	)
 }
 
 type Doctor struct {
-	Instance   *instance.Instance
-	Verbose    bool
-	SkipChecks []CheckName
-	TailLogFn  func() string
+	Instance        *instance.Instance
+	Verbose         bool
+	SkipChecks      []CheckName
+	TailLogFn       func() string
+	ActiveMountsFn  func() ([]string, error)
+	PingMountFn     func(mountPoint string) error
+	MountWSStatusFn func(mountPoint string) (*binding.WorkspaceStatus, error)
 }
 
 func NewDoctor(inst *instance.Instance) *Doctor {
@@ -236,6 +250,10 @@ func (d *Doctor) IsSkipped(target CheckName) bool {
 			if target == CheckCASFSModule || target == CheckCASFSCompatibility || target == CheckCASFSUpstream {
 				return true
 			}
+		case CheckMounts, CheckProviderPing:
+			if target == CheckMountProviderPing {
+				return true
+			}
 		case CheckCASFSModule:
 			if target == CheckCASFSCompatibility {
 				return true
@@ -247,13 +265,16 @@ func (d *Doctor) IsSkipped(target CheckName) bool {
 
 // PreflightCheck runs doctor health checks for CLI commands prior to executing operations.
 // It skips execution if running inside a background daemon process.
-// Optional CheckName arguments can be provided by callers to skip specific checks (e.g. CheckInterfaceVersion).
+// It skips mount-specific checks (CheckMountProviderPing) by default so operations like
+// 'abfs mount' are not blocked by unrelated mounts having problems.
+// Optional CheckName arguments can be provided by callers to skip additional checks (e.g. CheckInterfaceVersion).
 func PreflightCheck(inst *instance.Instance, skip ...CheckName) error {
 	if daemon.IsDaemon() {
 		return nil
 	}
 
-	d := NewDoctor(inst).Skip(skip...)
+	allSkips := append([]CheckName{CheckMountProviderPing}, skip...)
+	d := NewDoctor(inst).Skip(allSkips...)
 	if err := d.Check(); err != nil {
 		return fmt.Errorf("doctor failed: %w", err)
 	}
@@ -305,7 +326,95 @@ func (d *Doctor) checkCachemanStatus() error {
 		)
 	}
 
+	if err := ensureSameCachemanExecutable(d.Instance); err != nil {
+		return fmt.Errorf("unable to ensure cacheman is up to date: %w", err)
+	}
+
 	d.logVerbose("Cacheman service: RUNNING (command: %s %s)", abfsPath, strings.Join(args, " "))
+	return nil
+}
+
+func ensureSameCachemanExecutable(inst *instance.Instance) error {
+	if inst == nil || os.Getenv("ABFS_SKIP_CACHEMAN_VERIFY") == "1" {
+		return nil
+	}
+
+	myExe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("failed to get current executable: %w", err)
+	}
+	myStat, err := os.Stat(myExe)
+	if err != nil {
+		return fmt.Errorf("failed to get current executable stat: %w", err)
+	}
+
+	myUid := os.Getuid()
+	myPid := os.Getpid()
+
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return fmt.Errorf("failed to read /proc: %w", err)
+	}
+
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid == myPid {
+			continue
+		}
+
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+			if int(stat.Uid) != myUid {
+				continue
+			}
+		}
+
+		// Quickly filter by process name (comm)
+		commBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+		if err != nil || strings.TrimSpace(string(commBytes)) != "abfs" {
+			continue
+		}
+
+		cmdlineBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+		if err != nil {
+			continue
+		}
+
+		// We search for what instance the running cacheman process is using.
+		// cmdline is null separated.
+		args := strings.Split(string(cmdlineBytes), "\x00")
+		hasCacheman := false
+		hasRun := false
+		hasInstance := false
+		for i, arg := range args {
+			if arg == "cacheman" {
+				hasCacheman = true
+			} else if arg == "run" {
+				hasRun = true
+			} else if arg == "--instance" && i+1 < len(args) && args[i+1] == inst.Name {
+				hasInstance = true
+			}
+		}
+
+		// Verify it is running cacheman for this instance
+		if hasCacheman && hasRun && hasInstance {
+			cachemanStat, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
+			// If file is different, warn the user.
+			// 'abfs cacheman stop' and 'abfs init' are recommended because it will re-write the systemd unit file.
+			if err == nil && !os.SameFile(myStat, cachemanStat) {
+				cachemanExe, _ := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+				log.Printf("Detected running cacheman using different executable or older inode (%s vs %s). This is not a fatal error, but it is encouraged to run 'abfs cacheman stop && abfs cacheman init && abfs cacheman remote-ok' to restart cacheman and wait for connection to the remote before attempting any mounting actions", cachemanExe, myExe)
+			}
+			break
+		}
+	}
+
 	return nil
 }
 
@@ -399,7 +508,66 @@ func (d *Doctor) checkCachemanCompatibility() error {
 
 	d.logVerbose("Cacheman interface compatibility: OK (Cacheman: impl=%s req=%s | ABFS: impl=%s req=%s)",
 		impStr, reqStr, abfsversion.ABFSCachemanImplementedVersion, abfsversion.ABFSCachemanRequiredVersion)
+	d.checkCachemanStatsAdvisories(client)
 	return nil
+}
+
+func (d *Doctor) checkCachemanStatsAdvisories(client *cachemanclient.HttpClient) {
+	stats, err := client.Stats()
+	if err != nil {
+		return
+	}
+	d.checkMountScanIssues(stats)
+	d.checkDAGSyncIssues(stats)
+}
+
+func (d *Doctor) checkMountScanIssues(stats protocol.CacheManStats) {
+	if len(stats.MountScanIssues) == 0 {
+		return
+	}
+	var lines []string
+	for _, issue := range stats.MountScanIssues {
+		lines = append(lines, fmt.Sprintf("- %s: %d consecutive keep-alive scan failures (last error: %s)", issue.MountID, issue.ConsecutiveFailures, issue.LastError))
+	}
+	msg := NewDoctorMessage().
+		AppendInfo("One or more ABFS mounts reported keep-alive scan failures:\n").
+		AppendString(strings.Join(lines, "\n") + "\n").
+		AppendSuggestion("Inspect the mount point or run `abfs remount <mount-point>`.")
+	fmt.Print(msg.String())
+}
+
+func (d *Doctor) checkDAGSyncIssues(stats protocol.CacheManStats) {
+	failedLinkBuild := stats.TotalFailedLinkBuild()
+	failedPushes := stats.PushBlobs.Failed +
+		stats.PushObjects.Failed +
+		stats.PushTrees.Failed +
+		stats.PushMaps.Failed +
+		stats.Phony.Failed
+	hasFailure := failedLinkBuild > 0 || failedPushes > 0 || stats.PushRefs.Failed > 0
+
+	var lines []string
+	if failedLinkBuild > 0 {
+		lines = append(lines, fmt.Sprintf("- %d node(s) in failed-link-building state", failedLinkBuild))
+	}
+	if failedPushes > 0 {
+		lines = append(lines, fmt.Sprintf("- %d failed push node(s)", failedPushes))
+	}
+	// Only report blocked refs alongside a failure so healthy in-flight uploads do not warn.
+	if hasFailure && stats.PushRefs.Blocked > 0 {
+		lines = append(lines, fmt.Sprintf("- %d blocked ref update(s)", stats.PushRefs.Blocked))
+	}
+	if stats.PushRefs.Failed > 0 {
+		lines = append(lines, fmt.Sprintf("- %d failed ref update(s)", stats.PushRefs.Failed))
+	}
+	if len(lines) == 0 {
+		d.logVerbose("Cacheman dagsync health: OK")
+		return
+	}
+	msg := NewDoctorMessage().
+		AppendInfo("Cacheman dagsync reported push/ref issues:\n").
+		AppendString(strings.Join(lines, "\n") + "\n").
+		AppendSuggestion("Inspect `abfs cacheman tail` or `abfs cacheman stats` for details.\n")
+	fmt.Fprint(os.Stderr, msg.String())
 }
 
 func (d *Doctor) checkCASFSModule() error {
@@ -584,6 +752,11 @@ func (d *Doctor) healthCheckServer() error {
 	return nil
 }
 
+// credentialErrorHint reports whether a cacheman remote error is a credential
+// failure and, if so, returns a suggestion for fixing it. By default no error is
+// classified as a credential failure.
+var credentialErrorHint = func(errStr string) (suggestion string, ok bool) { return "", false }
+
 func (d *Doctor) checkCachemanRemoteOK() error {
 	if d.Instance == nil || d.Instance.Config == nil || d.Instance.Config.CacheDir == "" {
 		return nil
@@ -598,8 +771,13 @@ func (d *Doctor) checkCachemanRemoteOK() error {
 		msg := NewDoctorMessage()
 		errStr := err.Error()
 
-		msg.AppendError("Cacheman reported a remote connection failure:\n%s\n", errStr).
-			AppendSuggestion("Check network connectivity to remote endpoints or verify cacheman configuration. If cacheman was recently restarted, try again shortly.\n")
+		if suggestion, ok := credentialErrorHint(errStr); ok {
+			msg.AppendError("Cacheman reported invalid or expired credentials:\n%s\n", errStr)
+			msg.AppendSuggestion("%s", suggestion)
+		} else {
+			msg.AppendError("Cacheman reported a remote connection failure:\n%s\n", errStr).
+				AppendSuggestion("Check network connectivity to remote endpoints or verify cacheman configuration. If cacheman was recently restarted, try again shortly.\n")
+		}
 
 		if tailLog := d.cachemanTailLog(); strings.TrimSpace(tailLog) != "" {
 			msg.AppendString("\nPlease inspect the log context below:\n").
@@ -610,6 +788,111 @@ func (d *Doctor) checkCachemanRemoteOK() error {
 	}
 
 	d.logVerbose("Cacheman remote reachability: OK (verified via cacheman remote-ok)")
+	return nil
+}
+
+func findActiveMounts() ([]string, error) {
+	return bindcas.MountPointsForType("casfs")
+}
+
+func (d *Doctor) activeMounts() ([]string, error) {
+	if d.ActiveMountsFn != nil {
+		return d.ActiveMountsFn()
+	}
+	return findActiveMounts()
+}
+
+func (d *Doctor) pingMount(mountPoint string) (*binding.WorkspaceStatus, error) {
+	// Test hook.
+	if d.PingMountFn != nil {
+		if err := d.PingMountFn(mountPoint); err != nil {
+			return nil, err
+		}
+		if d.MountWSStatusFn != nil {
+			return d.MountWSStatusFn(mountPoint)
+		}
+		return nil, nil
+	}
+
+	client, err := binding.NewClient(mountPoint, entities.ABFSSocketFileName, "", false, 0)
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to ABFS daemon at %q: %w", mountPoint, err)
+	}
+	client.SetTimeout(5 * time.Second)
+	defer func() {
+		if err := client.Close(); err != nil {
+			log.Printf("Error closing abfs client: %v", err)
+		}
+	}()
+
+	if err := client.ProviderPing(); err != nil {
+		return nil, err
+	}
+
+	// Test hook.
+	if d.MountWSStatusFn != nil {
+		return d.MountWSStatusFn(mountPoint)
+	}
+	return client.GetWS()
+}
+
+func (d *Doctor) checkActiveMountsProviderPing() error {
+	mounts, err := d.activeMounts()
+	if err != nil {
+		return clierr.CLIErr(
+			"%s",
+			NewDoctorMessage().
+				AppendError("failed to list active ABFS mounts: %v\n", err).
+				String(),
+		)
+	}
+
+	if len(mounts) == 0 {
+		d.logVerbose("Active mounts provider ping: NONE (no active mounts found)")
+		return nil
+	}
+
+	var failedMounts []string
+	var wsErrors []string
+	for _, mnt := range mounts {
+		ws, err := d.pingMount(mnt)
+		if err != nil {
+			failedMounts = append(failedMounts, fmt.Sprintf("- %s: %v", mnt, err))
+			continue
+		}
+		d.logVerbose("Active mount %q provider ping: OK", mnt)
+		if ws == nil || ws.Name == "" {
+			d.logVerbose("Active mount %q workspace: NONE (no workspace attached)", mnt)
+			continue
+		}
+		if ws.LastSyncError != "" {
+			wsErrors = append(wsErrors, fmt.Sprintf("- %s (workspace %q): %s", mnt, ws.Name, ws.LastSyncError))
+		} else {
+			d.logVerbose("Active mount %q workspace %q: OK", mnt, ws.Name)
+		}
+	}
+
+	if len(failedMounts) > 0 {
+		return clierr.CLIErr(
+			"%s",
+			NewDoctorMessage().
+				AppendError("provider ping failed for one or more active mounts:\n%s\n", strings.Join(failedMounts, "\n")).
+				AppendSuggestion("Check if the daemon is running or unresponsive. Try unmounting and remounting affected mounts.").
+				String(),
+		)
+	}
+
+	if len(wsErrors) > 0 {
+		return clierr.CLIErr(
+			"%s",
+			NewDoctorMessage().
+				AppendError("workspace sync failed for one or more active mounts:\n%s\n", strings.Join(wsErrors, "\n")).
+				AppendSuggestion("Run `abfs ws <mount-point>` or inspect the mount daemon logs for details.").
+				String(),
+		)
+	}
+
+	d.logVerbose("Active mounts provider ping: OK (%d active mount(s) verified)", len(mounts))
 	return nil
 }
 
@@ -660,6 +943,12 @@ func (d *Doctor) Check() error {
 				AppendSuggestion("Cacheman remote check passed, but direct connection from CLI failed. Please confirm direct reachability to remote servers.").
 				String(),
 		)
+	}
+
+	if d.IsSkipped(CheckMountProviderPing) {
+		d.logVerbose("Active mounts provider ping: SKIPPED (skipped via configuration)")
+	} else if err := d.checkActiveMountsProviderPing(); err != nil {
+		return err
 	}
 
 	return nil

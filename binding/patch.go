@@ -38,6 +38,11 @@ func init() {
 	})
 }
 
+func (e *PatchObject) EncodeBytes() ([]byte, error) {
+	e.Hash = Hash{}
+	return ObjectJSONEncodeBytes(e, ObjectTypePatch)
+}
+
 func (e *PatchObject) Encode() error {
 	return ObjectJSONEncode(e, ObjectTypePatch)
 }

@@ -76,7 +76,7 @@ func (c *detachCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 			return clierr.CLIErr("User canceled workspace detachment.")
 		}
 	}
-	if err := abfs.RemoveWS(); err != nil {
+	if err := abfs.RemoveWSWithReason(ctx, binding.WSMountInactiveReasonDetach); err != nil {
 		return err
 	}
 	fmt.Printf("Detached from workspace '%s'.\n", ws.Name)

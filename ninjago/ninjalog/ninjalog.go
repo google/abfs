@@ -26,6 +26,7 @@ import (
 const (
 	DefaultLogFileName = ".ninja_log"
 	ninjaLogHeader     = "# ninjago log v1"
+	logBufferSize      = 100000
 	// lining up columns
 	timestampWidth = 13 // Unix milliseconds.
 	durationWidth  = 8  // Seconds with millisecond precision.
@@ -57,8 +58,12 @@ var (
 
 type NinjaLog struct {
 	fileName  string
-	writeLock sync.Mutex
+	writeLock sync.RWMutex
 	writeFile *os.File
+	entries   chan LogEntry
+	done      chan struct{}
+	closed    bool
+	writeErr  error
 }
 
 func (n *NinjaLog) Name() string {
@@ -90,36 +95,69 @@ func (n *NinjaLog) OpenForWrite() error {
 	}
 
 	n.writeFile = f
+	n.entries = make(chan LogEntry, logBufferSize)
+	n.done = make(chan struct{})
+	n.closed = false
+	n.writeErr = nil
+
+	go n.processEntries()
+
 	return nil
 }
 
-func (n *NinjaLog) WriteEntry(entry *LogEntry) error {
-	n.writeLock.Lock()
-	defer n.writeLock.Unlock()
+func (n *NinjaLog) processEntries() {
+	defer close(n.done)
 
-	if n.writeFile == nil {
+	for entry := range n.entries {
+		_, err := fmt.Fprintf(n.writeFile, "%-*d %*.3f %-*s %-*s %-*s %*d %s\n",
+			timestampWidth, entry.Time.UnixMilli(),
+			durationWidth, entry.Duration.Seconds(),
+			runTypeWidth, entry.RunType,
+			hashWidth, entry.ReqHash,
+			hashWidth, entry.RespHash,
+			mismatchWidth, entry.Mismatches,
+			entry.Target,
+		)
+		if err != nil {
+			if n.writeErr == nil {
+				n.writeErr = err
+			}
+			log.Printf("failed to write ninja log entry to %q: %v", n.fileName, err)
+		}
+	}
+}
+
+func (n *NinjaLog) WriteEntry(entry LogEntry) error {
+	n.writeLock.RLock()
+	defer n.writeLock.RUnlock()
+
+	if n.writeFile == nil || n.closed || n.entries == nil {
 		return fmt.Errorf("ninja log (%q) not open for write", n.fileName)
 	}
 
-	_, err := fmt.Fprintf(n.writeFile, "%-*d %*.3f %-*s %-*s %-*s %*d %s\n",
-		timestampWidth, entry.Time.UnixMilli(),
-		durationWidth, entry.Duration.Seconds(),
-		runTypeWidth, entry.RunType,
-		hashWidth, entry.ReqHash,
-		hashWidth, entry.RespHash,
-		mismatchWidth, entry.Mismatches,
-		entry.Target,
-	)
-	return err
+	n.entries <- entry
+	return nil
 }
 
 func (n *NinjaLog) Close() error {
 	n.writeLock.Lock()
 	defer n.writeLock.Unlock()
-	if n.writeFile == nil {
+
+	if n.writeFile == nil || n.closed {
 		return nil
 	}
+
+	n.closed = true
+	close(n.entries)
+
+	<-n.done
+
 	err := n.writeFile.Close()
 	n.writeFile = nil
+	n.entries = nil
+
+	if n.writeErr != nil && err == nil {
+		err = n.writeErr
+	}
 	return err
 }

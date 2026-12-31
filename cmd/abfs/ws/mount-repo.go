@@ -15,30 +15,39 @@
 package ws
 
 import (
+	"cmp"
 	"context"
 	"encoding/xml"
 	"fmt"
 	"io"
+	"log"
+	"maps"
 	"net/url"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/pflag"
 
 	"github.com/google/abfs/manifest"
 
+	"github.com/google/abfs/abfsrepo"
 	"github.com/google/abfs/binding"
 
 	mount "github.com/google/abfs/cmd/abfs/casfs-mount"
 	"github.com/google/abfs/cmd/abfs/doctor"
+	"github.com/google/abfs/cmd/abfs/repo"
 	"github.com/google/abfs/daemon"
 	"github.com/google/abfs/shared/bindcas"
 	"github.com/google/abfs/shared/cmd"
 	"github.com/google/abfs/shared/cmd/args"
 	"github.com/google/abfs/shared/cmd/clierr"
+	"github.com/google/abfs/shared/cmd/optflags"
 	"github.com/google/abfs/shared/cmd/root"
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/instance"
@@ -56,12 +65,13 @@ type MountRepoOpts struct {
 	Groups                 []string
 	Force                  bool
 	RefPrefix              string
-	SmartSync              bool
+	SmartSync              *bool
 	SmartTag               string
 	ManifestServerUsername string
 	ManifestServerPassword string
 	IsSnapshot             bool
 	FallbackToGit          bool
+	NoSync                 bool
 }
 
 type mountRepoCmd struct {
@@ -73,6 +83,9 @@ type mountRepoCmd struct {
 	MountRepoOpts
 	manifestHexHash string
 }
+
+// DefaultBranch is the default manifest branch used when mounting a workspace.
+const DefaultBranch = instance.DefaultManifestBranch
 
 func NewMountRepoCmd(rootCmd *root.RootCmd, opts MountRepoOpts) *mountRepoCmd {
 	return &mountRepoCmd{
@@ -106,15 +119,22 @@ func (c *mountRepoCmd) RegisterFlags(fl *pflag.FlagSet) {
 	fl.StringSliceVarP(&c.Groups, "groups", "g", nil, "Groups to filter. Same as repo init -g")
 	fl.BoolVar(&c.Force, "force", false, "Attempt to unmount an existing casfs mount or create the mountpoint")
 	fl.StringVarP(&c.RefPrefix, "ref-prefix", "r", "", "Prefix that will be used in the ABFS meta refs for builds and mounts (default is user/$USER)")
-	fl.BoolVarP(&c.SmartSync, "smart-sync", "s", false, "Sync to a known good revision as specified by the manifest server")
+	optflags.OptBool(fl, &c.SmartSync, "smart-sync", "s", "Sync to a known good revision as specified by the manifest server")
+	optflags.OptBoolNegated(fl, &c.SmartSync, "no-smart-sync", "", "Disable smart sync and sync to ToT instead")
+	optflags.OptBoolNegated(fl, &c.SmartSync, "head", "", "Alias for --no-smart-sync")
 	fl.StringVarP(&c.SmartTag, "smart-tag", "t", "", "Sync to a tag as specified by the manifest server")
 	fl.StringVar(&c.ManifestServerUsername, "manifest-server-username", "", "Username to authenticate with the manifest server")
 	fl.StringVar(&c.ManifestServerPassword, "manifest-server-password", "", "Password to authenticate with the manifest server")
 	fl.BoolVar(&c.FallbackToGit, "fallback-to-git", false, "Fallback to git operation directly if mount fails on a project.")
+	fl.BoolVar(&c.NoSync, "no-sync", false, "Skip initial repo sync (only supported when repo.native-repo-integration is enabled)")
+	if err := fl.MarkHidden("no-sync"); err != nil {
+		panic(err)
+	}
 }
 
 func (c *mountRepoCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 	c.MountPoint = args.EnsureSingleArg(fl)
+	c.Branch = c.effectiveBranch()
 
 	if c.WSName == "" && !c.TempWS {
 		return clierr.CLIErr("Provide either --ws or --tmp-ws")
@@ -126,6 +146,10 @@ func (c *mountRepoCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 
 	if c.manifestHexHash != "" && c.ManifestFile != "" {
 		return clierr.CLIErr("Cannot provide both --manifest-hash and --file")
+	}
+
+	if c.NoSync && !c.Config.RepoNativeRepoIntegration {
+		return clierr.CLIErr("--no-sync is only supported when repo.native-repo-integration is enabled")
 	}
 
 	if c.manifestHexHash != "" {
@@ -143,6 +167,10 @@ func (c *mountRepoCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 		c.ManifestFile = absPath
 	}
 
+	if err := bindcas.CheckMaxMounts(c.Config); err != nil {
+		return err
+	}
+
 	if err := doctor.PreflightCheck(c.Instance); err != nil {
 		return err
 	}
@@ -151,6 +179,9 @@ func (c *mountRepoCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 }
 
 func (c *mountRepoCmd) Run(ctx context.Context) error {
+	if c.NoSync && !c.Config.RepoNativeRepoIntegration {
+		return clierr.CLIErr("--no-sync is only supported when repo.native-repo-integration is enabled")
+	}
 	if c.foreground || daemon.IsDaemon() {
 		return c.runForeground(ctx)
 	}
@@ -179,7 +210,7 @@ func (c *mountRepoCmd) runForeground(ctx context.Context) (retErr error) {
 	}
 
 	if c.WSName != "" {
-		if _, err := c.workspaces.FetchWSSnapshot(ctx, c.WSName); err != nil {
+		if _, err := c.workspaces.SnapshotHash(ctx, c.WSName); err != nil {
 			if !entities.IsNotExist(err) {
 				return err
 			}
@@ -235,14 +266,24 @@ func (c *mountRepoCmd) runForeground(ctx context.Context) (retErr error) {
 		if wsSnapshot == nil {
 			return fmt.Errorf("workspace snapshot metadata is missing")
 		}
-		abfsCli, err := c.MountClientProvider.Client(c.MountPoint)
+		abfsCli, err := c.Client(c.MountPoint)
 		if err != nil {
 			return fmt.Errorf("failed to create abfs client for restore: %w", err)
 		}
-		defer abfsCli.Close()
+		defer func() { _ = abfsCli.Close() }()
 
 		if err := abfsCli.RestoreSnapshot(ctx, wsSnapshot.Snapshot); err != nil {
 			return fmt.Errorf("failed to restore snapshot: %w", err)
+		}
+
+		if err := binding.PrefetchDirs(c.Config.SyncPrefetchDirs, c.Cacheman, binding.ContentPrefetchPriority); err != nil {
+			log.Printf("Content prefetch failed: %v", err)
+		}
+
+		if c.Config.SyncAutoSetup {
+			if err := c.autoSetup(ctx); err != nil {
+				return fmt.Errorf("auto-setup failed: %w", err)
+			}
 		}
 	} else {
 		if !c.ManifestHash.IsZero() {
@@ -259,8 +300,19 @@ func (c *mountRepoCmd) runForeground(ctx context.Context) (retErr error) {
 			return err
 		}
 
-		if err := c.repoSync(ctx); err != nil {
-			return err
+		if !c.NoSync {
+			if err := c.repoSync(ctx); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Attach before Switch() so .abfs.ws exists when mount returns; initial snapshot runs async in ActiveWS.Sync.
+	if c.WSName != "" {
+		cmd := exec.CommandContext(ctx, os.Args[0], "ws", "attach", c.WSName, "-n")
+		cmd.Dir = c.MountPoint
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("failed to attach workspace: %w\n%s", err, out)
 		}
 	}
 
@@ -270,13 +322,19 @@ func (c *mountRepoCmd) runForeground(ctx context.Context) (retErr error) {
 		}
 	}
 
-	if c.WSName != "" {
-		if out, err := exec.CommandContext(ctx, os.Args[0], "ws", "attach", c.WSName, "-n").CombinedOutput(); err != nil {
-			return fmt.Errorf("failed to attach workspace: %w\n%s", err, out)
-		}
-	}
-
 	return <-c.done
+}
+
+func (c *mountRepoCmd) autoSetup(ctx context.Context) error {
+	cmd := exec.CommandContext(ctx, os.Args[0], "setup", c.MountPoint)
+	cmd.Dir = c.MountPoint
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("failed to auto-setup: %w", err)
+	}
+	fmt.Println("ABFS setup completed successfully.")
+	return nil
 }
 
 func discoverWSName(mountPoint string) (string, error) {
@@ -412,13 +470,130 @@ func (c *mountRepoCmd) mount(ctx context.Context) error {
 	}
 }
 
-func (c *mountRepoCmd) repoInit(ctx context.Context) error {
+func (c *mountRepoCmd) effectiveSmartSync() *bool {
+	if c.SmartSync != nil {
+		return c.SmartSync
+	}
+	if c.SmartTag == "" && (!c.ManifestHash.IsZero() || c.ManifestFile != "" || (c.Config != nil && c.Config.AuthType == instance.AuthTypeGCPSA)) {
+		v := false
+		return &v
+	}
+	return nil
+}
+
+func (c *mountRepoCmd) effectiveBranch() string {
+	if c.Branch != "" {
+		return c.Branch
+	}
+	if c.ConfigProvider != nil && c.Config != nil && c.Config.ManifestBranch != "" {
+		return c.Config.ManifestBranch
+	}
+	return DefaultBranch
+}
+
+func (c *mountRepoCmd) repoInitArgs() []string {
 	manURL := new(url.URL)
 	manURL.Scheme = c.Config.ManifestScheme
 	manURL.Host = c.Config.ManifestServer
 	manURL.Path = c.Config.ManifestProjectName
 
 	args := []string{"repo", "init", manURL.String()}
+
+	if len(c.Groups) > 0 {
+		args = append(args, "-g", strings.Join(c.Groups, ","))
+	}
+
+	if branch := c.effectiveBranch(); branch != "" {
+		args = append(args, "-b", branch)
+	}
+
+	if !c.ManifestHash.IsZero() || c.ManifestFile != "" {
+		args = append(args, "-m", c.pinnedManPath())
+	}
+
+	args = append(args, repo.SmartSyncArgs(c.effectiveSmartSync())...)
+
+	if c.FallbackToGit {
+		args = append(args, "--fallback-to-git")
+	}
+
+	return args
+}
+
+func (c *mountRepoCmd) repoInit(ctx context.Context) error {
+	manURL := new(url.URL)
+	manURL.Scheme = c.Config.ManifestScheme
+	manURL.Host = c.Config.ManifestServer
+	manURL.Path = c.Config.ManifestProjectName
+	if c.Config.RepoNativeRepoIntegration {
+		return c.nativeRepoInit(ctx, manURL.String())
+	}
+
+	cmd := exec.CommandContext(ctx, os.Args[0], c.repoInitArgs()...)
+	cmd.Dir = c.MountPoint
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("repo init failed: %w", err)
+	}
+	return nil
+}
+
+// Static smart-sync branch config should release in v2.74.
+var staticSmartSyncRepoVersion = repoVersion{major: 2, minor: 74}
+
+type repoVersion struct {
+	major int
+	minor int
+	patch int
+}
+
+func (v repoVersion) GreaterOrEqual(other repoVersion) bool {
+	return cmp.Or(
+		cmp.Compare(v.major, other.major),
+		cmp.Compare(v.minor, other.minor),
+		cmp.Compare(v.patch, other.patch),
+	) >= 0
+}
+
+func parseRepoVersion(output string) (repoVersion, bool) {
+	firstLine, _, _ := strings.Cut(output, "\n")
+	verStr, ok := strings.CutPrefix(strings.TrimSpace(firstLine), "repo version ")
+	if !ok {
+		return repoVersion{}, false
+	}
+	parts := strings.Split(strings.TrimPrefix(strings.TrimSpace(verStr), "v"), ".")
+	if len(parts) < 2 || len(parts) > 3 {
+		return repoVersion{}, false
+	}
+	var segs [3]int
+	for i, p := range parts {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 {
+			return repoVersion{}, false
+		}
+		segs[i] = n
+	}
+	return repoVersion{major: segs[0], minor: segs[1], patch: segs[2]}, true
+}
+
+func gitRepoVersion(ctx context.Context) (repoVersion, bool) {
+	out, err := exec.CommandContext(ctx, "repo", "--version").Output()
+	if err != nil {
+		log.Printf("warning: failed to check git-repo version via `repo --version`: %v", err)
+		return repoVersion{}, false
+	}
+	v, ok := parseRepoVersion(string(out))
+	if !ok {
+		firstLine, _, _ := strings.Cut(string(out), "\n")
+		log.Printf("warning: could not parse git-repo version from %q; omitting --force-jobs and falling back to SYNC_BRANCH", strings.TrimSpace(firstLine))
+	}
+	return v, ok
+}
+
+func (c *mountRepoCmd) nativeRepoInit(ctx context.Context, manURL string) error {
+	args := []string{"init", "--use-local-gitdirs", "--no-use-superproject", "--manifest-depth=1", "-u", manURL}
 
 	if len(c.Groups) > 0 {
 		args = append(args, "-g", strings.Join(c.Groups, ","))
@@ -432,25 +607,79 @@ func (c *mountRepoCmd) repoInit(ctx context.Context) error {
 		args = append(args, "-m", c.pinnedManPath())
 	}
 
-	if c.FallbackToGit {
-		args = append(args, "--fallback-to-git")
-	}
+	args = append(args, repo.SmartSyncArgs(c.effectiveSmartSync())...)
 
-	cmd := exec.CommandContext(ctx, os.Args[0], args...)
+	cmd := exec.CommandContext(ctx, "repo", args...)
+	cmd.Dir = c.MountPoint
+	cmd.Env = append(cmd.Environ(), "GIT_DEFAULT_REF_FORMAT=files")
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("repo init failed: %w", err)
+		return fmt.Errorf("native repo init failed: %w", err)
 	}
+
+	var instFlag string
+	if c.Instance != nil && c.Instance.Name != "" {
+		instFlag = fmt.Sprintf("-i %s ", c.Instance.Name)
+	}
+	manifestConfigPath := path.Join(c.MountPoint, ".repo", "manifests.git", "config")
+	fetchCmd := fmt.Sprintf(`abfs %[1]sgit -C "$REPO_PATH" fetch "$REPO_REMOTE" "$REPO_RREV"`, instFlag)
+	if out, err := exec.CommandContext(ctx, "git", "config", "-f", manifestConfigPath, "repo.fetchcmd", fetchCmd).CombinedOutput(); err != nil {
+		return fmt.Errorf("failed to set repo.fetchcmd: %w\n%s", err, out)
+	}
+
+	reprojectCmd := fmt.Sprintf(`abfs %[1]sgit -C "$REPO_PATH" checkout --no-ref-update "$REPO_TREV"`, instFlag)
+	if out, err := exec.CommandContext(ctx, "git", "config", "-f", manifestConfigPath, "repo.reprojectcmd", reprojectCmd).CombinedOutput(); err != nil {
+		return fmt.Errorf("failed to set repo.reprojectcmd: %w\n%s", err, out)
+	}
+
+	if abfsrepo.SmartSyncByDefault && c.ManifestHash.IsZero() && c.ManifestFile == "" && (c.Config == nil || c.Config.AuthType != instance.AuthTypeGCPSA) {
+		if out, err := exec.CommandContext(ctx, "git", "config", "-f", manifestConfigPath, "repo.smartsyncdefault", "explicit").CombinedOutput(); err != nil {
+			return fmt.Errorf("failed to set repo.smartsyncdefault: %w\n%s", err, out)
+		}
+	}
+
+	for branch, syncBranch := range c.Config.SyncBranch {
+		if syncBranch == "" {
+			continue
+		}
+		key := fmt.Sprintf("repo.%s.smartsyncbranch", branch)
+		if out, err := exec.CommandContext(ctx, "git", "config", "-f", manifestConfigPath, key, syncBranch).CombinedOutput(); err != nil {
+			return fmt.Errorf("failed to set %s: %w\n%s", key, err, out)
+		}
+	}
+
+	link := path.Join(c.MountPoint, ".repo", "mount-details")
+	if _, err := os.Lstat(link); os.IsNotExist(err) {
+		target := path.Join("..", daemon.MountDetailsFileName)
+		if err := os.Symlink(target, link); err != nil {
+			return fmt.Errorf("failed to create symlink from %s to %s: %w", link, target, err)
+		}
+	} else if err != nil {
+		return fmt.Errorf("failed to stat existing mount details symlink: %w", err)
+	}
+
 	return nil
 }
 
 func (c *mountRepoCmd) repoSync(ctx context.Context) error {
-	args := []string{"repo", "sync"}
-	if c.SmartSync {
-		args = append(args, "--smart-sync")
+	if c.Config.RepoNativeRepoIntegration {
+		return c.nativeRepoSync(ctx)
 	}
+
+	var args []string
+	if c.Config != nil {
+		if len(c.Config.SyncBranch) == 0 {
+			args = append(args, "--kv", "sync.branch=")
+		} else {
+			for _, k := range slices.Sorted(maps.Keys(c.Config.SyncBranch)) {
+				args = append(args, "--kv", fmt.Sprintf("sync.branch=%s=%s", k, c.Config.SyncBranch[k]))
+			}
+		}
+	}
+	args = append(args, "repo", "sync")
+	args = append(args, repo.SmartSyncArgs(c.effectiveSmartSync())...)
 	if c.SmartTag != "" {
 		args = append(args, "--smart-tag", c.SmartTag)
 	}
@@ -465,12 +694,73 @@ func (c *mountRepoCmd) repoSync(ctx context.Context) error {
 	}
 
 	cmd := exec.CommandContext(ctx, os.Args[0], args...)
+	cmd.Dir = c.MountPoint
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("repo sync failed: %w", err)
 	}
+	return nil
+}
+
+func (c *mountRepoCmd) nativeRepoSync(ctx context.Context) error {
+	repoVer, ok := gitRepoVersion(ctx)
+	writeSmartSyncConfig := ok && repoVer.GreaterOrEqual(staticSmartSyncRepoVersion)
+
+	args := []string{
+		"sync",
+		"-c",
+		"--no-manifest-update",
+		"-j", strconv.Itoa(runtime.NumCPU()),
+	}
+	// this flag should released in same version of staticSmartSync
+	if writeSmartSyncConfig {
+		args = append(args, "--force-jobs")
+	}
+	args = append(args, repo.SmartSyncArgs(c.effectiveSmartSync())...)
+	if c.SmartTag != "" {
+		args = append(args, "--smart-tag", c.SmartTag)
+	}
+	if c.ManifestServerUsername != "" {
+		args = append(args, "--manifest-server-username", c.ManifestServerUsername)
+	}
+	if c.ManifestServerPassword != "" {
+		args = append(args, "--manifest-server-password", c.ManifestServerPassword)
+	}
+
+	cmd := exec.CommandContext(ctx, "repo", args...)
+	cmd.Dir = c.MountPoint
+	cmd.Env = append(cmd.Environ(), "GIT_DEFAULT_REF_FORMAT=files")
+	if _, ok := os.LookupEnv("SYNC_BRANCH"); !ok && !writeSmartSyncConfig && len(c.Config.SyncBranch) > 0 {
+		manifestBranch := strings.TrimPrefix(c.Branch, "refs/heads/")
+		if manifestBranch == "" {
+			manifestConfigPath := path.Join(c.MountPoint, ".repo", "manifests.git", "config")
+			if out, err := exec.CommandContext(ctx, "git", "config", "-f", manifestConfigPath, "branch.default.merge").Output(); err == nil {
+				manifestBranch = strings.TrimPrefix(strings.TrimSpace(string(out)), "refs/heads/")
+			}
+		}
+		if syncBranch := c.Config.SyncBranch[manifestBranch]; syncBranch != "" {
+			cmd.Env = append(cmd.Env, "SYNC_BRANCH="+syncBranch)
+		}
+	}
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("native repo sync failed: %w", err)
+	}
+
+	if err := binding.PrefetchDirs(c.Config.SyncPrefetchDirs, c.Cacheman, binding.ContentPrefetchPriority); err != nil {
+		log.Printf("Content prefetch failed: %v", err)
+	}
+
+	if c.Config.SyncAutoSetup {
+		if err := c.autoSetup(ctx); err != nil {
+			return fmt.Errorf("auto-setup failed: %w", err)
+		}
+	}
+
 	return nil
 }
 

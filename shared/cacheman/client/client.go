@@ -121,23 +121,38 @@ func (c *Client) FetchMapRequest(key entities.Hash) error {
 	return c.httpClient.FetchMapRequest(key)
 }
 
-func (c *Client) GetRefs(server string, project string, refs []string) ([]entities.Hash, error) {
-	return c.httpClient.GetRefs(server, project, refs)
+func (c *Client) DeepTree(ctx context.Context, tree entities.Hash) (entities.Hash, error) {
+	if c.client.IsClosing() {
+		return entities.ZeroHash, cacheman.ErrClosedClient
+	}
+	return c.httpClient.DeepTree(ctx, tree)
 }
 
-func (c *Client) PutRefs(server string, project string, refs []entities.RefHash, blocking bool) error {
-	return c.httpClient.PutRefs(server, project, refs, blocking)
+func (c *Client) GetRefs(ctx context.Context, server string, project string, refs []string) ([]entities.Hash, error) {
+	return c.httpClient.GetRefs(ctx, server, project, refs)
+}
+
+func (c *Client) PutRefs(ctx context.Context, server string, project string, refs []entities.RefHash, blocking bool) error {
+	return c.httpClient.PutRefs(ctx, server, project, refs, blocking)
+}
+
+func (c *Client) XchgRef(ctx context.Context, server string, project string, ref string, desired entities.Hash, current entities.Hash, blocking bool) error {
+	return c.httpClient.XchgRef(ctx, server, project, ref, desired, current, blocking)
+}
+
+func (c *Client) XchgRefs(ctx context.Context, server string, project string, refs []entities.RefXchg, blocking bool) error {
+	return c.httpClient.XchgRefs(ctx, server, project, refs, blocking)
 }
 
 func (c *Client) UseMany(hashes []entities.Hash) error {
 	return c.httpClient.UseMany(hashes)
 }
 
-func (c *Client) SearchRefs(server string, project string, refPrefix string, limit int) ([]entities.ProjectRefHash, error) {
-	return c.httpClient.SearchRefs(server, project, refPrefix, limit)
+func (c *Client) SearchRefs(ctx context.Context, server string, project string, refPrefix string, limit int) ([]entities.ProjectRefHash, error) {
+	return c.httpClient.SearchRefs(ctx, server, project, refPrefix, limit)
 }
 
-func (c *Client) WaitIdle(timeout time.Duration) error {
+func (c *Client) WaitIdle(timeout time.Duration) (protocol.WaitResult, error) {
 	return c.httpClient.WaitIdle(timeout)
 }
 
@@ -147,6 +162,14 @@ func (c *Client) SetDebug(debug bool) error {
 
 func (c *Client) GetDebug() (bool, error) {
 	return c.httpClient.GetDebug()
+}
+
+func (c *Client) GetLocalGCSweep() (bool, error) {
+	return c.httpClient.GetLocalGCSweep()
+}
+
+func (c *Client) SetLocalGCSweep(enabled bool) error {
+	return c.httpClient.SetLocalGCSweep(enabled)
 }
 
 func (c *Client) Clean(req protocol.CleanReq) error {
@@ -189,7 +212,7 @@ func (c *Client) PingBinary() error {
 	}
 
 	// The result of this is don't care. We just want it to return without error
-	_, err := c.FetchObjectRequest(entities.ZeroHash, cacheman.TypeBlob)
+	_, err := c.FetchObjectRequest(entities.EmptyFileHash, cacheman.TypeBlob)
 	if err != nil {
 		return err
 	}
@@ -244,11 +267,49 @@ func (c *Client) KeepAlive(key entities.Hash) error {
 	return c.httpClient.KeepAlive(key)
 }
 
-func (c *Client) IsObjectRemote(key entities.Hash) (bool, error) {
+func (c *Client) KeepAliveMany(leaseID uint64, keys []entities.Hash) error {
+	if len(keys) == 0 && leaseID == 0 {
+		return nil
+	}
+	if c.client.IsClosing() {
+		return cacheman.ErrClosedClient
+	}
+
+	return c.httpClient.KeepAliveMany(leaseID, keys)
+}
+
+func (c *Client) AcquireScanLeaseForMount(ctx context.Context, mountID string) (uint64, error) {
+	if c.client.IsClosing() {
+		return 0, cacheman.ErrClosedClient
+	}
+
+	return c.httpClient.AcquireScanLeaseForMount(ctx, mountID)
+}
+
+func (c *Client) ReleaseScanLeaseWithError(leaseID uint64, scanErr error) error {
+	if c.client.IsClosing() {
+		return cacheman.ErrClosedClient
+	}
+
+	return c.httpClient.ReleaseScanLeaseWithError(leaseID, scanErr)
+}
+
+func (c *Client) UnregisterScanMount(mountID string) error {
+	if mountID == "" {
+		return nil
+	}
+	if c.client.IsClosing() {
+		return cacheman.ErrClosedClient
+	}
+
+	return c.httpClient.UnregisterScanMount(mountID)
+}
+
+func (c *Client) IsObjectLocalOnly(key entities.Hash) (bool, error) {
 	if c.client.IsClosing() {
 		return false, cacheman.ErrClosedClient
 	}
-	return c.httpClient.IsObjectRemote(key)
+	return c.httpClient.IsObjectLocalOnly(key)
 }
 
 func (c *Client) StartGC() error {
@@ -284,7 +345,7 @@ func (c *Client) CheckStatusRequest() (protocol.ResultType, int32, error) {
 	if err != nil {
 		return protocol.ResultFailed, 0, err
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	if err := protocol.WriteCheckStatusReq(conn, 1); err != nil {
 		return protocol.ResultFailed, 0, err

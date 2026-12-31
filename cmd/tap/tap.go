@@ -16,6 +16,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -56,6 +57,11 @@ func main() {
 	// Run input command
 	tapResult, err := tap.RunTapCmd(cmd, *tapPathPtr, *showRawPtr, *prefixPathPtr, *strictPtr, *outDirPtr, *snapshotConcurrencyPtr)
 	if err != nil {
+		var fetchErr *entities.TapFetchFailureError
+		if errors.As(err, &fetchErr) {
+			fmt.Fprintf(os.Stderr, "ABFS error: %s\n", fetchErr)
+			os.Exit(1)
+		}
 		log.Fatalf("Failed to run tap cmd: %s\n", err)
 	}
 

@@ -1,4 +1,4 @@
-// Copyright 2026 Google LLC
+// Copyright 2025 Google LLC
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -27,9 +27,9 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/go-git/go-git/v5/plumbing/format/config"
 	"github.com/google/abfs/cas/cas"
 	"github.com/google/abfs/manifest"
+	"github.com/go-git/go-git/v5/plumbing/format/config"
 	"github.com/stretchr/testify/require"
 
 	"github.com/google/abfs/binding"
@@ -324,9 +324,10 @@ func TestGetRBEDigest_FromDigestMap_Hit(t *testing.T) {
 	content := []byte("hello digest map\n")
 	filePath := filepath.Join(tempDir, "file.txt")
 	require.NoError(t, os.WriteFile(filePath, content, 0644))
+	require.NoError(t, os.Chmod(filePath, 0644))
 
 	gitSha1 := entities.NewHash("1111111111111111111111111111111111111111")
-	// Distinct precomputed SHA-256 to prove it came from xxmap without reading file bytes
+	// Distinct precomputed SHA-256 to prove it came from digestMap without reading file bytes
 	precomputedSHA256 := entities.NewSHA256("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
 	mockFs := &mockCasfs{
@@ -423,17 +424,38 @@ func TestGetRBEDigest_FromDigestMap_MissLearns(t *testing.T) {
 	require.Equal(t, expectedSHA, resp.SHA256)
 
 	// 2. Verify that digestMap learned this hash
-	learned := m.digestMap.Get(gitSha1.String())
+	learned := m.digestMap.Get(gitSha1)
 	require.False(t, learned.IsZero())
 	require.Equal(t, expectedSHA, learned.String())
 
 	// 3. Now overwrite file content on disk with different bytes (without marking dirty)
-	// Second lookup should hit xxmap and return the cached SHA-256 without re-reading file!
+	// Second lookup should hit digestMap and return the cached SHA-256 without re-reading file!
 	require.NoError(t, os.WriteFile(filePath, []byte("changed bytes on disk!"), 0644))
 
 	respCached, err := m.GetRBEDigest(context.Background(), "file.txt")
 	require.NoError(t, err)
 	require.Equal(t, expectedSHA, respCached.SHA256)
+}
+
+func TestGetRBEDigest_FromDigestMap_ZeroSHA256FallsBack(t *testing.T) {
+	tempDir := t.TempDir()
+	content := []byte("hello\n")
+	require.NoError(t, os.WriteFile(filepath.Join(tempDir, "file.txt"), content, 0644))
+
+	gitSha1 := entities.NewHash("1111111111111111111111111111111111111111")
+	m := NewCasfsMount(nil)
+	m.mountPoint = tempDir
+	m.casfs = &mockCasfs{
+		mountPoint: tempDir,
+		hashes:     map[string]entities.Hash{"file.txt": gitSha1},
+		sizes:      map[string]int64{"file.txt": int64(len(content))},
+	}
+	m.AddDigestMapEntries([]binding.DigestEntry{{Hash: gitSha1}})
+
+	resp, err := m.GetRBEDigest(context.Background(), "file.txt")
+	require.NoError(t, err)
+	want := entities.SHA256(sha256.Sum256(content)).String()
+	require.Equal(t, want, resp.SHA256)
 }
 
 func TestCasfsMount_LoadTreeDigestMap(t *testing.T) {
@@ -453,7 +475,8 @@ func TestCasfsMount_LoadTreeDigestMap(t *testing.T) {
 			{Hash: blobChild, SHA256: shaChild},
 		},
 	}
-	require.NoError(t, childDM.Encode())
+	childDMBytes, err := childDM.EncodeBytes()
+	require.NoError(t, err)
 
 	req := &binding.DigestMapRequest{
 		Version: binding.CurrentDigestMapRequestVersion,
@@ -468,11 +491,12 @@ func TestCasfsMount_LoadTreeDigestMap(t *testing.T) {
 		},
 		DigestMaps: []entities.Hash{childDM.Hash},
 	}
-	require.NoError(t, targetDM.Encode())
+	targetDMBytes, err := targetDM.EncodeBytes()
+	require.NoError(t, err)
 
 	store.maps[req.Hash] = []entities.Hash{targetDM.Hash}
-	store.objects[targetDM.Hash] = targetDM.Encoded
-	store.objects[childDM.Hash] = childDM.Encoded
+	store.objects[targetDM.Hash] = targetDMBytes
+	store.objects[childDM.Hash] = childDMBytes
 
 	m := NewCasfsMount(nil)
 	m.store = store
@@ -482,11 +506,11 @@ func TestCasfsMount_LoadTreeDigestMap(t *testing.T) {
 	require.True(t, m.loadedDigestMaps.Has(targetDM.Hash))
 	require.True(t, m.loadedDigestMaps.Has(childDM.Hash))
 
-	val := m.digestMap.Get(blob1.String())
+	val := m.digestMap.Get(blob1)
 	require.False(t, val.IsZero())
 	require.Equal(t, sha1, val)
 
-	valChild := m.digestMap.Get(blobChild.String())
+	valChild := m.digestMap.Get(blobChild)
 	require.False(t, valChild.IsZero())
 	require.Equal(t, shaChild, valChild)
 
@@ -510,13 +534,14 @@ func TestCasfsMount_LoadTreeDigestMap(t *testing.T) {
 		},
 		DigestMaps: []entities.Hash{childDM.Hash},
 	}
-	require.NoError(t, targetDM2.Encode())
+	targetDM2Bytes, err := targetDM2.EncodeBytes()
+	require.NoError(t, err)
 
 	store.maps[req2.Hash] = []entities.Hash{targetDM2.Hash}
-	store.objects[targetDM2.Hash] = targetDM2.Encoded
+	store.objects[targetDM2.Hash] = targetDM2Bytes
 
 	require.NoError(t, m.LoadTreeDigestMap(ctx, tree2))
-	require.Equal(t, sha2, m.digestMap.Get(blob2.String()))
+	require.Equal(t, sha2, m.digestMap.Get(blob2))
 
 	// Idempotent second load
 	require.NoError(t, m.LoadTreeDigestMap(ctx, tree))
@@ -545,10 +570,11 @@ func TestHTTP_DigestMapEndpoints(t *testing.T) {
 			{Hash: blob1, SHA256: sha1},
 		},
 	}
-	require.NoError(t, targetDM.Encode())
+	targetDMBytes, err := targetDM.EncodeBytes()
+	require.NoError(t, err)
 
 	store.maps[req.Hash] = []entities.Hash{targetDM.Hash}
-	store.objects[targetDM.Hash] = targetDM.Encoded
+	store.objects[targetDM.Hash] = targetDMBytes
 
 	m := NewCasfsMount(nil)
 	m.store = store
@@ -563,7 +589,7 @@ func TestHTTP_DigestMapEndpoints(t *testing.T) {
 	router.ServeHTTP(w, r)
 	require.Equal(t, http.StatusOK, w.Code)
 
-	val := m.digestMap.Get(blob1.String())
+	val := m.digestMap.Get(blob1)
 	require.False(t, val.IsZero())
 	require.Equal(t, sha1, val)
 
@@ -580,7 +606,7 @@ func TestHTTP_DigestMapEndpoints(t *testing.T) {
 	router.ServeHTTP(w2, r2)
 	require.Equal(t, http.StatusOK, w2.Code)
 
-	val2 := m.digestMap.Get(blob2.String())
+	val2 := m.digestMap.Get(blob2)
 	require.False(t, val2.IsZero())
 	require.Equal(t, sha2, val2)
 }

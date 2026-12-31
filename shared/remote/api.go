@@ -16,6 +16,7 @@ package remote
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -23,9 +24,18 @@ import (
 	"github.com/google/abfs/shared/entities"
 )
 
+var (
+	// ErrUnimplemented is returned when a RemoteProvider or remote server does not implement an RPC.
+	ErrUnimplemented = errors.ErrUnsupported
+	// ErrInvalidArgument is returned when an RPC receives an invalid argument (e.g., non-tree hash for DeepTree).
+	ErrInvalidArgument = errors.New("invalid argument")
+)
+
 type (
 	Hash           = entities.Hash
 	RefHash        = entities.RefHash
+	RefXchg        = entities.RefXchg
+	ErrRefMismatch = entities.ErrRefMismatch
 	ProjectRefHash = entities.ProjectRefHash
 )
 
@@ -35,9 +45,9 @@ type RemoteProvider interface {
 	// given key is not found, the header at the corresponding index will be empty
 	// (i.e., its IsEmpty() method will return true).
 	Headers(ctx context.Context, keys []Hash) ([]entities.ObjectHeader, error)
-	SHA256(ctx context.Context, keys []Hash) ([]entities.SHA256, error)
 
 	GetObject(ctx context.Context, key Hash) (ContentReadCloser, error)
+	// PutObject uploads an object and closes reader before returning.
 	PutObject(ctx context.Context, key Hash, reader ContentReadCloser) error
 
 	MapResults(ctx context.Context, from Hash) ([]Hash, error)
@@ -46,6 +56,11 @@ type RemoteProvider interface {
 	GetRefs(ctx context.Context, server string, project string, refs []string) ([]Hash, error)
 	SearchRefs(ctx context.Context, server string, project string, refPrefix string, limit int) ([]ProjectRefHash, error)
 	PutRefs(ctx context.Context, server string, project string, refs []RefHash) error
+	XchgRef(ctx context.Context, server string, project string, ref string, desired Hash, current Hash) error
+	XchgRefs(ctx context.Context, server string, project string, refs []RefXchg) error
+
+	SHA256(ctx context.Context, keys []Hash) ([]entities.SHA256, error)
+	DeepTree(ctx context.Context, tree Hash) (Hash, error)
 
 	Mark(ctx context.Context, hash Hash, key, value string) (int64, error)
 
@@ -111,3 +126,14 @@ func (e *ErrPermissionDenied) Error() string {
 }
 
 var _ error = (*ErrPermissionDenied)(nil)
+
+type ErrMessageTooLarge struct {
+	Size    int
+	MaxSize int
+}
+
+func (e *ErrMessageTooLarge) Error() string {
+	return fmt.Sprintf("request size %d exceeds maximum message size %d", e.Size, e.MaxSize)
+}
+
+var _ error = (*ErrMessageTooLarge)(nil)

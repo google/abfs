@@ -77,7 +77,7 @@ The **Tap** component (`cmd/tap`) is a lightweight user-space helper binary that
 
 ### Mount Daemon
 
-One user-space **Mount Daemon** (`casfs-mounter`) process runs in the background for each mounted CASFS directory created by `abfs mount`. Keeping complex, multi-file operations—such as bulk checking read patches against a mount or applying write patches from cached build steps—in user space keeps the CASFS kernel module small and focused.
+One user-space **Mount Daemon** process runs in the background for each mounted CASFS directory created by `abfs mount`. Keeping complex, multi-file operations—such as bulk checking read patches against a mount or applying write patches from cached build steps—in user space keeps the CASFS kernel module small and focused.
 
 ### Two-Phase Build Caching with Ninja-go
 
@@ -143,7 +143,7 @@ The **ABFS CAS Server** exposes a [gRPC](https://grpc.io/) service that indexes 
 * **References:** Upstream Git branch refs and persistent developer workspace snapshot refs.
 * **Build step mappings:** The Phase 1 function map associating `EvalRequest` hashes with candidate `EvalResponse` hashes.
 
-ABFS includes an in-memory server implementation for testing, an open-source file-based disk implementation (see the [System Admin guide](sysadmin/README.md)), and a horizontally scalable Google Cloud implementation undergoing external documentation and testing. Because clients stream blobs on demand and skip downloading intermediate build outputs that are never read locally, an ABFS checkout and cached build transfers substantially less network data than a traditional `repo sync`, though low-latency connectivity to the CAS Server remains important when warming an empty local cache.
+ABFS can run on a [single file-based server](sysadmin/README.md#file-based-server) or on [multiple servers backed by Google Cloud](sysadmin/GCP.md). An in-memory server is also available for testing. Because clients stream blobs on demand and skip downloading intermediate build outputs that are never read locally, an ABFS checkout and cached build transfers substantially less network data than a traditional `repo sync`, though low-latency connectivity to the CAS Server remains important when warming an empty local cache.
 
 ### Git-pushers
 

@@ -36,9 +36,11 @@ const (
 	BuildInfoOutFile     = ".build_info"
 	MountDetailsFile     = ".repo/mount-details"
 	ABFSMountDetailsFile = ".abfs.mount-details"
-	ChrootName           = "chroot"
 	cacheIdleWaitTimeout = 30 * time.Minute
 )
+
+// builderExtraEnv are additional environment variables for the build command.
+var builderExtraEnv []string
 
 type Hash = entities.Hash
 
@@ -90,7 +92,7 @@ func (w *buildWorker) processRequest(ctx context.Context, h Hash) (returnErr err
 		// we want to pass a new context here so that we still try to unmount if the context was already cancelled
 		unmountDetailsHash, unmountErr = w.unmount(context.Background(), mountDir)
 		if mountErr == nil && unmountErr != nil {
-			log.Printf("WARNING: failed to unmount directory %q: %v", mountDir, err)
+			log.Printf("WARNING: failed to unmount directory %q: %v", mountDir, unmountErr)
 		}
 	}()
 	if mountErr != nil {
@@ -102,20 +104,10 @@ func (w *buildWorker) processRequest(ctx context.Context, h Hash) (returnErr err
 		return err
 	}
 
-	var outputPath string
-	if req.NSJailBuild.Enabled {
-		if err := w.nsJailBuild(ctx, mountDir, req.BuildCommand, req.NSJailBuild.Overlays); err != nil {
-			return err
-		}
-
-		outputPath = path.Join(mountDir, ChrootName)
-	} else {
-		if err := w.regularBuild(ctx, mountDir, req.BuildCommand); err != nil {
-			return err
-		}
-
-		outputPath = mountDir
+	if err := w.regularBuild(ctx, mountDir, req.BuildCommand); err != nil {
+		return err
 	}
+	outputPath := mountDir
 
 	// measure the upload time right after the build completes so it's as accurate as possible
 	uploadStart := time.Now()
@@ -160,13 +152,14 @@ func (w *buildWorker) writeBuildResult(requestHash Hash, mountDetailsHash, build
 		UploadSecs:     uploadDuration.Seconds(),
 		Err:            errStr,
 	}
-	if err := br.Encode(); err != nil {
+	encoded, err := br.EncodeBytes()
+	if err != nil {
 		log.Printf("WARNING: failed to encode buildresult %v: %v", br, err)
 		return
 	}
 	debugLog("storing BuildResult with hash %q", br.Hash)
 	// new context so we can store the result even if it's canceled
-	if err := w.store.PutObject(context.Background(), br.Hash, br.Encoded); err != nil {
+	if err := w.store.PutObject(context.Background(), br.Hash, encoded); err != nil {
 		log.Printf("WARNING: failed to store buildresult %v: %v", br, err)
 		return
 	}
@@ -206,21 +199,6 @@ func max(a, b int) int {
 	return b
 }
 
-func (w *buildWorker) nsJailBuild(ctx context.Context, mountDir, buildCommand string, overlays []string) error {
-	debugLog("doing an nsjail build in dir %q with buildCommand %q, and overlays %s", mountDir, buildCommand, overlays)
-	cmdArgs := append(w.abfsRootCommand, "nsjail", "--top", mountDir, "--chroot", ChrootName, "--compiled", w.abfsBinDir)
-	if len(overlays) > 0 {
-		cmdArgs = append(cmdArgs, fmt.Sprintf("--overlays=%q", strings.Join(overlays, ",")))
-	}
-	cmdArgs = append(cmdArgs, fmt.Sprintf("'%s'", buildCommand))
-
-	if err := w.buildWithTempFileOutput(ctx, mountDir, strings.Join(cmdArgs, " ")); err != nil {
-		return err
-	}
-	debugLog("nsjail build in dir %q completed", mountDir)
-	return nil
-}
-
 func (w *buildWorker) regularBuild(ctx context.Context, mountDir, buildCommand string) error {
 	debugLog("doing a regular build in dir %q with buildCommand %q", mountDir, buildCommand)
 	cmdArgs := append(w.abfsRootCommand, "setup", mountDir)
@@ -254,8 +232,9 @@ func (w *buildWorker) buildWithTempFileOutput(ctx context.Context, mountDir, bui
 	}()
 	cmd := exec.CommandContext(ctx, "/bin/bash", "-c", buildCommand)
 	// Ideally these env vars wouldn't be necessary, but there are some cases where build rules use these, so they lead to cache misses.
-	// These env vars won't be reflected in the nsjail builds because nsjail cleans the envrionment.
-	cmd.Env = append(os.Environ(), "BUILD_NUMBER=eng", "BUILD_HOSTNAME=abfs-builder", "SOONG_INCREMENTAL_ANALYSIS=false", "RBE_use_application_default_credentials=true")
+	cmd.Env = append(os.Environ(), "BUILD_NUMBER=eng", "BUILD_HOSTNAME=abfs-builder", "SOONG_INCREMENTAL_ANALYSIS=false")
+	cmd.Env = append(cmd.Env, builderExtraEnv...)
+	cmd.Env = append(cmd.Env, "RBE_use_application_default_credentials=true")
 	cmd.Dir = mountDir
 	cmd.Stdout = f
 	cmd.Stderr = f

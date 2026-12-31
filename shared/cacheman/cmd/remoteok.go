@@ -39,13 +39,13 @@ func NewRemoteOkCmd(c *cachemanCmd) *remoteOkCmd {
 func (c *remoteOkCmd) Spec() cmd.CmdSpec {
 	return cmd.CmdSpec{
 		Name:  "remote-ok",
-		Usage: "[-t <timeout in seconds>]",
+		Usage: "[-t <timeout duration, e.g. 30s>]",
 		Desc:  `Check if cacheman's remote connection is healthy.`,
 	}
 }
 
 func (c *remoteOkCmd) RegisterFlags(fl *pflag.FlagSet) {
-	fl.DurationVarP(&c.timeout, "timeout", "t", 10*time.Second, "Timeout duration")
+	fl.DurationVarP(&c.timeout, "timeout", "t", 10*time.Second, "Timeout duration (e.g. 30s)")
 }
 
 func (c *remoteOkCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {

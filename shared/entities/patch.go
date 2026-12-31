@@ -15,15 +15,19 @@
 package entities
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
+	"io"
 	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 const (
@@ -40,7 +44,8 @@ const (
 	PatchEntryStateDirModified PatchEntryState = 1
 	// The patch is associated with a directory
 	PatchEntryStateDir PatchEntryState = 2
-
+	// PatchEntryInfoTempPath indicates the patch is underneath the TMPDIR env path.
+	PatchEntryInfoTempPath PatchEntryState = 23
 	// Read states:
 	//   Declared input in ninja and is read by the build process
 	PatchEntryStateIn PatchEntryState = 3
@@ -90,6 +95,7 @@ var PatchEntryMapName = map[PatchEntryState]string{
 	PatchEntryStateOrderOnly:        "order-only",
 	PatchEntryStateNotReadOrderOnly: "not-read-order-only",
 	PatchEntryInfoAutoSnapshot:      "auto-snapshot",
+	PatchEntryInfoTempPath:          "temp-path",
 	PatchEntryStateOut:              "target",
 	PatchEntryStateDepFile:          "depfile",
 	PatchEntryStateExtraWrite:       "extra-write",
@@ -110,7 +116,7 @@ func (s PatchEntryState) IsOrderOnly() bool {
 
 // IsStateSetByTap identifies the "low-level" states that tap sets and shouldn't be overwritten
 func (s PatchEntryState) IsStateSetByTap() bool {
-	return s == PatchEntryInfoAutoSnapshot
+	return s == PatchEntryInfoAutoSnapshot || s == PatchEntryInfoTempPath
 }
 
 func PatchEntryStateByName(s string) (PatchEntryState, error) {
@@ -188,62 +194,327 @@ func PathApply(a, b string) string {
 
 func (p Patch) MarshalJSON() ([]byte, error) {
 	p.sort()
-
-	result := make([][]string, len(p))
-	prev := ""
-	hashes := make([]byte, len(p)*HashHexSize)
-	for i, pi := range p {
-		_ = hex.Encode(hashes[i*HashHexSize:(i+1)*HashHexSize], pi.Hash[:])
+	if len(p) == 0 {
+		return []byte("[]"), nil
 	}
-	hashesStr := string(hashes)
+
+	sizeEst := 2
+	for _, pi := range p {
+		sizeEst += len(pi.Path) + 68
+	}
+	buf := make([]byte, 0, sizeEst)
+	buf = append(buf, '[')
+
+	prev := ""
 	for i, pi := range p {
-		result[i] = []string{
-			PathDiff(prev, pi.Path),
-			pi.Mode.ToLetter(),
-			hashesStr[i*HashHexSize : (i+1)*HashHexSize],
-			fmt.Sprintf("%d", pi.Size),
-			strconv.Itoa(int(pi.State))}
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, '[')
+
+		// Field 0: path diff
+		diff := PathDiff(prev, pi.Path)
+		var err error
+		buf, err = jsontext.AppendQuote(buf, diff)
+		if err != nil {
+			return nil, err
+		}
+		buf = append(buf, ',')
+
+		// Field 1: mode
+		buf = append(buf, '"')
+		buf = append(buf, pi.Mode.ToLetter()...)
+		buf = append(buf, '"', ',')
+
+		// Field 2: hash
+		buf = append(buf, '"')
+		n := len(buf)
+		buf = slices.Grow(buf, HashHexSize)
+		buf = buf[:n+HashHexSize]
+		hex.Encode(buf[n:], pi.Hash[:])
+		buf = append(buf, '"', ',')
+
+		// Field 3: size
+		buf = append(buf, '"')
+		buf = strconv.AppendInt(buf, pi.Size, 10)
+		buf = append(buf, '"', ',')
+
+		// Field 4: state
+		buf = append(buf, '"')
+		buf = strconv.AppendInt(buf, int64(pi.State), 10)
+		buf = append(buf, '"')
+
+		buf = append(buf, ']')
 		prev = pi.Path
 	}
-	return json.Marshal(result)
+
+	buf = append(buf, ']')
+	return buf, nil
 }
 
 const patchFields = 5
 
+type patchDecoder struct {
+	dec *jsontext.Decoder
+	r   bytes.Reader
+}
+
+var patchDecoderPool = sync.Pool{
+	New: func() any {
+		pd := &patchDecoder{}
+		pd.dec = jsontext.NewDecoder(&pd.r)
+		return pd
+	},
+}
+
+func unquoteJSONValue(v jsontext.Value, scratch []byte) ([]byte, []byte, error) {
+	if bytes.IndexByte(v, '\\') < 0 {
+		if len(v) < 2 || v[0] != '"' || v[len(v)-1] != '"' {
+			return nil, scratch, fmt.Errorf("expected string, got %s", string(v))
+		}
+		return v[1 : len(v)-1], scratch, nil
+	}
+	unquoted, err := jsontext.AppendUnquote(scratch[:0], v)
+	if err != nil {
+		return nil, scratch, err
+	}
+	if cap(unquoted) > cap(scratch) {
+		scratch = unquoted
+	}
+	return unquoted, scratch, nil
+}
+
+func pathApplyBytes(a string, b []byte) string {
+	if len(a) == 0 {
+		return string(b)
+	}
+	if len(b) == 0 {
+		return a
+	}
+	if b[0] == '/' {
+		return string(b[1:])
+	}
+	p := strings.TrimSuffix(parentDir(a), "/")
+	for len(b) >= 3 && b[0] == '.' && b[1] == '.' && b[2] == '/' {
+		b = b[3:]
+		p = strings.TrimSuffix(parentDir(p), "/")
+	}
+	if len(b) > 0 && b[0] == '/' {
+		b = b[1:]
+	}
+	if p == "" {
+		return string(b)
+	}
+	var sb strings.Builder
+	sb.Grow(len(p) + 1 + len(b))
+	sb.WriteString(p)
+	sb.WriteByte('/')
+	sb.Write(b)
+	return sb.String()
+}
+
+func parseFileModeBytes(b []byte) (FileMode, error) {
+	if len(b) == 1 {
+		switch b[0] {
+		case 'd':
+			return FileModeDir, nil
+		case 'D':
+			return FileModeDir | PatchStatOperation, nil
+		case 'f':
+			return FileModeRegular, nil
+		case 'F':
+			return FileModeRegular | PatchStatOperation, nil
+		case 'x':
+			return FileModeExecutable, nil
+		case 'X':
+			return FileModeExecutable | PatchStatOperation, nil
+		case 's':
+			return FileModeSymlink, nil
+		case 'S':
+			return FileModeSymlink | PatchStatOperation, nil
+		case 'c':
+			return FileModeSubmodule, nil
+		case 'C':
+			return FileModeSubmodule | PatchStatOperation, nil
+		case 'v':
+			return FileModeDevNode, nil
+		case 'V':
+			return FileModeDevNode | PatchStatOperation, nil
+		}
+	}
+	return FileModeFromLetter(string(b))
+}
+
 func (p *Patch) UnmarshalJSON(data []byte) error {
-	var result [][]string
-	if err := json.Unmarshal(data, &result); err != nil {
+	pd := patchDecoderPool.Get().(*patchDecoder)
+	pd.r.Reset(data)
+	pd.dec.Reset(&pd.r)
+	defer func() {
+		pd.r.Reset(nil)
+		pd.dec.Reset(&pd.r)
+		patchDecoderPool.Put(pd)
+	}()
+
+	dec := pd.dec
+	tok, err := dec.ReadToken()
+	if err != nil {
 		return err
 	}
-	pp := make(Patch, len(result))
+	if tok.Kind() == 'n' {
+		*p = nil
+		return nil
+	}
+	if tok.Kind() != '[' {
+		return fmt.Errorf("expected '[', got %v", tok.Kind())
+	}
+
+	if dec.PeekKind() == ']' {
+		_, _ = dec.ReadToken()
+		if _, err := dec.ReadToken(); err != io.EOF {
+			if err == nil {
+				return fmt.Errorf("unexpected trailing data after JSON array")
+			}
+			return err
+		}
+		*p = make(Patch, 0)
+		return nil
+	}
+
+	capEst := len(data) / 64
+	if capEst < 8 {
+		capEst = 8
+	}
+	entries := make([]PatchEntry, 0, capEst)
+	scratch := make([]byte, 0, 256)
 	prev := ""
-	for i, s := range result {
-		if len(s) != patchFields {
-			return fmt.Errorf("expected %d fields in %v", patchFields, s)
+
+	for {
+		if dec.PeekKind() == ']' {
+			_, _ = dec.ReadToken()
+			break
 		}
-		prev = PathApply(prev, s[0])
-		mode, err := FileModeFromLetter(s[1])
+		tok, err := dec.ReadToken()
 		if err != nil {
-			return fmt.Errorf("cannot parse mode %q: %w", s[1], err)
+			return err
 		}
-		if !IsHash(s[2]) {
-			return fmt.Errorf("cannot parse hash %q: invalid hash format", s[2])
+		if tok.Kind() != '[' {
+			return fmt.Errorf("expected '[', got %v", tok.Kind())
 		}
-		size, err := strconv.ParseInt(s[3], 10, 64)
+
+		// Field 0: path
+		if dec.PeekKind() == ']' {
+			return fmt.Errorf("expected %d fields in entry", patchFields)
+		}
+		v0, err := dec.ReadValue()
 		if err != nil {
-			return fmt.Errorf("cannot parse size %q: %w", s[3], err)
+			return err
 		}
-		state, err := strconv.Atoi(s[4])
+		var unquoted []byte
+		unquoted, scratch, err = unquoteJSONValue(v0, scratch)
 		if err != nil {
-			return fmt.Errorf("cannot parse state %q: %w", s[4], err)
+			return err
 		}
-		pp[i] = &PatchEntry{
-			prev,
-			mode,
-			NewHash(s[2]),
-			size,
-			PatchEntryState(state),
+		prev = pathApplyBytes(prev, unquoted)
+
+		// Field 1: mode
+		if dec.PeekKind() == ']' {
+			return fmt.Errorf("expected %d fields in entry", patchFields)
 		}
+		v1, err := dec.ReadValue()
+		if err != nil {
+			return err
+		}
+		unquoted, scratch, err = unquoteJSONValue(v1, scratch)
+		if err != nil {
+			return err
+		}
+		mode, err := parseFileModeBytes(unquoted)
+		if err != nil {
+			return fmt.Errorf("cannot parse mode %q: %w", string(unquoted), err)
+		}
+
+		// Field 2: hash
+		if dec.PeekKind() == ']' {
+			return fmt.Errorf("expected %d fields in entry", patchFields)
+		}
+		v2, err := dec.ReadValue()
+		if err != nil {
+			return err
+		}
+		unquoted, scratch, err = unquoteJSONValue(v2, scratch)
+		if err != nil {
+			return err
+		}
+		if len(unquoted) != HashHexSize {
+			return fmt.Errorf("cannot parse hash %q: invalid hash format", string(unquoted))
+		}
+		var h Hash
+		if _, err := hex.Decode(h[:], unquoted); err != nil {
+			return fmt.Errorf("cannot parse hash %q: invalid hash format", string(unquoted))
+		}
+
+		// Field 3: size
+		if dec.PeekKind() == ']' {
+			return fmt.Errorf("expected %d fields in entry", patchFields)
+		}
+		v3, err := dec.ReadValue()
+		if err != nil {
+			return err
+		}
+		unquoted, scratch, err = unquoteJSONValue(v3, scratch)
+		if err != nil {
+			return err
+		}
+		size, err := strconv.ParseInt(string(unquoted), 10, 64)
+		if err != nil {
+			return fmt.Errorf("cannot parse size %q: %w", string(unquoted), err)
+		}
+
+		// Field 4: state
+		if dec.PeekKind() == ']' {
+			return fmt.Errorf("expected %d fields in entry", patchFields)
+		}
+		v4, err := dec.ReadValue()
+		if err != nil {
+			return err
+		}
+		unquoted, scratch, err = unquoteJSONValue(v4, scratch)
+		if err != nil {
+			return err
+		}
+		state, err := strconv.Atoi(string(unquoted))
+		if err != nil {
+			return fmt.Errorf("cannot parse state %q: %w", string(unquoted), err)
+		}
+
+		// End of entry: expect ']'
+		endTok, err := dec.ReadToken()
+		if err != nil {
+			return err
+		}
+		if endTok.Kind() != ']' {
+			return fmt.Errorf("expected %d fields in entry", patchFields)
+		}
+
+		entries = append(entries, PatchEntry{
+			Path:  prev,
+			Mode:  mode,
+			Hash:  h,
+			Size:  size,
+			State: PatchEntryState(state),
+		})
+	}
+
+	if _, err := dec.ReadToken(); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("unexpected trailing data after JSON array")
+		}
+		return err
+	}
+
+	pp := make(Patch, len(entries))
+	for i := range entries {
+		pp[i] = &entries[i]
 	}
 	*p = pp
 	return nil

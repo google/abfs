@@ -21,9 +21,8 @@ import (
 )
 
 var excludeOutDirListingExacts = map[string]bool{
-	"":            true,
-	"soong":       true,
-	"soong/.temp": true,
+	"":      true,
+	"soong": true,
 }
 
 // Currently, some Android build rules change their input directories. Rust in addition uses library
@@ -67,12 +66,11 @@ func excludeDirListing(p string) bool {
 	return false
 }
 func TransformReadPatchEntry(p *entities.PatchEntry, revalidate bool) *entities.PatchEntry {
-	if revalidate {
-		// Launching build will clear out sbox directory but this can be captured in
-		// a patch, ignore for now.
-		if p.Path == "out/soong/.temp/sbox" || strings.HasPrefix(p.Path, "out/soong/metrics_aggregation") {
-			return nil
-		}
+	if p.State == entities.PatchEntryInfoTempPath {
+		return nil
+	}
+	if revalidate && strings.HasPrefix(p.Path, "out/soong/metrics_aggregation") {
+		return nil
 	}
 	if p.Mode == entities.FileModeDir {
 		if revalidate || excludeDirListing(p.Path) || p.State == entities.PatchEntryStateDirModified {

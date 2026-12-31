@@ -101,17 +101,6 @@ func (r *LimitedRemoteProvider) Headers(ctx context.Context, keys []Hash) ([]ent
 	})
 }
 
-// SHA256 implements RemoteProvider.
-func (r *LimitedRemoteProvider) SHA256(ctx context.Context, keys []Hash) ([]entities.SHA256, error) {
-	r.blockedCnt.Add(1)
-
-	return withConcurrencyLimitWithReturn(ctx, r.getSem(), func(ctx context.Context) ([]entities.SHA256, error) {
-		r.blockedCnt.Add(-1)
-
-		return r.c.SHA256(ctx, keys)
-	})
-}
-
 // GetObject implements RemoteProvider.
 func (r *LimitedRemoteProvider) GetObject(ctx context.Context, key Hash) (ContentReadCloser, error) {
 	r.blockedCnt.Add(1)
@@ -124,7 +113,8 @@ func (r *LimitedRemoteProvider) GetObject(ctx context.Context, key Hash) (Conten
 }
 
 // PutObject implements RemoteProvider.
-func (r *LimitedRemoteProvider) PutObject(ctx context.Context, key Hash, reader ContentReadCloser) error {
+func (r *LimitedRemoteProvider) PutObject(ctx context.Context, key Hash, reader ContentReadCloser) (retErr error) {
+	defer entities.CloseErrCheck(reader, &retErr)
 	r.blockedCnt.Add(1)
 
 	return withConcurrencyLimit(ctx, r.getSem(), func(ctx context.Context) error {
@@ -189,6 +179,28 @@ func (r *LimitedRemoteProvider) PutRefs(ctx context.Context, server string, proj
 	})
 }
 
+// XchgRef implements RemoteProvider.
+func (r *LimitedRemoteProvider) XchgRef(ctx context.Context, server string, project string, ref string, desired entities.Hash, current entities.Hash) error {
+	r.blockedCnt.Add(1)
+
+	return withConcurrencyLimit(ctx, r.getSem(), func(ctx context.Context) error {
+		r.blockedCnt.Add(-1)
+
+		return r.c.XchgRef(ctx, server, project, ref, desired, current)
+	})
+}
+
+// XchgRefs implements RemoteProvider.
+func (r *LimitedRemoteProvider) XchgRefs(ctx context.Context, server string, project string, refs []entities.RefXchg) error {
+	r.blockedCnt.Add(1)
+
+	return withConcurrencyLimit(ctx, r.getSem(), func(ctx context.Context) error {
+		r.blockedCnt.Add(-1)
+
+		return r.c.XchgRefs(ctx, server, project, refs)
+	})
+}
+
 // SearchRefs implements RemoteProvider.
 func (r *LimitedRemoteProvider) SearchRefs(ctx context.Context, server string, project string, refPrefix string, limit int) ([]entities.ProjectRefHash, error) {
 	r.blockedCnt.Add(1)
@@ -197,6 +209,28 @@ func (r *LimitedRemoteProvider) SearchRefs(ctx context.Context, server string, p
 		r.blockedCnt.Add(-1)
 
 		return r.c.SearchRefs(ctx, server, project, refPrefix, limit)
+	})
+}
+
+// SHA256 implements RemoteProvider.
+func (r *LimitedRemoteProvider) SHA256(ctx context.Context, keys []Hash) ([]entities.SHA256, error) {
+	r.blockedCnt.Add(1)
+
+	return withConcurrencyLimitWithReturn(ctx, r.getSem(), func(ctx context.Context) ([]entities.SHA256, error) {
+		r.blockedCnt.Add(-1)
+
+		return r.c.SHA256(ctx, keys)
+	})
+}
+
+// DeepTree implements RemoteProvider.
+func (r *LimitedRemoteProvider) DeepTree(ctx context.Context, tree entities.Hash) (entities.Hash, error) {
+	r.blockedCnt.Add(1)
+
+	return withConcurrencyLimitWithReturn(ctx, r.getSem(), func(ctx context.Context) (entities.Hash, error) {
+		r.blockedCnt.Add(-1)
+
+		return r.c.DeepTree(ctx, tree)
 	})
 }
 

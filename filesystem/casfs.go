@@ -17,7 +17,6 @@ package filesystem
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -32,7 +31,6 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/google/ninja-go/xxmap"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/google/abfs/binding"
@@ -61,7 +59,7 @@ type CasfsMount struct {
 	osMounter   OsMounter
 	casfs       bindcas.CASFS
 
-	digestMap        xxmap.StringMap[entities.SHA256]
+	digestMap        digestMap
 	loadedTrees      entities.SyncHashSet
 	loadedDigestMaps entities.SyncHashSet
 }
@@ -69,7 +67,6 @@ type CasfsMount struct {
 func NewCasfsMount(osMounter OsMounter) *CasfsMount {
 	return &CasfsMount{
 		osMounter:        osMounter,
-		digestMap:        xxmap.NewStringMap[entities.SHA256](),
 		loadedTrees:      entities.NewHashSet(),
 		loadedDigestMaps: entities.NewHashSet(),
 	}
@@ -640,7 +637,7 @@ func ariToDigest(ari string) (rbemodel.Digest, error) {
 	}, nil
 }
 func fiModeToRawMode(fiMode fs.FileMode) uint32 {
-	var mode uint32 = uint32(fiMode.Perm())
+	var mode = uint32(fiMode.Perm())
 	switch {
 	case fiMode.IsDir():
 		mode |= syscall.S_IFDIR
@@ -797,9 +794,7 @@ func (m *CasfsMount) loadDigestMap(ctx context.Context, dmHash entities.Hash, vi
 }
 
 func (m *CasfsMount) AddDigestMapEntries(entries []binding.DigestEntry) {
-	for _, e := range entries {
-		m.digestMap.Put(e.Hash.String(), e.SHA256)
-	}
+	m.digestMap.Put(entries...)
 }
 
 func (m *CasfsMount) GetRBEDigest(ctx context.Context, p string) (*RBEPathStat, error) {
@@ -843,7 +838,7 @@ func (m *CasfsMount) getRBEDigestFromDigestMap(p string) (*RBEPathStat, error) {
 		return nil, nil
 	}
 
-	sha256Hash := m.digestMap.Get(h.String())
+	sha256Hash := m.digestMap.Get(h)
 	if sha256Hash.IsZero() {
 		return nil, nil
 	}
@@ -896,13 +891,13 @@ func (m *CasfsMount) getRBEDigestFromCASFS(p string) (*RBEPathStat, error) {
 	}, nil
 }
 
-func (m *CasfsMount) saveLearnedDigest(p, sha256Hex string) {
+func (m *CasfsMount) saveLearnedDigest(p string, sha256Hash entities.SHA256) {
 	if m.casfs == nil {
 		return
 	}
 	if dirty, err := m.casfs.Dirty(p); err == nil && !dirty {
 		if gitHash, _, err := m.casfs.HashSize(p); err == nil && !gitHash.IsZero() {
-			m.digestMap.Put(gitHash.String(), entities.NewSHA256(sha256Hex))
+			m.digestMap.Put(binding.DigestEntry{Hash: gitHash, SHA256: sha256Hash})
 		}
 	}
 }
@@ -925,22 +920,21 @@ func (m *CasfsMount) calculateRBEDigestFromDisk(p string) (*RBEPathStat, error) 
 				return nil, fmt.Errorf("failed to lstat %s: %w", p, err)
 			}
 			mode := osFileInfoToMode(lstat)
-			h := sha256.Sum256([]byte(target))
-			sha256Hex := hex.EncodeToString(h[:])
+			h := entities.SHA256(sha256.Sum256([]byte(target)))
 			stat := &RBEPathStat{
 				Path: p,
 				Digest: rbemodel.Digest{
-					SHA256: sha256Hex,
+					SHA256: h.String(),
 					Size:   int64(len(target)),
 				},
 				Mode: mode,
 			}
-			m.saveLearnedDigest(p, sha256Hex)
+			m.saveLearnedDigest(p, h)
 			return stat, nil
 		}
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	fi, err := f.Stat()
 	if err != nil {
@@ -962,16 +956,17 @@ func (m *CasfsMount) calculateRBEDigestFromDisk(p string) (*RBEPathStat, error) 
 		return nil, err
 	}
 
-	sha256Hex := hex.EncodeToString(h.Sum(nil))
+	var sum entities.SHA256
+	h.Sum(sum[:0])
 	stat := &RBEPathStat{
 		Path: p,
 		Digest: rbemodel.Digest{
-			SHA256: sha256Hex,
+			SHA256: sum.String(),
 			Size:   fi.Size(),
 		},
 		Mode: mode,
 	}
-	m.saveLearnedDigest(p, sha256Hex)
+	m.saveLearnedDigest(p, sum)
 	return stat, nil
 }
 

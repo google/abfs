@@ -17,8 +17,9 @@ package casgit
 import (
 	"context"
 
-	"github.com/google/abfs/binding"
 	"github.com/google/abfs/cas/fs/gitindex"
+
+	"github.com/google/abfs/binding"
 	"github.com/google/abfs/shared/entities"
 	"github.com/google/abfs/shared/objects/gitobjects"
 )

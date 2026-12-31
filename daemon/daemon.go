@@ -330,23 +330,25 @@ func (d *Daemon) Switch() {
 		d.errReader = nil
 	}
 
-	if d.stdout != nil {
-		multierr.AppendInto(&err, d.stdout.Close())
-		d.stdout = nil
-	}
-	if d.stderr != nil {
-		multierr.AppendInto(&err, d.stderr.Close())
-		d.stderr = nil
-	}
+	// Do not call d.stdout.Close() / d.stderr.Close() before Dup2: closing FD 1 and FD 2
+	// first leaves them briefly unallocated so a concurrent socket()/open() can be
+	// assigned FD 1 or 2 and then get overwritten by Dup2.
+	// syscall.Dup2 atomically closes the previous pipe FDs on 1 and 2 in the kernel and
+	// rebinds them to d.log.
+	// Also do not set d.stdout = nil or d.stderr = nil: syscall.Dup2 is a raw syscall and
+	// does not disarm Go's *os.File GC finalizer on d.stdout/d.stderr (which still store
+	// integer FDs 1 and 2). If they were nil'd out and garbage-collected, the finalizer
+	// would call close(1) and close(2), closing the newly rebound d.log FDs.
+	logFd := int(d.log.Fd())
+	multierr.AppendInto(&err, syscall.Dup2(logFd, 1))
+	multierr.AppendInto(&err, syscall.Dup2(logFd, 2))
+
 	if d.syncFile != nil {
 		_, writeErr := d.syncFile.Write([]byte{cooperativeExit})
 		multierr.AppendInto(&err, writeErr)
 		multierr.AppendInto(&err, d.syncFile.Close())
 		d.syncFile = nil
 	}
-
-	multierr.AppendInto(&err, syscall.Dup2(int(d.log.Fd()), 1))
-	multierr.AppendInto(&err, syscall.Dup2(int(d.log.Fd()), 2))
 
 	d.switched = true
 

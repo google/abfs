@@ -33,6 +33,9 @@ import (
 	"github.com/iafan/cwalk"
 	"github.com/spf13/pflag"
 
+	"github.com/google/abfs/binding"
+	"github.com/google/abfs/filesystem/kmod"
+	"github.com/google/abfs/shared/bindcas"
 	"github.com/google/abfs/shared/cmd"
 	"github.com/google/abfs/shared/cmd/args"
 	"github.com/google/abfs/shared/cmd/root"
@@ -43,10 +46,26 @@ type purgeCmd struct {
 	force bool
 }
 
+var (
+	systemLibParentDir = "/usr/lib"
+	mountPointsForType = bindcas.MountPointsForType
+	casfsMounterPath   = kmod.CasfsMounterPath
+	execCmdFn          = execCmd
+	dpkgQueryPackages  = func() ([]byte, error) {
+		return exec.Command("dpkg-query", "-W", "-f=${Package}\\t${db:Status-Abbrev}\\n", "abfs*", "casfs-dkms*").Output()
+	}
+)
+
 var abfsBinaries = map[string]bool{
 	"abfs":                     true,
+	"abfs-server":              true,
+	"abfseval":                 true,
+	"cacheman":                 true,
+	"casfs":                    true,
 	"casfs-mounter":            true,
 	"casfuse-mounter":          true,
+	"abfs-resources":           true,
+	"git-abfs":                 true,
 	"tap-no-cgo":               true,
 	"abfsbox":                  true,
 	"abfsbox-no-cgo":           true,
@@ -56,11 +75,9 @@ var abfsBinaries = map[string]bool{
 	"abfs-cmd-map-no-cgo":      true,
 	"abfs-bazel-daemon":        true,
 	"abfs-bazel-daemon-no-cgo": true,
+	"abfs-rbe":                 true,
 	"rbetap":                   true,
 	"rbetap-no-cgo":            true,
-	"cacheman":                 true,
-	"abfs-resources":           true,
-	"abfs-rbe":                 true,
 }
 
 func NewCmd(rootCmd *root.RootCmd) *purgeCmd {
@@ -95,8 +112,21 @@ func (c *purgeCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 
 	log.Println("Making best effort attempt to purge all ABFS state...")
 
+	var baseDirOverride, instanceOverride string
+	if c.RootCmd != nil {
+		baseDirOverride = c.InstancesBaseDirOverride()
+		instanceOverride = c.InstanceOverride()
+	}
+	if strings.TrimSpace(baseDirOverride) != "" {
+		if abs, err := filepath.Abs(strings.TrimSpace(baseDirOverride)); err == nil {
+			baseDirOverride = abs
+		}
+	}
+	// Move out of any mounted directory so purge/child unmount processes don't keep mounts busy.
+	_ = os.Chdir("/")
+
 	log.Println("Trying to kill any active mounts...")
-	unmountAll()
+	unmountAll(baseDirOverride, instanceOverride)
 
 	log.Println("Stopping and removing ABFS systemd services...")
 	removeSystemdServices()
@@ -104,17 +134,22 @@ func (c *purgeCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 	log.Println("Stopping running ABFS processes...")
 	killABFSProcesses()
 
+	forceUnmountRemainingMounts()
+
+	log.Println("Purging ABFS debian package...")
+	purgeDebianPackage()
+
 	log.Println("Removing ABFS binaries from user PATH...")
 	removeBinaries()
 
-	log.Println("Clearing abfs bash completions...")
-	removeBashCompletions()
+	log.Println("Removing ABFS system configs and bash completions...")
+	removeSystemConfigs()
 
 	log.Println("Removing CASFS kernel module...")
 	removeCASFS()
 
 	log.Println("Removing ABFS configurations, caches, and logs...")
-	if err := removeBaseDirConcurrently(ctx); err != nil {
+	if err := removeBaseDirConcurrently(ctx, baseDirOverride); err != nil {
 		log.Printf("Warning: failed to remove ABFS base dir: %v", err)
 	}
 
@@ -221,28 +256,215 @@ func removeSystemdServices() {
 	execCmd("systemctl", []string{"--user", "daemon-reload"}, "systemctl daemon-reload failed")
 }
 
-func unmountAll() {
-	execCmd("abfs", []string{"unmount", "-k", "--all"}, "failed to unmount all abfs mounts")
+func activeMountsByType() (casfsMounts, fuseMounts []string) {
+	if pts, err := mountPointsForType("casfs"); err == nil {
+		casfsMounts = pts
+	}
+	if pts, err := mountPointsForType("fuse.abfs"); err == nil {
+		fuseMounts = pts
+	}
+	return casfsMounts, fuseMounts
 }
 
-func getKernelRelease() (string, error) {
-	var uts syscall.Utsname
-	if err := syscall.Uname(&uts); err != nil {
-		return "", err
+func resolvePurgeBaseDir(baseDirOverride string) (string, error) {
+	baseDir := strings.TrimSpace(baseDirOverride)
+	if baseDir == "" {
+		baseDir = strings.TrimSpace(os.Getenv("ABFS_BASE_DIR"))
 	}
-	var buf []byte
-	for _, b := range uts.Release {
-		if b == 0 {
-			break
+	if baseDir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
 		}
-		buf = append(buf, byte(b))
+		baseDir = filepath.Join(home, ".abfs")
 	}
-	return string(buf), nil
+	return baseDir, nil
+}
+
+func resolveUnmountInstance(baseDir, instanceOverride string) (string, bool) {
+	if baseDir == "" {
+		return "", false
+	}
+	inst := strings.TrimSpace(instanceOverride)
+	if inst == "" {
+		inst = strings.TrimSpace(os.Getenv("ABFS_INSTANCE"))
+	}
+	if inst == "" {
+		inst = "default"
+	}
+	if fi, err := os.Stat(filepath.Join(baseDir, inst, "cache", "tmp")); err == nil && fi.IsDir() {
+		return inst, true
+	}
+	if strings.TrimSpace(instanceOverride) == "" {
+		matches, _ := filepath.Glob(filepath.Join(baseDir, "*", "cache", "tmp"))
+		for _, m := range matches {
+			if fi, err := os.Stat(m); err == nil && fi.IsDir() {
+				found := filepath.Base(filepath.Dir(filepath.Dir(m)))
+				if found != "" && found != "." {
+					return found, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func unmountAll(baseDirOverride, instanceOverride string) {
+	casfsMounts, fuseMounts := activeMountsByType()
+	if len(casfsMounts) == 0 && len(fuseMounts) == 0 {
+		log.Println("No active ABFS mounts detected")
+		return
+	}
+
+	baseDir, _ := resolvePurgeBaseDir(baseDirOverride)
+	inst, hasCache := resolveUnmountInstance(baseDir, instanceOverride)
+	if !hasCache {
+		// No initialized local cache exists for StoreProvider; forceUnmountRemainingMounts()
+		// will tear down the mounts after ABFS processes are stopped.
+		return
+	}
+
+	abfsBin := "abfs"
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		abfsBin = exe
+	}
+	var args []string
+	if strings.TrimSpace(baseDirOverride) != "" {
+		args = append(args, "--abfs-base-dir", strings.TrimSpace(baseDirOverride))
+	}
+	if inst != "" && (strings.TrimSpace(instanceOverride) != "" || inst != "default") {
+		args = append(args, "--instance", inst)
+	}
+	args = append(args, "unmount", "-k", "--reason", string(binding.WSMountInactiveReasonPurge), "--all", "-f", "--skip-health-check")
+	execCmdFn(abfsBin, args, "failed to unmount all abfs mounts")
+}
+
+func forceUnmountRemainingMounts() {
+	casfsMounts, fuseMounts := activeMountsByType()
+	if len(casfsMounts) == 0 && len(fuseMounts) == 0 {
+		return
+	}
+
+	mounterBin, mounterErr := casfsMounterPath()
+	for _, mnt := range casfsMounts {
+		if mounterErr == nil && mounterBin != "" {
+			if execCmdFn(mounterBin, []string{"-u", mnt}, fmt.Sprintf("casfs-mounter -u %s failed, falling back to sudo umount", mnt)) {
+				continue
+			}
+		}
+		if !execCmdFn("sudo", []string{"umount", mnt}, fmt.Sprintf("sudo umount %s failed, trying lazy unmount", mnt)) {
+			execCmdFn("sudo", []string{"umount", "-l", mnt}, fmt.Sprintf("failed to lazy-unmount %s", mnt))
+		}
+	}
+	for _, mnt := range fuseMounts {
+		if execCmdFn("fusermount", []string{"-u", mnt}, fmt.Sprintf("fusermount -u %s failed, falling back to sudo umount", mnt)) {
+			continue
+		}
+		if !execCmdFn("sudo", []string{"umount", mnt}, fmt.Sprintf("sudo umount %s failed, trying lazy unmount", mnt)) {
+			execCmdFn("sudo", []string{"umount", "-l", mnt}, fmt.Sprintf("failed to lazy-unmount %s", mnt))
+		}
+	}
+}
+
+var (
+	abfsDebExactPkgs = map[string]bool{
+		"abfs":           true,
+		"abfs-userspace": true,
+		"abfs-common":    true,
+		"abfs-server":    true,
+		"abfs-pusher":    true,
+		"casfs-dkms":     true,
+	}
+	abfsDebPkgPrefixes = []string{
+		"abfs-bin-",
+		"abfs-client",
+		"casfs-dkms-",
+	}
+)
+
+func isABFSManagedDebPkg(pkg string) bool {
+	if abfsDebExactPkgs[pkg] {
+		return true
+	}
+	for _, prefix := range abfsDebPkgPrefixes {
+		if strings.HasPrefix(pkg, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func purgeDebianPackage() {
+	var installedPkgs []string
+	out, _ := dpkgQueryPackages()
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[1] != "un" && fields[1] != "pn" && isABFSManagedDebPkg(fields[0]) {
+			installedPkgs = append(installedPkgs, fields[0])
+		}
+	}
+	if len(installedPkgs) == 0 {
+		log.Println("No ABFS or CASFS Debian packages installed")
+		return
+	}
+	args := append([]string{"apt", "purge", "--allow-change-held-packages", "-y"}, installedPkgs...)
+	execCmdFn("sudo", args, "failed to purge abfs and casfs-dkms debian packages")
 }
 
 func removeBinaries() {
 	pathEnv := os.Getenv("PATH")
 	pathDirs := filepath.SplitList(pathEnv)
+	var parentLibDirs []string
+	seenParent := map[string]bool{}
+	addParentLibDir := func(p string) {
+		if p != "" && !seenParent[p] {
+			seenParent[p] = true
+			parentLibDirs = append(parentLibDirs, p)
+		}
+	}
+	addParentLibDir(systemLibParentDir)
+
+	if exe, err := os.Executable(); err == nil {
+		exeDir := filepath.Dir(exe)
+		pathDirs = append(pathDirs, exeDir)
+		verDir := filepath.Dir(exeDir)
+		if filepath.Base(exeDir) == "bin" && strings.HasPrefix(filepath.Base(verDir), "abfs-") {
+			parentDir := filepath.Dir(verDir)
+			addParentLibDir(parentDir)
+			if filepath.Clean(parentDir) != filepath.Clean(systemLibParentDir) {
+				pathDirs = append(pathDirs, parentDir)
+			}
+		}
+	}
+
+	for _, dir := range pathDirs {
+		if dir == "" {
+			continue
+		}
+		verDir := filepath.Dir(dir)
+		if filepath.Base(dir) == "bin" && strings.HasPrefix(filepath.Base(verDir), "abfs-") {
+			parentDir := filepath.Dir(verDir)
+			addParentLibDir(parentDir)
+			if filepath.Clean(parentDir) != filepath.Clean(systemLibParentDir) {
+				pathDirs = append(pathDirs, parentDir)
+			}
+		} else {
+			addParentLibDir(dir)
+		}
+	}
+
+	var versionedDirs []string
+	for _, parent := range parentLibDirs {
+		// Only versioned installs like abfs-0.2: parent can be any PATH entry, and
+		// may also hold e.g. an abfs-casfs checkout.
+		matches, _ := filepath.Glob(filepath.Join(parent, "abfs-[0-9]*"))
+		for _, m := range matches {
+			if fi, err := os.Stat(m); err == nil && fi.IsDir() {
+				versionedDirs = append(versionedDirs, m)
+				pathDirs = append(pathDirs, filepath.Join(m, "bin"))
+			}
+		}
+	}
 
 	for b := range abfsBinaries {
 		for _, dir := range pathDirs {
@@ -250,21 +472,39 @@ func removeBinaries() {
 				continue
 			}
 			target := filepath.Join(dir, b)
-			if stat, err := os.Stat(target); err == nil && !stat.IsDir() {
+			if stat, err := os.Lstat(target); err == nil && !stat.IsDir() {
 				if err := os.Remove(target); err != nil && !errors.Is(err, fs.ErrNotExist) {
 					execCmd("sudo", []string{"rm", "-f", target}, fmt.Sprintf("failed to remove binary %s", target))
 				}
 			}
 		}
 	}
+
+	for _, vdir := range versionedDirs {
+		if err := os.RemoveAll(vdir); err != nil {
+			execCmd("sudo", []string{"rm", "-rf", vdir}, fmt.Sprintf("failed to remove versioned directory %s", vdir))
+		}
+	}
 }
 
-func removeBashCompletions() {
-	target := "/etc/bash_completion.d/abfs"
-	if stat, err := os.Stat(target); err == nil && !stat.IsDir() {
-		if err := os.Remove(target); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			execCmd("sudo", []string{"rm", "-f", target}, fmt.Sprintf("failed to remove bash completions %s", target))
+func removeSystemConfigs() {
+	for _, target := range []string{
+		"/etc/bash_completion.d/abfs",
+		"/usr/share/bash-completion/completions/abfs",
+		"/etc/abfs/default_version",
+		"/etc/modprobe.d/casfs.conf",
+		"/etc/modules-load.d/casfs.conf",
+		"/etc/apt/apt.conf.d/01autoremove-abfs",
+		"/etc/apt/apt.conf.d/01autoremove-casfs",
+	} {
+		if stat, err := os.Stat(target); err == nil && !stat.IsDir() {
+			if err := os.Remove(target); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				execCmd("sudo", []string{"rm", "-f", target}, fmt.Sprintf("failed to remove %s", target))
+			}
 		}
+	}
+	if err := os.Remove("/etc/abfs"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		execCmd("sudo", []string{"rmdir", "--ignore-fail-on-non-empty", "/etc/abfs"}, "failed to remove /etc/abfs")
 	}
 }
 
@@ -300,14 +540,10 @@ func removeCASFS() {
 	execCmd("sudo", []string{"rmmod", "casfs"}, "failed to remove casfs kernel module")
 }
 
-func removeBaseDirConcurrently(ctx context.Context) error {
-	baseDir := os.Getenv("ABFS_BASE_DIR")
-	if baseDir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return err
-		}
-		baseDir = filepath.Join(home, ".abfs")
+func removeBaseDirConcurrently(ctx context.Context, baseDirOverride string) error {
+	baseDir, err := resolvePurgeBaseDir(baseDirOverride)
+	if err != nil {
+		return err
 	}
 
 	if _, err := os.Stat(baseDir); err != nil {
@@ -330,7 +566,7 @@ func removeBaseDirConcurrently(ctx context.Context) error {
 		}()
 	}
 
-	err := cwalk.Walk(baseDir, func(path string, info fs.FileInfo, err error) error {
+	err = cwalk.Walk(baseDir, func(path string, info fs.FileInfo, err error) error {
 		if err != nil {
 			return nil
 		}

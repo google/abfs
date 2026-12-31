@@ -26,6 +26,7 @@ func TestPriorityQueue_Empty(t *testing.T) {
 	require.Equal(t, 0, pq.Len())
 
 	require.Nil(t, pq.Peek())
+	require.Nil(t, pq.Pop())
 }
 
 func TestPriorityQueue(t *testing.T) {
@@ -70,4 +71,25 @@ func TestPriorityQueue_Update(t *testing.T) {
 	require.Equal(t, node3, pq.Peek())
 
 	require.Equal(t, 3, pq.Len())
+}
+
+func TestPriorityQueue_Pop(t *testing.T) {
+	pq := NewPriorityQueue()
+
+	node1 := &node{priority: QueuePriority{priority: 10}}
+	node2 := &node{priority: QueuePriority{priority: 15}}
+	node3 := &node{priority: QueuePriority{priority: 5}}
+
+	pq.Push(node1)
+	pq.Push(node2)
+	pq.Push(node3)
+
+	for _, expected := range []*node{node2, node1, node3} {
+		item := pq.Pop()
+		require.Equal(t, expected, item)
+		require.Equal(t, -1, item.queuedRef)
+	}
+
+	require.Equal(t, 0, pq.Len())
+	require.Nil(t, pq.Pop())
 }

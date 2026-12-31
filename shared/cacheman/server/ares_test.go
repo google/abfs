@@ -97,8 +97,8 @@ func TestSetupARESClientHealthCheck(t *testing.T) {
 			}
 
 			require.NoError(t, c.setupARESClient(config, newARES, true))
-			t.Cleanup(func() { _ = c.aresClient.Close() })
-			require.Equal(t, tc.wantSupport, c.aresClient.Support())
+			t.Cleanup(func() { _ = c.getARESClient().Close() })
+			require.Equal(t, tc.wantSupport, c.getARESClient().Support())
 		})
 	}
 }

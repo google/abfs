@@ -49,7 +49,13 @@ func NewCmd(rootCmd *root.RootCmd) *RepoSetupCmd {
 	}
 }
 
-const PatchedVersion = "fbc9c7919246ea74c295be888db4ae332cced202"
+const (
+	// PatchedVersion is the git-repo commit that the patches were made for.
+	PatchedVersion = "fbc9c7919246ea74c295be888db4ae332cced202"
+	// RebaseVersion is the git-repo commit that the patched repo is based on
+	// (v2.72). The patches conflict with v2.73 and later.
+	RebaseVersion = "365629015667e04739f59070e745548a728549c8"
+)
 
 func (c *RepoSetupCmd) Spec() cmd.CmdSpec {
 	return cmd.CmdSpec{
@@ -126,12 +132,6 @@ func getOrder(name string) int {
 	return 0
 }
 func (c *RepoSetupCmd) applyAndRebase(repoDir string, entries []fs.DirEntry) error {
-	// Capture current HEAD to rebase onto it later.
-	originalHead, err := c.shgit.RevParse(repoDir, "HEAD")
-	if err != nil {
-		return fmt.Errorf("failed to get current HEAD: %w", err)
-	}
-
 	if err := c.shgit.Checkout(repoDir, PatchedVersion); err != nil {
 		return err
 	}
@@ -149,7 +149,7 @@ func (c *RepoSetupCmd) applyAndRebase(repoDir string, entries []fs.DirEntry) err
 		}
 	}
 
-	return c.shgit.Rebase(repoDir, originalHead)
+	return c.shgit.Rebase(repoDir, RebaseVersion)
 }
 
 func (c *RepoSetupCmd) am(repoDir, patch string) error {

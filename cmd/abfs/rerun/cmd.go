@@ -33,6 +33,7 @@ import (
 	"github.com/google/abfs/shared/cmd/clierr"
 	"github.com/google/abfs/shared/cmd/root"
 	"github.com/google/abfs/shared/entities"
+	"github.com/google/abfs/shared/pathinterposer"
 )
 
 const tapNoCGo = "tap-no-cgo"
@@ -180,10 +181,11 @@ func (c *rerunCmd) rerun(ctx context.Context) error {
 	}
 
 	if c.writeResp {
-		if err := newResp.Encode(); err != nil {
+		encoded, err := newResp.EncodeBytes()
+		if err != nil {
 			return fmt.Errorf("failed to encode response: %w", err)
 		}
-		if err := c.Store.PutObject(ctx, newResp.Hash, newResp.Encoded); err != nil {
+		if err := c.Store.PutObject(ctx, newResp.Hash, encoded); err != nil {
 			return fmt.Errorf("failed to write response: %w", err)
 		}
 		c.Printf("New Response: %s\n", newResp.Hash)
@@ -421,28 +423,5 @@ func (c *rerunCmd) GetEnv(key, defaultValue string) string {
 }
 
 func (c *rerunCmd) writePathInterposer(filePath string) error {
-	// FIXME: Temporary workaround; remove once it is no longer needed.
-	pathInterposer := []string{
-		"/src/prebuilts/jdk/jdk21/linux-x86/bin",
-		path.Join("/src", c.outDir, "host/linux-x86/bin"),
-		"/src/prebuilts/clang/host/linux-x86/llvm-binutils-stable",
-		"/src/prebuilts/asuite/acloud/linux-x86",
-		"/src/prebuilts/asuite/aidegen/linux-x86",
-		"/src/prebuilts/asuite/atest/linux-x86",
-		"/src/prebuilts/jdk/jdk21/linux-x86/bin",
-		"/src/build/soong/bin",
-		"/src/build/bazel/bin",
-		"/src/development/scripts",
-		"/src/prebuilts/devtools/tools",
-		"/src/prebuilts/misc/linux-x86/dtc",
-		"/src/prebuilts/misc/linux-x86/libufdt",
-		"/src/prebuilts/android-emulator/linux-x86_64",
-		"/usr/local/sbin",
-		"/usr/local/bin",
-		"/usr/sbin",
-		"/usr/bin",
-		"/sbin",
-		"/bin",
-	}
-	return os.WriteFile(filePath, []byte(strings.Join(pathInterposer, ":")), 0644)
+	return os.WriteFile(filePath, []byte(pathinterposer.Content(c.outDir)), 0644)
 }

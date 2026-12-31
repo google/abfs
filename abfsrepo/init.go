@@ -16,11 +16,13 @@ package abfsrepo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/google/abfs/casgit"
@@ -37,6 +39,7 @@ type InitOpts struct {
 	ManifestURL    string
 	Groups         []string
 	FallbackToGit  bool
+	SmartSync      *bool
 }
 
 func (c *Repo) Init(ctx context.Context, opts InitOpts) error {
@@ -56,6 +59,13 @@ func (c *Repo) Init(ctx context.Context, opts InitOpts) error {
 	if err := c.manifestProject.Load(); err != nil {
 		return err
 	}
+	if c.manifestBranch == "" || c.manifestBranch == "HEAD" {
+		if br, err := c.manifestProject.CurrentBranch(); err == nil && br.Name != "" {
+			c.manifestBranch = br.Name
+		} else if resolved := c.resolveRemoteDefaultBranch(); resolved != "" {
+			c.manifestBranch = resolved
+		}
+	}
 
 	if len(opts.Groups) > 0 {
 		if err := c.manifestProject.AddConfig(ConfigManifestGroups, strings.Join(opts.Groups, ",")); err != nil {
@@ -72,8 +82,13 @@ func (c *Repo) Init(ctx context.Context, opts InitOpts) error {
 	if err := c.manifestProject.AddConfig(ConfigSyncDefaultMerge, "refs/heads/"+c.manifestBranch); err != nil {
 		return err
 	}
+	if opts.SmartSync != nil {
+		if err := c.manifestProject.SetConfig(ConfigCheckoutSmartSync, strconv.FormatBool(*opts.SmartSync)); err != nil {
+			return err
+		}
+	}
 
-	if err := c.writeMasterManifest(opts.ManifestName); err != nil {
+	if err := c.writeRootManifest(opts.ManifestName); err != nil {
 		return err
 	}
 
@@ -105,6 +120,8 @@ func (c *Repo) fetchRepo(ctx context.Context, repoURL, repoRev string, fallbackT
 	if _, err := os.Lstat(repoBinDir); err == nil {
 		//TODO update repo accordingly
 		return nil
+	} else if !entities.IsNotExist(err) {
+		return err
 	}
 
 	err := c.Git.Clone(ctx, casgit.CloneOptions{
@@ -121,9 +138,19 @@ func (c *Repo) fetchRepo(ctx context.Context, repoURL, repoRev string, fallbackT
 			return err
 		}
 		log.Printf("ABFS clone for repo tools failed (%v), falling back to git...", err)
-		_ = c.CASFS.SetExcluded(repoBinDir, true)
+		if rmErr := os.RemoveAll(repoBinDir); rmErr != nil {
+			return fmt.Errorf("failed to remove repo tools dir: %w", rmErr)
+		}
+		if mkErr := os.MkdirAll(repoBinDir, 0755); mkErr != nil {
+			return fmt.Errorf("failed to create repo tools dir: %w", mkErr)
+		}
+		if exErr := c.CASFS.SetExcluded(repoBinDir, true); exErr != nil {
+			_ = os.RemoveAll(repoBinDir)
+			return fmt.Errorf("failed to exclude repo tools dir from cache: %w", exErr)
+		}
 		if cloneErr := c.shellGit.GitCloneBranchAt(ctx, repoBinDir, repoURL, repoRev); cloneErr != nil {
-			log.Printf("Warning: cloning git-repo tools via git fallback failed: %v", cloneErr)
+			_ = os.RemoveAll(repoBinDir)
+			return fmt.Errorf("ABFS repo tools clone failed (%v) and git fallback failed: %w", err, cloneErr)
 		}
 	}
 	return nil
@@ -149,7 +176,8 @@ func (c *Repo) fetchManifest(ctx context.Context, fallbackToGit bool) error {
 	if entities.IsHash(branch) {
 		cloneCommit = entities.NewHash(branch)
 	} else {
-		cloneBranch = branch
+		cloneBranch = strings.TrimPrefix(branch, "refs/heads/")
+		cloneBranch = strings.TrimPrefix(cloneBranch, "refs/tags/")
 	}
 
 	err := c.Git.Clone(ctx, casgit.CloneOptions{
@@ -161,7 +189,28 @@ func (c *Repo) fetchManifest(ctx context.Context, fallbackToGit bool) error {
 		RemoteRepo:       c.manifestURL,
 		PrefetchIndices:  c.PrefetchIndices,
 		PrefetchSymlinks: c.PrefetchSymlinks,
+		SingleBranch:     true,
+		NoTags:           !strings.HasPrefix(branch, "refs/tags/"),
 	})
+	if cloneBranch == "main" && errors.Is(err, casgit.ErrRemoteBranchNotFound) {
+		log.Printf("Manifest branch %q not found on remote, falling back to remote default branch...", cloneBranch)
+		_ = os.RemoveAll(manifestPath)
+		_ = os.RemoveAll(manifestDotGit)
+		err = c.Git.Clone(ctx, casgit.CloneOptions{
+			Directory:        manifestPath,
+			GitDir:           manifestDotGit,
+			Origin:           "origin",
+			Branch:           "",
+			RemoteRepo:       c.manifestURL,
+			PrefetchIndices:  c.PrefetchIndices,
+			PrefetchSymlinks: c.PrefetchSymlinks,
+			SingleBranch:     true,
+			NoTags:           true,
+		})
+		if err == nil {
+			c.manifestBranch = ""
+		}
+	}
 
 	if err != nil {
 		if !fallbackToGit {
@@ -189,7 +238,21 @@ func (c *Repo) fetchManifest(ctx context.Context, fallbackToGit bool) error {
 		if manifestRef == "" {
 			manifestRef = "HEAD"
 		}
-		if cloneErr := c.shellGit.GitCloneBareWithWorktree(ctx, manifestDotGit, manifestPath, c.manifestURL, "origin", manifestRef); cloneErr != nil {
+		cloneErr := c.shellGit.GitCloneBareWithWorktree(ctx, manifestDotGit, manifestPath, c.manifestURL, "origin", manifestRef)
+		if cloneErr != nil && manifestRef == "main" {
+			log.Printf("Git clone for manifest branch %q failed (%v), falling back to remote HEAD...", manifestRef, cloneErr)
+			_ = os.RemoveAll(manifestPath)
+			_ = os.RemoveAll(manifestDotGit)
+			_ = os.MkdirAll(manifestPath, 0755)
+			_ = os.MkdirAll(manifestDotGit, 0755)
+			_ = c.CASFS.SetExcluded(manifestPath, true)
+			_ = c.CASFS.SetExcluded(manifestDotGit, true)
+			cloneErr = c.shellGit.GitCloneBareWithWorktree(ctx, manifestDotGit, manifestPath, c.manifestURL, "origin", "HEAD")
+			if cloneErr == nil {
+				c.manifestBranch = "HEAD"
+			}
+		}
+		if cloneErr != nil {
 			_ = os.RemoveAll(manifestPath)
 			_ = os.RemoveAll(manifestDotGit)
 			return fmt.Errorf("ABFS manifest clone failed (%v) and git fallback failed: %w", err, cloneErr)
@@ -226,7 +289,7 @@ func (c *Repo) fetchManifest(ctx context.Context, fallbackToGit bool) error {
 	return nil
 }
 
-func (c *Repo) writeMasterManifest(includeName string) error {
+func (c *Repo) writeRootManifest(includeName string) error {
 	content := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!--
 DO NOT EDIT THIS FILE!  It is generated by repo and changes will be discarded.
@@ -249,4 +312,20 @@ https://gerrit.googlesource.com/git-repo/+/HEAD/docs/manifest-format.md
 
 func (c *Repo) downloadCommitMsgHook(ctx context.Context) {
 	casgit.SetupCentralCommitMsgHook(ctx, c.Store, c.CASFS, c.repoRoot)
+}
+
+func (c *Repo) resolveRemoteDefaultBranch() string {
+	if c.shellGit == nil || c.manifestURL == "" {
+		return ""
+	}
+	targets, refs, err := c.shellGit.ListSymRefs(c.manifestURL)
+	if err != nil {
+		return ""
+	}
+	for i, ref := range refs {
+		if ref == "HEAD" && i < len(targets) {
+			return strings.TrimPrefix(targets[i], "refs/heads/")
+		}
+	}
+	return ""
 }

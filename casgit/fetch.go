@@ -31,16 +31,18 @@ import (
 )
 
 type FetchOptions struct {
-	Remote    string
-	RefSpecs  []string
-	All       bool
-	Prune     bool
-	NoTags    bool
-	Tags      bool
-	GitDir    string
-	ObjectDir string
-	Quiet     bool
-	Verbose   bool
+	Remote       string
+	RefSpecs     []string
+	Commit       entities.Hash
+	TrackingRefs []string
+	All          bool
+	Prune        bool
+	NoTags       bool
+	Tags         bool
+	GitDir       string
+	ObjectDir    string
+	Quiet        bool
+	Verbose      bool
 }
 
 type GitFetch struct {
@@ -52,6 +54,10 @@ type GitFetch struct {
 }
 
 func (g *CASGit) Fetch(ctx context.Context, opts FetchOptions) error {
+	if err := g.EnsureABFSRepo(opts.GitDir, opts.GitDir); err != nil {
+		return fmt.Errorf("failed to ensure abfs repository in %s: %w", opts.GitDir, err)
+	}
+
 	gitRepo := NewGitRepo(g, opts.GitDir, opts.GitDir, opts.ObjectDir)
 	if err := gitRepo.Load(); err != nil {
 		return fmt.Errorf("failed to load git repo: %w", err)
@@ -82,36 +88,50 @@ func (f *GitFetch) parseRefSpecs() error {
 	if err != nil {
 		return fmt.Errorf("failed to parse refspecs: %w", err)
 	}
+	for i := range specs {
+		if specs[i].IsNegative || specs[i].Destination != "" || entities.IsHash(specs[i].Source) {
+			continue
+		}
+		if strings.HasPrefix(specs[i].Source, "refs/tags/") {
+			specs[i].Destination = specs[i].Source
+		} else {
+			branch := strings.TrimPrefix(specs[i].Source, "refs/heads/")
+			specs[i].Source = "refs/heads/" + branch
+			specs[i].Destination = fmt.Sprintf("refs/remotes/%s/%s", f.Remote, branch)
+		}
+	}
 	f.refSpecs = specs
 	return nil
 }
 
 func (f *GitFetch) Fetch(ctx context.Context) error {
 	if err := f.setRemoteInfo(); err != nil {
-		return err
+		return fmt.Errorf("failed to set remote info for %s: %w", f.GitDir, err)
 	}
 
-	if err := f.parseRefSpecs(); err != nil {
-		return err
+	if f.Commit.IsZero() {
+		if err := f.parseRefSpecs(); err != nil {
+			return fmt.Errorf("failed to parse refspecs for %s: %w", f.GitDir, err)
+		}
 	}
 
 	if f.Verbose {
 		fmt.Printf("Fetching from %s/%s...\n", f.server, f.project)
 	}
 
-	if err := f.updateRefs(); err != nil {
-		return err
+	if err := f.updateRefs(ctx); err != nil {
+		return fmt.Errorf("failed to update refs for %s: %w", f.GitDir, err)
 	}
 
 	if err := f.addPacks(ctx); err != nil {
-		return err
+		return fmt.Errorf("failed to add packs for %s: %w", f.GitDir, err)
 	}
 
 	return nil
 }
 
-func (g *GitFetch) updateRefs() error {
-	refUpdates, remotes, err := g.diffRemoteRefs()
+func (g *GitFetch) updateRefs(ctx context.Context) error {
+	refUpdates, remotes, err := g.diffRemoteRefs(ctx)
 	if err != nil {
 		return err
 	}
@@ -185,11 +205,9 @@ func (u *RefUpdate) status() string {
 	}
 }
 
-func (g *GitFetch) diffRemoteRefs() ([]RefUpdate, map[string]entities.Hash, error) {
-	prefix := RefSpecsPrefix(g.refSpecs)
-	remoteRefs, err := g.casgit.client.Store().SearchRefs(g.server, g.project, prefix, 0)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to search refs: %w", err)
+func (g *GitFetch) diffRemoteRefs(ctx context.Context) ([]RefUpdate, map[string]entities.Hash, error) {
+	if len(g.refSpecs) == 1 && entities.IsHash(g.refSpecs[0].Source) {
+		return nil, nil, nil
 	}
 
 	// TODO: limit to specs
@@ -198,11 +216,49 @@ func (g *GitFetch) diffRemoteRefs() ([]RefUpdate, map[string]entities.Hash, erro
 		return nil, nil, fmt.Errorf("failed to read refs: %w", err)
 	}
 
+	if !g.Commit.IsZero() {
+		updates := make([]RefUpdate, 0, len(g.TrackingRefs))
+		remotes := make(map[string]entities.Hash, len(g.TrackingRefs))
+		seen := make(map[string]struct{}, len(g.TrackingRefs))
+		for _, destRef := range g.TrackingRefs {
+			if destRef == "" {
+				continue
+			}
+			if _, ok := seen[destRef]; ok {
+				continue
+			}
+			seen[destRef] = struct{}{}
+			remotes[destRef] = g.Commit
+			if refs[destRef] == g.Commit.String() {
+				continue
+			}
+			updates = append(updates, RefUpdate{
+				SourceRef: g.Commit.String(),
+				DestRef:   destRef,
+				OldHash:   entities.NewHash(refs[destRef]),
+				NewHash:   g.Commit,
+			})
+		}
+		return updates, remotes, nil
+	}
+
+	prefix := RefSpecsPrefix(g.refSpecs)
+	remoteRefs, err := g.casgit.store.SearchRefs(ctx, g.server, g.project, prefix, 0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to search refs: %w", err)
+	}
+
 	updates := make([]RefUpdate, 0)
 	remotes := make(map[string]entities.Hash)
+	seenDest := make(map[string]struct{})
+	var firstHash entities.Hash
 	for _, ref := range remoteRefs {
 		if destRef, ok := RefSpecsMatch(ref.Ref, g.refSpecs); ok {
 			remotes[ref.Ref] = ref.Hash
+			if firstHash.IsZero() {
+				firstHash = ref.Hash
+			}
+			seenDest[destRef] = struct{}{}
 			if refs[destRef] == ref.Hash.String() {
 				continue
 			}
@@ -211,6 +267,26 @@ func (g *GitFetch) diffRemoteRefs() ([]RefUpdate, map[string]entities.Hash, erro
 				DestRef:   destRef,
 				OldHash:   entities.NewHash(refs[destRef]),
 				NewHash:   ref.Hash,
+			})
+		}
+	}
+	if !firstHash.IsZero() {
+		for _, destRef := range g.TrackingRefs {
+			if destRef == "" {
+				continue
+			}
+			if _, ok := seenDest[destRef]; ok {
+				continue
+			}
+			seenDest[destRef] = struct{}{}
+			if refs[destRef] == firstHash.String() {
+				continue
+			}
+			updates = append(updates, RefUpdate{
+				SourceRef: firstHash.String(),
+				DestRef:   destRef,
+				OldHash:   entities.NewHash(refs[destRef]),
+				NewHash:   firstHash,
 			})
 		}
 	}
@@ -233,6 +309,16 @@ func (g *GitFetch) writeFetchHead(remoteRefs map[string]entities.Hash) (retErr e
 			return err
 		}
 	}
+
+	// Format FETCH_HEAD as not-for-merge when directly fetching an explicit commit hash.
+	if len(remoteRefs) == 0 && len(g.refSpecs) > 0 && entities.IsHash(g.refSpecs[0].Source) {
+		hash := g.refSpecs[0].Source
+		desc := fmt.Sprintf("commit '%s' of %s", hash, g.remoteURL)
+		if _, err := fmt.Fprintf(buf, "%s\tnot-for-merge\t%s\n", hash, desc); err != nil {
+			return err
+		}
+	}
+
 	return buf.Flush()
 }
 
@@ -254,7 +340,12 @@ func (f *GitFetch) setRemoteInfo() error {
 	}
 	remote, err := f.GetRemote(f.Remote)
 	if err != nil {
-		return err
+		// Fall back to direct URL if the argument is a repository URL.
+		if isDirectRemoteURL(f.Remote) {
+			remote = &Remote{Name: f.Remote, URL: f.Remote}
+		} else {
+			return fmt.Errorf("remote %q not found in git config", f.Remote)
+		}
 	}
 
 	return f.setRemoteURL(remote.URL)

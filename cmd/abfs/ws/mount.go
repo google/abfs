@@ -30,10 +30,12 @@ import (
 	mount "github.com/google/abfs/cmd/abfs/casfs-mount"
 	"github.com/google/abfs/cmd/abfs/doctor"
 	"github.com/google/abfs/daemon"
+	"github.com/google/abfs/shared/bindcas"
 	"github.com/google/abfs/shared/cmd"
 	"github.com/google/abfs/shared/cmd/args"
 	"github.com/google/abfs/shared/cmd/root"
 	"github.com/google/abfs/shared/entities"
+	"github.com/google/abfs/shared/instance"
 )
 
 type MountOpts struct {
@@ -78,6 +80,10 @@ func (c *mountCmd) RegisterFlags(fl *pflag.FlagSet) {
 func (c *mountCmd) Exec(ctx context.Context, fl *pflag.FlagSet) error {
 	c.WSName, c.MountPoint = args.EnsureTwoArgs(fl)
 
+	if err := bindcas.CheckMaxMounts(c.Config); err != nil {
+		return err
+	}
+
 	if err := doctor.PreflightCheck(c.Instance); err != nil {
 		return err
 	}
@@ -112,6 +118,8 @@ func (c *mountCmd) runForeground(ctx context.Context) error {
 		c.WSName = wsName
 	}
 
+	c.MountPoint = instance.AbsPath(c.MountPoint)
+
 	ws, err := c.workspaces.FetchWSSnapshot(ctx, c.WSName)
 	if err != nil {
 		return err
@@ -137,14 +145,13 @@ func (c *mountCmd) runForeground(ctx context.Context) error {
 		log.Printf("Content prefetch failed: %v", err)
 	}
 
-	for _, repo := range ws.Snapshot.GitRepos {
-		objectsDir := path.Join(c.MountPoint, strings.Replace(repo.ObjectsDir, "{workdir}", repo.WorkDir, 1))
-		packsDir := filepath.Join(objectsDir, "pack")
+	if c.Config.GitPrefetchIndices {
+		c.prefetchRepoIndices(ctx, ws)
+	}
 
-		if c.Config.GitPrefetchIndices {
-			if err := binding.PrefetchDirs([]string{filepath.Join(packsDir, "*.idx")}, c.Cacheman, binding.ContentPrefetchPriority); err != nil {
-				log.Printf("Pack index prefetch failed: %v", err)
-			}
+	if c.Config.SyncAutoSetup {
+		if err := c.autoSetup(ctx); err != nil {
+			return fmt.Errorf("auto-setup failed: %w", err)
 		}
 	}
 
@@ -154,6 +161,33 @@ func (c *mountCmd) runForeground(ctx context.Context) error {
 		}
 	}
 	return <-c.done
+}
+
+func (c *mountCmd) prefetchRepoIndices(ctx context.Context, ws *binding.WSSnapshot) {
+	for _, repo := range ws.Snapshot.GitRepos {
+		gitSnap, err := repo.ResolveGitSnap(ctx, c.workspaces.Store)
+		if err != nil {
+			log.Printf("Pack index prefetch failed: %v", err)
+			continue
+		}
+		objectsDir := path.Join(c.MountPoint, strings.Replace(gitSnap.ObjectsDir, "{workdir}", repo.WorkDir, 1))
+		packsDir := filepath.Join(objectsDir, "pack")
+
+		if err := binding.PrefetchDirs([]string{filepath.Join(packsDir, "*.idx")}, c.Cacheman, binding.ContentPrefetchPriority); err != nil {
+			log.Printf("Pack index prefetch failed: %v", err)
+		}
+	}
+}
+
+func (c *mountCmd) autoSetup(ctx context.Context) error {
+	cmd := exec.CommandContext(ctx, os.Args[0], "setup", c.MountPoint)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("failed to auto-setup: %w", err)
+	}
+	fmt.Println("ABFS setup completed successfully.")
+	return nil
 }
 
 func (c *mountCmd) mount(ctx context.Context) error {

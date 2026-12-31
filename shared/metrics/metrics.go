@@ -34,9 +34,24 @@ import (
 type ProviderFactory func(enabled bool) Provider
 
 var (
-	mu        sync.RWMutex
-	factories = make(map[string]ProviderFactory)
+	mu              sync.RWMutex
+	factories       = make(map[string]ProviderFactory)
+	defaultProvider string
 )
+
+// SetDefaultProvider sets the provider used when the config doesn't name one.
+func SetDefaultProvider(name string) {
+	mu.Lock()
+	defer mu.Unlock()
+	defaultProvider = name
+}
+
+// DefaultProvider returns the name set by SetDefaultProvider, or "" if none.
+func DefaultProvider() string {
+	mu.RLock()
+	defer mu.RUnlock()
+	return defaultProvider
+}
 
 // Register registers a metrics provider factory by name.
 func Register(name string, factory ProviderFactory) {

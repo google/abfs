@@ -27,7 +27,6 @@ import (
 )
 
 type mockPusher struct {
-	mu          sync.Mutex
 	pushStarted chan struct{}
 	pushDone    chan struct{}
 	blockPush   bool
